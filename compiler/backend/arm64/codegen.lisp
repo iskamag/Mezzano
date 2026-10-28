@@ -1331,7 +1331,7 @@
 (defmethod emit-lap (backend-function (instruction arm64-atomic-instruction) uses defs)
   ;; Convert to unboxed integer (scaled appropriately), with tag adjustment.
   (emit `(lap:add :x9 :xzr ,(arm64-atomic-index instruction) :lsl ,(- 3 sys.int::+n-fixnum-bits+))
-        `(lap:sub :x9 :x9 (- (object-slot-displacement 0))))
+        `(lap:sub :x9 :x9 ,(- (arm64-atomic-value-tag instruction) 8)))
   ;; Generate the address.
   (emit `(lap:add :x9 :x1 :x9))
   ;; Move to linked gc mode.
@@ -1392,7 +1392,7 @@
                          (arm64-cas-failure-order instruction))))
     ;; Convert to unboxed integer (scaled appropriately), with tag adjustment.
     (emit `(lap:add :x9 :xzr ,(arm64-cas-index instruction) :lsl ,(- 3 sys.int::+n-fixnum-bits+))
-          `(lap:sub :x9 :x9 (- (object-slot-displacement 0))))
+          `(lap:sub :x9 :x9 ,(- (arm64-cas-value-tag instruction) 8)))
     ;; Generate the address.
     (emit `(lap:add :x9 :x1 :x9))
     ;; Move to linked gc mode.
@@ -1418,7 +1418,7 @@
                                       (arm64-cas-failure-order instruction)))))
     ;; Convert to unboxed integer (scaled appropriately), with tag adjustment.
     (emit `(lap:add :x9 :xzr ,(arm64-cas-index instruction) :lsl ,(- 3 sys.int::+n-fixnum-bits+))
-          `(lap:sub :x9 :x9 (- (object-slot-displacement 0))))
+          `(lap:sub :x9 :x9 ,(- (arm64-cas-value-tag instruction) 8)))
     ;; Generate the address.
     (emit `(lap:add :x9 :x1 :x9))
     ;; Save old-1/old-2, we need them for result generation later.
