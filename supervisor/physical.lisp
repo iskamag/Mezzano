@@ -44,21 +44,25 @@
 (sys.int::defglobal *verbose-physical-allocation*)
 
 ;;; Accessors into the page frame information vector.
-(macrolet ((def (name offset)
-             `(progn
-                (defun ,name (page-number)
-                  (sys.int::memref-t (+ +page-frame-information-vector+
-                                        (* page-number 32))
-                                     ,offset))
-                (defun (setf ,name) (value page-number)
-                  (setf (sys.int::memref-t (+ +page-frame-information-vector+
-                                              (* page-number 32))
-                                           ,offset)
-                        value)))))
-  (def physical-page-frame-flags 0)
-  (def physical-page-frame-extra 1)
-  (def physical-page-frame-next 2)
-  (def physical-page-frame-prev 3))
+;; Use a top-level macro instead of macrolet so the compiler records inline
+;; expansions (non-null lexical environments suppress inline info).
+(defmacro define-page-frame-accessor (name offset)
+  `(progn
+     (declaim (inline ,name (setf ,name)))
+     (defun ,name (page-number)
+       (sys.int::memref-t (+ +page-frame-information-vector+
+                             (* page-number 32))
+                          ,offset))
+     (defun (setf ,name) (value page-number)
+       (setf (sys.int::memref-t (+ +page-frame-information-vector+
+                                   (* page-number 32))
+                                ,offset)
+             value))))
+
+(define-page-frame-accessor physical-page-frame-flags 0)
+(define-page-frame-accessor physical-page-frame-extra 1)
+(define-page-frame-accessor physical-page-frame-next 2)
+(define-page-frame-accessor physical-page-frame-prev 3)
 
 (defun physical-page-frame-type (page-number)
   (ecase (ldb (byte 8 0) (physical-page-frame-flags page-number))
@@ -89,6 +93,7 @@
           (:wired-backing-writeback 9)
           (:transient-dma-buffer 10))))
 
+(declaim (inline physical-page-frame-bin (setf physical-page-frame-bin)))
 (defun physical-page-frame-bin (page-number)
   (ldb (byte 8 8) (physical-page-frame-flags page-number)))
 
@@ -120,23 +125,26 @@
   (setf (physical-page-frame-extra page-number) value))
 
 ;;; Accessors into the buddy bin heads.
-(macrolet ((def (name offset)
-             `(progn
-                (defun ,name (allocator bin)
-                  (sys.int::memref-t (+ *boot-information-page*
-                                        allocator
-                                        (* bin +buddy-bin-size+))
-                                     ,offset))
-                (defun (setf ,name) (value allocator bin)
-                  (setf (sys.int::memref-t (+ *boot-information-page*
-                                              allocator
-                                              (* bin +buddy-bin-size+))
-                                           ,offset)
-                        value)))))
-  (def physical-buddy-bin-head 0)
-  (def physical-buddy-bin-count 1))
+(defmacro define-buddy-bin-accessor (name offset)
+  `(progn
+     (declaim (inline ,name (setf ,name)))
+     (defun ,name (allocator bin)
+       (sys.int::memref-t (+ *boot-information-page*
+                             allocator
+                             (* bin +buddy-bin-size+))
+                          ,offset))
+     (defun (setf ,name) (value allocator bin)
+       (setf (sys.int::memref-t (+ *boot-information-page*
+                                   allocator
+                                   (* bin +buddy-bin-size+))
+                                ,offset)
+             value))))
+
+(define-buddy-bin-accessor physical-buddy-bin-head 0)
+(define-buddy-bin-accessor physical-buddy-bin-count 1)
 
 ;;; Accessors into the memory map.
+(declaim (inline n-memory-map-entries memory-map-entry-start memory-map-entry-end))
 (defun n-memory-map-entries ()
   (sys.int::memref-unsigned-byte-64
    (+ *boot-information-page*
@@ -158,13 +166,19 @@
    1))
 
 (sys.int::defglobal *physical-lock*)
+(sys.int::defglobal *physical-page-exists-hint* 0
+  "Most recently matching boot memory map entry; checked again on every lookup.")
 
 ;; Bootloader does everything for us. How kind.
 (defun initialize-physical-allocator ()
   (when (not (boundp '*physical-lock*))
     ;; First boot.
     (setf *physical-lock* :unlocked
-          *verbose-physical-allocation* nil)))
+          *verbose-physical-allocation* nil))
+  ;; Reset on every boot (before INITIALIZE-LISP replays toplevel DEFGLOBAL
+  ;; initializers) so early RELEASE-PHYSICAL-PAGES sees a bound, valid hint for
+  ;; the current boot memory map.
+  (setf *physical-page-exists-hint* 0))
 
 (declaim (inline verbose-physical-allocation-p))
 (defun verbose-physical-allocation-p ()
@@ -246,47 +260,77 @@ If MANDATORY-P is non-NIL, it should be a string describing the allocation."
     frame))
 
 (defun physical-page-exists (page-number)
-  (let ((page (* page-number +4k-page-size+)))
-    (dotimes (i (n-memory-map-entries) nil)
+  (let ((page (* page-number +4k-page-size+))
+        (count (n-memory-map-entries))
+        (hint *physical-page-exists-hint*))
+    ;; The hint is a single atomic value. Validate the range on every lookup,
+    ;; so another CPU changing the hint cannot change the answer.
+    (when (and (<= 0 hint)
+               (< hint count)
+               (<= (memory-map-entry-start hint) page)
+               (< page (memory-map-entry-end hint)))
+      (return-from physical-page-exists t))
+    (dotimes (i count nil)
       (when (and (<= (memory-map-entry-start i) page)
                  (< page (memory-map-entry-end i)))
+        (setf *physical-page-exists-hint* i)
         (return t)))))
 
 (defun release-physical-pages-1 (page-number n-pages buddy-allocator-address max-order)
   (let ((bin (integer-length (1- n-pages))))
     (loop
+       (when (eql bin (1- max-order))
+         (return))
        (let ((buddy (logxor page-number (ash 1 bin))))
          ;; Is buddy available?
-         (when (or (eql bin (1- max-order))
-                   (not (physical-page-exists buddy))
-                   (not (eql (physical-page-frame-type buddy) :free))
-                   (and (eql (physical-page-frame-type buddy) :free)
-                        (not (eql (physical-page-frame-bin buddy) bin))))
+         (when (not (physical-page-exists buddy))
            (return))
+         (let ((buddy-flags (physical-page-frame-flags buddy)))
+           ;; Type 1 is :FREE; (byte 8 8) holds the buddy bin when free.
+           (when (or (not (eql (ldb (byte 8 0) buddy-flags) 1))
+                     (not (eql (ldb (byte 8 8) buddy-flags) bin)))
+             (return)))
          (when (verbose-physical-allocation-p)
            (debug-print-line "Merge frame " page-number " buddy " buddy " order " bin " other " (physical-page-frame-bin buddy)))
          ;; Combine with buddy.
          ;; Remove buddy from freelist.
-         (when (eql (physical-buddy-bin-head buddy-allocator-address bin) buddy)
-           (setf (physical-buddy-bin-head buddy-allocator-address bin) (physical-page-frame-next buddy)))
-         (when (physical-page-frame-next buddy)
-           (setf (physical-page-frame-prev (physical-page-frame-next buddy)) (physical-page-frame-prev buddy)))
-         (when (physical-page-frame-prev buddy)
-           (setf (physical-page-frame-next (physical-page-frame-prev buddy)) (physical-page-frame-next buddy)))
+         (let ((next (physical-page-frame-next buddy))
+               (prev (physical-page-frame-prev buddy)))
+           (when (eql (physical-buddy-bin-head buddy-allocator-address bin) buddy)
+             (setf (physical-buddy-bin-head buddy-allocator-address bin) next))
+           (when next
+             (setf (physical-page-frame-prev next) prev))
+           (when prev
+             (setf (physical-page-frame-next prev) next)))
          (decf (physical-buddy-bin-count buddy-allocator-address bin))
          ;; Pages are merged.
          (incf bin)
          (when (< buddy page-number)
            (setf page-number buddy))))
     ;; Attach to freelist.
-    (setf (physical-page-frame-type page-number) :free)
-    (when (physical-buddy-bin-head buddy-allocator-address bin)
-      (setf (physical-page-frame-prev (physical-buddy-bin-head buddy-allocator-address bin)) page-number))
-    (setf (physical-page-frame-next page-number) (physical-buddy-bin-head buddy-allocator-address bin)
-          (physical-page-frame-prev page-number) nil)
-    (setf (physical-page-frame-bin page-number) bin)
-    (setf (physical-buddy-bin-head buddy-allocator-address bin) page-number)
-    (incf (physical-buddy-bin-count buddy-allocator-address bin))))
+    (let ((head (physical-buddy-bin-head buddy-allocator-address bin)))
+      (setf (physical-page-frame-type page-number) :free)
+      (when head
+        (setf (physical-page-frame-prev head) page-number))
+      (setf (physical-page-frame-next page-number) head
+            (physical-page-frame-prev page-number) nil)
+      (setf (physical-page-frame-bin page-number) bin)
+      (setf (physical-buddy-bin-head buddy-allocator-address bin) page-number)
+      (incf (physical-buddy-bin-count buddy-allocator-address bin)))))
+
+(defconstant +physical-release-batch-size+ 64)
+
+(defun release-physical-pages-unlocked (page-number n-pages)
+  (cond ((< page-number (truncate #x100000000 +4k-page-size+))
+         (release-physical-pages-1 page-number
+                                   n-pages
+                                   +boot-information-32-bit-physical-buddy-bins-offset+
+                                   +n-32-bit-physical-buddy-bins+))
+        (t
+         (release-physical-pages-1 page-number
+                                   n-pages
+                                   +boot-information-64-bit-physical-buddy-bins-offset+
+                                   +n-64-bit-physical-buddy-bins+))))
 
 (defun release-physical-pages (page-number n-pages)
   (ensure (not (zerop n-pages)) "Tried to free 0 frames.")
@@ -299,16 +343,33 @@ If MANDATORY-P is non-NIL, it should be a string describing the allocation."
     (debug-print-line "Freeing " n-pages " pages " page-number))
   (safe-without-interrupts (page-number n-pages)
     (with-symbol-spinlock (*physical-lock*)
-      (cond ((< page-number (truncate #x100000000 +4k-page-size+))
-             (release-physical-pages-1 page-number
-                                       n-pages
-                                       +boot-information-32-bit-physical-buddy-bins-offset+
-                                       +n-32-bit-physical-buddy-bins+))
-            (t
-             (release-physical-pages-1 page-number
-                                       n-pages
-                                       +boot-information-64-bit-physical-buddy-bins-offset+
-                                       +n-64-bit-physical-buddy-bins+)))))
+      (release-physical-pages-unlocked page-number n-pages)))
+  (values))
+
+(defun release-physical-pages-batch (frames count)
+  "Release up to COUNT single physical page frames stored in wired simple-vector FRAMES.
+NIL entries are ignored. Clears processed entries in FRAMES."
+  (loop for start from 0 below count by +physical-release-batch-size+
+        for end = (min count (+ start +physical-release-batch-size+))
+        do
+           (loop for i from start below end
+                 for frame = (svref frames i)
+                 when frame
+                   do (ensure (physical-page-exists frame) "Frame " frame " does not exist.")
+                      (when mezzano.runtime::*paranoid-allocation*
+                        (dotimes (j 512)
+                          (setf (physical-memref-signed-byte-64 (ash frame 12) j) -1)))
+                      (when (verbose-physical-allocation-p)
+                        (debug-print-line "Freeing 1 pages " frame)))
+           (safe-without-interrupts (frames start end)
+             (with-symbol-spinlock (*physical-lock*)
+               (loop for i from start below end
+                     for frame = (svref frames i)
+                     when frame
+                       do (ensure (not (eql (ldb (byte 8 0) (physical-page-frame-flags frame)) 1))
+                                  "Tried to free free frame.")
+                          (release-physical-pages-unlocked frame 1)
+                          (setf (svref frames i) nil)))))
   (values))
 
 (defun physical-memory-statistics ()
