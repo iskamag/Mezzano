@@ -275,36 +275,41 @@
 (defun remove-duplicates (sequence &key from-end test test-not key (start 0) end)
   (with-test-test-not (test test-not)
     (unless key (setf key 'identity))
-    (let* ((end (or end (length sequence)))
-           (middle (etypecase sequence
-                     (list (subseq sequence start end))
-                     (vector (loop for i from start below end collect (aref sequence i)))))
-           (kept nil))
-      ;; Compare only elements inside the bounds. Earlier elements are the
-      ;; first argument to TEST, regardless of the traversal direction.
-      (do ((rest middle (cdr rest)))
-          ((null rest))
-        (let ((item (car rest)))
-          (unless (if from-end
-                      (loop for previous in kept
-                            thereis (funcall test (funcall key previous) (funcall key item)))
-                      (loop for later in (cdr rest)
-                            thereis (funcall test (funcall key item) (funcall key later))))
-            (push item kept))))
-      (setf kept (nreverse kept))
-      (etypecase sequence
-        (list (nconc (subseq sequence 0 start)
-                     kept
-                     (subseq sequence end)))
-        (vector
-         (let ((result (make-array (length sequence)
-                                   :element-type (array-element-type sequence)
-                                   :fill-pointer 0)))
-           (loop for i below start do (vector-push (aref sequence i) result))
-           (dolist (item kept) (vector-push item result))
-           (loop for i from end below (length sequence)
-                 do (vector-push (aref sequence i) result))
-           (subseq result 0)))))))
+    (let* ((len (length sequence))
+           (end (or end len)))
+      (check-type start (integer 0))
+      (check-type end (integer 0))
+      (unless (<= 0 start end len)
+        (error "Invalid bounding index designators ~S and ~S for ~S." start end sequence))
+      (let ((middle (etypecase sequence
+                      (list (subseq sequence start end))
+                      (vector (loop for i from start below end collect (aref sequence i)))))
+            (kept nil))
+        ;; Compare only elements inside the bounds. Earlier elements are the
+        ;; first argument to TEST, regardless of the traversal direction.
+        (do ((rest middle (cdr rest)))
+            ((null rest))
+          (let ((item (car rest)))
+            (unless (if from-end
+                        (loop for previous in kept
+                              thereis (funcall test (funcall key previous) (funcall key item)))
+                        (loop for later in (cdr rest)
+                              thereis (funcall test (funcall key item) (funcall key later))))
+              (push item kept))))
+        (setf kept (nreverse kept))
+        (etypecase sequence
+          (list (nconc (subseq sequence 0 start)
+                       kept
+                       (subseq sequence end)))
+          (vector
+           (let ((result (make-array len
+                                     :element-type (array-element-type sequence)
+                                     :fill-pointer 0)))
+             (loop for i below start do (vector-push (aref sequence i) result))
+             (dolist (item kept) (vector-push item result))
+             (loop for i from end below len
+                   do (vector-push (aref sequence i) result))
+             (subseq result 0))))))))
 
 (defun delete-duplicates (sequence &key from-end test test-not (start 0) end key)
   (remove-duplicates sequence
@@ -979,7 +984,6 @@
                   :key key
                   :start start
                   :end end
-                  :count count
                   :from-end from-end
                   :count count))
 
