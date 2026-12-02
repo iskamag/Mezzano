@@ -20,7 +20,14 @@
     (check (mismatch '(0 1 2 3 4) '(0 1 2 9 4) :start1 1 :start2 1 :from-end t) 4)
     (check (mismatch '(1 2 3) '(2 3) :from-end t) 1)
     (check (mismatch '(2 3) '(1 2 3) :from-end t) 0)
-    (check (mismatch '(0 1 2 3 9) '(8 1 2 3 7) :start1 1 :end1 4 :start2 1 :end2 4 :from-end t) nil))
+    (check (mismatch '(0 1 2 3 9) '(8 1 2 3 7) :start1 1 :end1 4 :start2 1 :end2 4 :from-end t) nil)
+    (check (nsubstitute-if-not 0 #'evenp (list 1 2 3 4 5) :count 2 :from-end t) '(1 2 0 4 0))
+    (dolist (bad '((#(1 2 3) 2 1) (#(1 2 3) 0 5) ((1 2 3) 2 1)))
+      (let ((signaled nil))
+        (handler-case
+            (remove-duplicates (first bad) :start (second bad) :end (third bad))
+          (error () (setf signaled t)))
+        (check signaled t))))
   (format t "Sequence range regressions: ~D checks passed.~%" checks))
 
 (mezzano.supervisor:debug-print-line "SEQUENCE-RANGES-GUEST-PASSED")
