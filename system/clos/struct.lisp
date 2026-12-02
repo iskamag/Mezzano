@@ -264,7 +264,7 @@
          (old-recipe (and token (boundp token) (symbol-value token)))
          (old-initializer (cdr (assoc slot-name (getf old-recipe :initializers))))
          (initializer (cdr (assoc slot-name (getf recipe :initializers)))))
-    (cond ((null slot) (funcall old-default))
+    (cond ((null slot) nil)
           ((and (equal old-form (slot-definition-initform slot))
                 (eq old-initializer initializer))
            (funcall old-default))
@@ -273,15 +273,34 @@
 
 (defun construct-rebuilt-standard (name initargs)
   (let* ((class (find-class name))
-         (arguments
-           (loop for slot in (class-slots class)
-                 for slot-name = (slot-definition-name slot)
-                 for key = (intern (string slot-name) 'keyword)
-                 append (multiple-value-bind (found-key value foundp)
-                            (get-properties initargs (list key))
-                          (declare (ignore found-key))
-                          (when foundp (list (cons slot-name value)))))))
-    (construct-rebuilt-boa name arguments nil)))
+         (slots (class-slots class))
+         (valid-keys (loop for slot in slots
+                           collect (intern (string (slot-definition-name slot)) 'keyword)))
+         (aok nil))
+    (do ((itr initargs (cddr itr)))
+        ((endp itr))
+      (when (null (cdr itr))
+        (error "Odd number of arguments")))
+    (do ((itr initargs (cddr itr)))
+        ((endp itr))
+      (when (eql (car itr) :allow-other-keys)
+        (setf aok (cadr itr))
+        (return)))
+    (unless aok
+      (do ((itr initargs (cddr itr)))
+          ((endp itr))
+        (unless (or (eql (car itr) :allow-other-keys)
+                    (member (car itr) valid-keys))
+          (error "Invalid initarg ~S" (car itr)))))
+    (let ((arguments
+            (loop for slot in slots
+                  for slot-name = (slot-definition-name slot)
+                  for key in valid-keys
+                  append (multiple-value-bind (found-key value foundp)
+                             (get-properties initargs (list key))
+                           (declare (ignore found-key))
+                           (when foundp (list (cons slot-name value)))))))
+      (construct-rebuilt-boa name arguments nil))))
 
 (defun construct-rebuilt-boa (name arguments old-defaults &optional token)
   (let* ((class (find-class name))
@@ -469,6 +488,9 @@
     (when (and parent-changed
                (member existing-class (safe-class-precedence-list new-parent)))
       (error "Cannot make ~S a subclass of its own descendant ~S."
+             (class-name existing-class) (class-name new-parent)))
+    (when (and new-parent (class-sealed new-parent))
+      (error "Cannot define structure ~S including sealed parent ~S."
              (class-name existing-class) (class-name new-parent)))
     (when (and (structure-has-direct-subclasses-p existing-class)
                (or refresh-initializers
