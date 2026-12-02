@@ -209,21 +209,23 @@
      512 ; FPU state
      (* 20 8))) ; GPRs
 
-(defun ensure-thread-state-conversion-context ()
-  ;; Foothold/unsleep callers own the world stop. The pager runs with IRQs
-  ;; off on a wired stack and commits target pages before constructing frames.
-  ;; These are the existing exclusions protecting copies of saved registers.
+(defun ensure-thread-state-conversion-context (thread)
+  ;; Foothold/unsleep callers own the world stop. The pager either holds
+  ;; non-blocking pseudo-atomic exclusion (blocking any new world stop/GC)
+  ;; or is servicing *WORLD-STOPPER* itself while it waits on the pager.
   (let ((self (current-thread)))
     (ensure (or (eql *world-stopper* self)
                 (and (eql self sys.int::*pager-thread*)
-                     (not (sys.int::%interrupt-state))))
+                     (or (eql *world-stopper* thread)
+                         (and (not *world-stopper*)
+                              (> *pseudo-atomic-thread-count* 0)))))
             "Thread-state conversion without world-stop or pager exclusion"))
   (when (not (sys.int::%interrupt-state))
     (ensure-on-wired-stack)))
 
 (defun convert-thread-to-partial-save (thread)
   (when (thread-full-save-p thread)
-    (ensure-thread-state-conversion-context)
+    (ensure-thread-state-conversion-context thread)
     ;; Push the current full save state on the stack and create an interrupt frame.
     (let ((sp (thread-state-rsp thread)))
       (decf sp (+ (* +thread-mv-slots-size+ 8)
@@ -259,7 +261,7 @@
                 (thread-full-save-p thread) nil))))))
 
 (defun force-call-on-thread (thread function &optional (argument nil argumentp))
-  (ensure-thread-state-conversion-context)
+  (ensure-thread-state-conversion-context thread)
   (convert-thread-to-partial-save thread)
   ;; Read the pageable stack and function header before atomic publication.
   ;; The caller's exclusion prevents copied/staged values from being moved by

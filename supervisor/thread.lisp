@@ -1011,21 +1011,80 @@ footholds will be reenabled, otherwise footholds will stay inhibited."
 
 (defun %resume-the-world (sp fp)
   (declare (ignore sp fp))
-  (acquire-stw-locks)
-  (cond ((not (wait-queue-empty-p *pending-world-stoppers*))
-         ;; If there is another thread waiting to stop, hand over directly to them.
-         (let ((thread (pop-wait-queue *pending-world-stoppers*)))
-           (setf *world-stopper* thread)
-           (wake-thread-1 thread)))
-        (t
-         ;; Wake any PA threads & resume the world.
-         (setf *world-stopper* nil)
-         (loop
-            until (wait-queue-empty-p *pending-pseudo-atomics*)
-            do
-              (wake-thread-1 (pop-wait-queue *pending-pseudo-atomics*))
-              (incf *pseudo-atomic-thread-count*))))
-  (release-stw-locks))
+  (let ((resumed nil))
+    (acquire-stw-locks)
+    (cond ((not (wait-queue-empty-p *pending-world-stoppers*))
+           ;; If there is another thread waiting to stop, hand over directly to them.
+           (let ((thread (pop-wait-queue *pending-world-stoppers*)))
+             (setf *world-stopper* thread)
+             (wake-thread-1 thread)))
+          (t
+           ;; Wake any PA threads & resume the world.
+           (setf *world-stopper* nil
+                 resumed t)
+           (loop
+              until (wait-queue-empty-p *pending-pseudo-atomics*)
+              do
+                (wake-thread-1 (pop-wait-queue *pending-pseudo-atomics*))
+                (incf *pseudo-atomic-thread-count*))))
+    (release-stw-locks)
+    (when resumed
+      (wake-pager-for-deferred-threads))))
+
+(defun try-enter-pseudo-atomic-for-pager (thread)
+  ;; Non-blocking exclusion for the pager thread:
+  ;; - If THREAD itself owns the world stop, no concurrent GC can run.
+  ;; - If no world stop is active, increment *PSEUDO-ATOMIC-THREAD-COUNT* to
+  ;;   prevent any new world stop from starting during conversion.
+  ;; - Otherwise another thread holds the world stop; return NIL so the pager
+  ;;   can defer THREAD without deadlocking *WORLD-STOPPER* page faults.
+  (safe-without-interrupts (thread)
+    (acquire-stw-locks)
+    (prog1
+        (cond ((eql *world-stopper* thread)
+               :world-stopper)
+              ((not *world-stopper*)
+               (incf *pseudo-atomic-thread-count*)
+               :pseudo-atomic)
+              (t
+               nil))
+      (release-stw-locks))))
+
+(defun leave-pseudo-atomic-for-pager (mode)
+  (when (eql mode :pseudo-atomic)
+    (%call-on-wired-stack-without-interrupts #'%leave-pseudo-atomic nil)))
+
+(defun defer-pager-thread-until-world-resumes (thread)
+  ;; Lock order matches the rest of the pager: *PAGER-LOCK* -> STW locks.
+  (safe-without-interrupts (thread)
+    (with-symbol-spinlock (*pager-lock*)
+      (acquire-stw-locks)
+      (cond (*world-stopper*
+             (setf (thread-queue-next thread) *pager-deferred-threads*
+                   *pager-deferred-threads* thread)
+             (release-stw-locks)
+             t)
+            (t
+             (release-stw-locks)
+             nil)))))
+
+(defun wake-pager-for-deferred-threads ()
+  (when (and (boundp '*pager-deferred-threads*)
+             *pager-deferred-threads*)
+    (with-symbol-spinlock (*pager-lock*)
+      (when *pager-deferred-threads*
+        (let ((tail *pager-deferred-threads*))
+          (loop while (thread-queue-next tail)
+                do (setf tail (thread-queue-next tail)))
+          (setf (thread-queue-next tail) *pager-waiting-threads*
+                *pager-waiting-threads* *pager-deferred-threads*
+                *pager-deferred-threads* nil))
+        (acquire-global-thread-lock)
+        (when (and (eql (thread-state sys.int::*pager-thread*) :sleeping)
+                   (eql (thread-wait-item sys.int::*pager-thread*) '*pager-waiting-threads*))
+          (setf (thread-state sys.int::*pager-thread*) :runnable)
+          (push-run-queue sys.int::*pager-thread*))
+        (release-global-thread-lock)))))
 
 (defun call-with-world-stopped (thunk)
   (let ((self (current-thread)))
