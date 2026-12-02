@@ -1545,16 +1545,25 @@ has only has class specializer."
 (sys.int::defglobal *gf-inline-cache-invalidator* nil)
 (defvar *gf-publication-hook* nil)
 
+(defmacro with-gf-publication-lock ((state) &body body)
+  ;; CLOS cache locks are acquired on slow dispatch paths (including from
+  ;; thread-pool workers). Inhibit thread-pool blocking hijack so contention
+  ;; on these locks never re-enters CLOS via THREAD-POOL-BLOCK.
+  `(mezzano.supervisor:inhibit-thread-pool-blocking-hijack
+     (mezzano.supervisor:with-mutex ((gf-publication-state-lock ,state))
+       ,@body)))
+
 (defun gf-publication-state (gf)
-  (mezzano.supervisor:with-mutex (*gf-publication-states-lock*)
-    (or (gethash gf *gf-publication-states*)
-        (setf (gethash gf *gf-publication-states*)
-              (%make-gf-publication-state
-               (mezzano.supervisor:make-mutex `(gf-publication ,gf)))))))
+  (mezzano.supervisor:inhibit-thread-pool-blocking-hijack
+    (mezzano.supervisor:with-mutex (*gf-publication-states-lock*)
+      (or (gethash gf *gf-publication-states*)
+          (setf (gethash gf *gf-publication-states*)
+                (%make-gf-publication-state
+                 (mezzano.supervisor:make-mutex `(gf-publication ,gf))))))))
 
 (defun gf-publication-snapshot (gf)
   (let ((state (gf-publication-state gf)))
-    (mezzano.supervisor:with-mutex ((gf-publication-state-lock state))
+    (with-gf-publication-lock (state)
       (values (gf-publication-state-epoch state)
               (classes-to-emf-table gf)))))
 
@@ -1575,7 +1584,7 @@ has only has class specializer."
 (defun publish-gf-single-dispatch-entry (gf epoch emf-table class entry &optional (kind :single-dispatch-entry))
   (invoke-gf-publication-hook gf kind)
   (let ((state (gf-publication-state gf)))
-    (mezzano.supervisor:with-mutex ((gf-publication-state-lock state))
+    (with-gf-publication-lock (state)
       (when (and (eql (gf-publication-state-epoch state) epoch)
                  (single-dispatch-emf-table-p emf-table)
                  (eq emf-table (classes-to-emf-table gf)))
@@ -1585,7 +1594,7 @@ has only has class specializer."
 (defun publish-gf-emf-cache-entry (gf epoch emf-table args emfun)
   (invoke-gf-publication-hook gf :emf-cache-entry)
   (let ((state (gf-publication-state gf)))
-    (mezzano.supervisor:with-mutex ((gf-publication-state-lock state))
+    (with-gf-publication-lock (state)
       (when (and (eql (gf-publication-state-epoch state) epoch)
                  (emf-cache-p emf-table)
                  (eq emf-table (classes-to-emf-table gf)))
@@ -1595,7 +1604,7 @@ has only has class specializer."
 (defun publish-gf-discriminator (gf epoch discriminator &optional (kind :discriminator))
   (invoke-gf-publication-hook gf kind)
   (let ((state (gf-publication-state gf)))
-    (mezzano.supervisor:with-mutex ((gf-publication-state-lock state))
+    (with-gf-publication-lock (state)
       (when (eql (gf-publication-state-epoch state) epoch)
         (set-funcallable-instance-function gf discriminator)
         t))))
@@ -1603,7 +1612,7 @@ has only has class specializer."
 (defun publish-gf-discriminator-and-table (gf epoch new-table new-discriminator &optional (kind :discriminator-and-table))
   (invoke-gf-publication-hook gf kind)
   (let ((state (gf-publication-state gf)))
-    (mezzano.supervisor:with-mutex ((gf-publication-state-lock state))
+    (with-gf-publication-lock (state)
       (when (eql (gf-publication-state-epoch state) epoch)
         (incf (gf-publication-state-epoch state))
         (clear-retired-gf-table (classes-to-emf-table gf))
@@ -1619,7 +1628,7 @@ has only has class specializer."
                          (list (length (safe-generic-function-relevant-arguments gf))
                                (argument-reordering-table gf)
                                (make-emf-cache-level gf '())))))
-        (when (mezzano.supervisor:with-mutex ((gf-publication-state-lock state))
+        (when (with-gf-publication-lock (state)
                 (let ((current (classes-to-emf-table gf)))
                   (cond ((single-dispatch-emf-table-p current)
                          (incf (gf-publication-state-epoch state))
@@ -1722,7 +1731,7 @@ has only has class specializer."
                                          #'compute-discriminating-function)
                                      gf))
          (state (gf-publication-state gf)))
-    (mezzano.supervisor:with-mutex ((gf-publication-state-lock state))
+    (with-gf-publication-lock (state)
       (incf (gf-publication-state-epoch state))
       (clear-retired-gf-table (classes-to-emf-table gf))
       (setf (classes-to-emf-table gf) new-table)
@@ -2321,15 +2330,17 @@ has only has class specializer."
 
 (defun register-redefinition-flusher (gf class)
   "Cause GF's EMF table to be flushed when CLASS is redefined."
-  (mezzano.supervisor:with-mutex (*redefinition-flush-table-lock*)
-    (pushnew gf (gethash class *redefinition-flush-table* '()))))
+  (mezzano.supervisor:inhibit-thread-pool-blocking-hijack
+    (mezzano.supervisor:with-mutex (*redefinition-flush-table-lock*)
+      (pushnew gf (gethash class *redefinition-flush-table* '())))))
 
 (defun flush-emf-tables-on-class-redefinition (class)
   ;; CLASS is being redefined, flush any associated EMF tables and wipe away the entry.
-  (let ((gfs (mezzano.supervisor:with-mutex (*redefinition-flush-table-lock*)
-               (prog1
-                   (gethash class *redefinition-flush-table*)
-                 (remhash class *redefinition-flush-table*)))))
+  (let ((gfs (mezzano.supervisor:inhibit-thread-pool-blocking-hijack
+               (mezzano.supervisor:with-mutex (*redefinition-flush-table-lock*)
+                 (prog1
+                     (gethash class *redefinition-flush-table*)
+                   (remhash class *redefinition-flush-table*))))))
     (dolist (gf gfs)
       (reset-gf-emf-table gf))))
 
