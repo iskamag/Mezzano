@@ -204,12 +204,16 @@
     (:force-output)
     (:start-line-p *debug-serial-at-line-start*)))
 
+(sys.int::defglobal *debug-serial-reinit* nil)
+
 (defun initialize-debug-serial (io-port io-shift io-read-fn io-write-fn irq baud &optional (reinit t))
   (setf *debug-serial-io-port* io-port
         *debug-serial-io-shift* io-shift
         *debug-serial-read-fn* io-read-fn
         *debug-serial-irq* irq
         *debug-serial-irq-attachment* nil
+        *debug-serial-rx-fifo* nil
+        *debug-serial-reinit* reinit
         *debug-serial-baud* baud
         *debug-serial-write-fn* io-write-fn
         *debug-serial-lock* :unlocked
@@ -219,7 +223,7 @@
   (when reinit
     (let ((divisor (truncate 115200 baud)))
       (setf
-       ;; Turn interrupts off.
+       ;; Turn interrupts off until INITIALIZE-DEBUG-SERIAL-READS attaches the IRQ.
        (uart-16550-reg +serial-IER+) #x00
        ;; DLAB on.
        (uart-16550-reg +serial-LCR+) +serial-lcr-dlab+
@@ -237,9 +241,7 @@
        ;; Enable RTS, DTR, and enable aux output 2, required for IRQs.
        (uart-16550-reg +serial-MCR+) (logior +serial-mcr-data-terminal-ready+
                                              +serial-mcr-request-to-send+
-                                             +serial-mcr-auxiliary-output-2+)
-       ;; Enable RX interrupts.
-       (uart-16550-reg +serial-IER+) +serial-ier-received-data-available+)))
+                                             +serial-mcr-auxiliary-output-2+))))
   (debug-set-output-pseudostream #'debug-serial-stream))
 
 (defun debug-serial-read-byte-1-blocking ()
@@ -259,7 +261,7 @@
 
 (defconstant +debug-serial-rx-fifo-size+ 1024)
 
-(sys.int::defglobal *debug-serial-rx-fifo*)
+(sys.int::defglobal *debug-serial-rx-fifo* nil)
 
 (defun initialize-debug-serial-reads ()
   ;; IRQ setup cannot be done in initialize-debug-serial because that runs
@@ -268,16 +270,22 @@
     (setf *debug-serial-rx-fifo* (make-irq-fifo +debug-serial-rx-fifo-size+
                                                :element-type '(unsigned-byte 8)
                                                :name "Debug serial receive"))
-    ;; Discard anything that arrived before the IRQ was attached.
-    (loop
-       (when (not (logbitp +serial-lsr-data-available+
-                            (uart-16550-reg +serial-LSR+)))
-         (return))
-       (uart-16550-reg +serial-RBR+))
+    ;; Attach and unmask the IRQ while UART RX interrupts are disabled so no
+    ;; rising edge is lost on edge-triggered ISA IRQs.
+    (setf (uart-16550-reg +serial-IER+) #x00)
     (setf *debug-serial-irq-attachment*
           (irq-attach (platform-irq *debug-serial-irq*)
                       'debug-serial-irq-handler
-                      'debug-serial-irq))))
+                      'debug-serial-irq))
+    ;; Discard stale bytes and enable RX interrupts atomically relative to the
+    ;; local CPU so any subsequent arrival raises a clean edge.
+    (without-interrupts
+      (loop
+         (when (not (logbitp +serial-lsr-data-available+
+                              (uart-16550-reg +serial-LSR+)))
+           (return))
+         (uart-16550-reg +serial-RBR+))
+      (setf (uart-16550-reg +serial-IER+) +serial-ier-received-data-available+))))
 
 (defun debug-serial-rx-fill ()
   "Drain the UART receive FIFO into the software FIFO. Runs in IRQ context."
