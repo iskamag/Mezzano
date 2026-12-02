@@ -77,9 +77,7 @@
         (setf (aref job +phase+) :running
               (aref job +action+) nil
               (aref job +restarts+) nil)))
-    (if (eq action :abort)
-        (throw 'abort-agent-job :aborted)
-        (invoke-restart (nth (1- action) restarts)))))
+    (values action restarts)))
 
 (defclass job-input-stream (mezzano.gray:unread-char-mixin
                             mezzano.gray:fundamental-character-input-stream)
@@ -150,7 +148,7 @@
     (with-open-file (s (job-path id "values.txt") :direction :output
                        :if-exists :supersede :if-does-not-exist :create
                        :external-format :utf-8)
-      (let ((*print-readably* nil) (*print-circle* t)
+      (let ((*print-readably* nil) (*print-pretty* t) (*print-circle* t)
             (*print-length* 100) (*print-level* 12))
         (if values
             (dolist (value values) (write value :stream s) (terpri s))
@@ -170,10 +168,16 @@
           (lambda (condition)
             ;; If reporting the debugger itself fails, do not enter the global
             ;; debugger on a second thread or claim that the job succeeded.
-            (handler-case (debug-job id job condition)
-              (error (c)
-                (record-failure id c)
-                (throw 'abort-agent-job :failed))))))
+            ;; Execute the chosen restart outside HANDLER-CASE so errors raised
+            ;; by a restart re-enter the debugger instead of failing the harness.
+            (multiple-value-bind (action restarts)
+                (handler-case (debug-job id job condition)
+                  (error (c)
+                    (record-failure id c)
+                    (throw 'abort-agent-job :failed)))
+              (if (eq action :abort)
+                  (throw 'abort-agent-job :aborted)
+                  (invoke-restart (nth (1- action) restarts)))))))
     (unwind-protect
          (setf outcome
                (catch 'abort-agent-job

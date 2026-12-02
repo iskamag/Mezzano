@@ -165,19 +165,21 @@ def command_form(action, job_id, index, token, input_ref=None, generation=None):
     if action == "input":
         args += " " + lisp_string(input_ref) + " " + str(generation)
     # Resolve the function after LOAD so the form can be read before the
-    # package exists.  The marker is only emitted after the operation returns.
-    return ("(handler-case (let* ((p (find-package \"MEZZANO.AGENT-HARNESS\")) "
-            "(v (and p (find-symbol \"*PROTOCOL-VERSION*\" p)))) "
-            "(unless (and (equal (mezzano.supervisor:thread-name "
+    # package exists.  Qualify all CL symbols in case the listener's *PACKAGE*
+    # does not :USE :CL, and print SYMBOL-NAME so *PRINT-CASE* cannot alter the
+    # marker.  The marker is only emitted after the operation returns.
+    return ("(cl:handler-case (cl:let* ((p (cl:find-package \"MEZZANO.AGENT-HARNESS\")) "
+            "(v (cl:and p (cl:find-symbol \"*PROTOCOL-VERSION*\" p)))) "
+            "(cl:unless (cl:and (cl:equal (mezzano.supervisor:thread-name "
             "(mezzano.supervisor:current-thread)) \"Debug Serial Lisp Listener\") "
-            "(zerop mezzano.internals::*debugger-depth*)) "
-            "(error \"Serial reader is not the idle listener\")) "
-            "(unless (and v (boundp v) (eql (symbol-value v) 3)) "
-            "(load (merge-pathnames \"tools/agent-harness/guest.lisp\" "
+            "(cl:zerop mezzano.internals::*debugger-depth*)) "
+            "(cl:error \"Serial reader is not the idle listener\")) "
+            "(cl:unless (cl:and v (cl:boundp v) (cl:eql (cl:symbol-value v) 3)) "
+            "(cl:load (cl:merge-pathnames \"tools/agent-harness/guest.lisp\" "
             "mezzano.internals::*mezzano-source-path*)) "
-            "(setf p (find-package \"MEZZANO.AGENT-HARNESS\"))) "
-            f"(format t \"~%{token} ~A~%\" (funcall (find-symbol \"{fn}\" p) {args}))) "
-            f"(error (c) (format t \"~%{token} ERROR~%~A~%\" c)))")
+            "(cl:setf p (cl:find-package \"MEZZANO.AGENT-HARNESS\"))) "
+            f"(cl:format cl:t \"~%{token} ~A~%\" (cl:symbol-name (cl:funcall (cl:find-symbol \"{fn}\" p) {args})))) "
+            f"(cl:error (c) (cl:format cl:t \"~%{token} ERROR~%~A~%\" c)))")
 
 
 class SerialFailure(Exception):
@@ -247,10 +249,13 @@ def serial_command(path, form, token, timeout):
         # Mezzano READ may wait for a delimiter after the final parenthesis.
         # All form bytes have already been echoed, so the final newline is the
         # only unacknowledged UART byte and cannot expose the token in the echo.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([], [serial], [], max(0, remaining))[1]:
+            raise TimeoutError("timed out writing newline to serial socket")
         serial.sendall(b"\n")
         transmitted += 1
         response = bytearray()
-        marker = re.compile(re.escape(token.encode("ascii")) + rb" ([A-Z-]+)\r?\n")
+        marker = re.compile(re.escape(token.encode("ascii")) + rb" ([A-Za-z-]+)\r?\n")
         reply = None
         prompt = re.compile(rb"(?:^|\n)[^\r\n\[\]<>]+> ")
         while True:
@@ -263,7 +268,7 @@ def serial_command(path, form, token, timeout):
             match = marker.search(response)
             if match:
                 if reply is None:
-                    reply = match.group(1).decode("ascii")
+                    reply = match.group(1).decode("ascii").upper()
                     # The operation is already confirmed. Do not hold up
                     # unrelated dispatchers for the full command timeout if
                     # the listener fails to return to its prompt afterwards.
