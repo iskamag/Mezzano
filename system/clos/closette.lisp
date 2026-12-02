@@ -1981,13 +1981,22 @@ has only has class specializer."
 
 (defun std-add-dependent (metaobject dependent weak)
   ;; TODO: Make this more thread safe
-  (let ((dependents (std-slot-value metaobject 'dependents)))
-    (unless (loop for existing in dependents
-                    thereis (if (mezzano.extensions:weak-pointer-p existing)
-                                (eql (mezzano.extensions:weak-pointer-value existing)
-                                     dependent)
-                                (eql existing dependent)))
-      (push dependent (std-slot-value metaobject 'dependents))))
+  (let* ((dependents (remove-if (lambda (existing)
+                                  (and (mezzano.extensions:weak-pointer-p existing)
+                                       (null (mezzano.extensions:weak-pointer-value existing))))
+                                (std-slot-value metaobject 'dependents)))
+         (present (loop for existing in dependents
+                        thereis (if (mezzano.extensions:weak-pointer-p existing)
+                                    (eql (mezzano.extensions:weak-pointer-value existing)
+                                         dependent)
+                                    (eql existing dependent)))))
+    (setf (std-slot-value metaobject 'dependents)
+          (if present
+              dependents
+              (cons (if weak
+                        (mezzano.extensions:make-weak-pointer dependent)
+                        dependent)
+                    dependents))))
   (values))
 
 (defun safe-add-dependent (metaobject dependent)
@@ -1997,7 +2006,9 @@ has only has class specializer."
   (setf (std-slot-value metaobject 'dependents)
         (remove-if (lambda (x)
                      (if (mezzano.extensions:weak-pointer-p x)
-                         (eql (mezzano.extensions:weak-pointer-value x) dependent)
+                         (let ((val (mezzano.extensions:weak-pointer-value x)))
+                           (or (null val)
+                               (eql val dependent)))
                          (eql x dependent)))
                    (std-slot-value metaobject 'dependents)))
   (values))
@@ -2008,7 +2019,7 @@ has only has class specializer."
 (defun std-map-dependents (metaobject function)
   (loop for dep in (std-slot-value metaobject 'dependents)
         do (if (mezzano.extensions:weak-pointer-p dep)
-               (let ((val (mezzano.extensions:weak-pointer-value x)))
+               (let ((val (mezzano.extensions:weak-pointer-value dep)))
                  (when val (funcall function val)))
                (funcall function dep)))
   (values))
