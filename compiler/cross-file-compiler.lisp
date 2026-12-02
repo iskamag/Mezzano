@@ -221,6 +221,7 @@
            (*compile-file-truename* (truename *compile-file-pathname*))
            (sys.int::*top-level-form-number* 0)
            (mezzano.compiler::*load-time-value-hook* 'sys.int::compile-file-load-time-value)
+           (mezzano.compiler::*file-local-inline-forms* (make-hash-table :test 'eq))
            ;; Don't persist optimize proclaimations outside COMPILE-FILE.
            (mezzano.compiler::*optimize-policy* (copy-list mezzano.compiler::*optimize-policy*))
            (*gensym-counter* 0)
