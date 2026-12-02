@@ -279,7 +279,7 @@
                       'debug-serial-irq))
     ;; Discard stale bytes and enable RX interrupts atomically relative to the
     ;; local CPU so any subsequent arrival raises a clean edge.
-    (without-interrupts
+    (safe-without-interrupts ()
       (loop
          (when (not (logbitp +serial-lsr-data-available+
                               (uart-16550-reg +serial-LSR+)))
