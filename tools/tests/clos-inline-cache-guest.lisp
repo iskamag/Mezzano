@@ -7,11 +7,6 @@
 
 (defvar *supersede-target* nil)
 
-(defclass ic-big ()
-  ((a :initarg :a :initform 1 :accessor ic-a)
-   (b :initarg :b :initform 2 :accessor ic-b)
-   (c :initarg :c :initform 3 :type (satisfies ic-supersede-pred) :accessor ic-c)))
-
 (defclass ic-small ()
   ((only :initarg :only :initform :safe :accessor ic-only)))
 
@@ -22,6 +17,11 @@
       (change-class target 'ic-small :only :untouched)
       (mezzano.extensions:gc :full t)))
   (integerp x))
+
+(defclass ic-big ()
+  ((a :initarg :a :initform 1 :accessor ic-a)
+   (b :initarg :b :initform 2 :accessor ic-b)
+   (c :initarg :c :initform 3 :type (satisfies ic-supersede-pred) :accessor ic-c)))
 
 (defclass ic-base ()
   ((x :initarg :x :initform 10 :accessor ic-x)))
