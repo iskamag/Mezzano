@@ -833,14 +833,21 @@
 
 (define-builtin sys.int::%cas-storage-header ((storage expected replacement) :z)
   (let ((old-raw (make-instance 'ir:virtual-register :kind :integer))
-        (new-raw (make-instance 'ir:virtual-register :kind :integer))
-        (actual (make-instance 'ir:virtual-register :kind :integer)))
+        (new-raw (make-instance 'ir:virtual-register :kind :integer)))
     (emit (make-instance 'ir:unbox-unsigned-byte-64-instruction
                          :source expected :destination old-raw))
     (emit (make-instance 'ir:unbox-unsigned-byte-64-instruction
                          :source replacement :destination new-raw))
-    (emit (make-instance 'x86-cmpxchg-instruction
-                         :object storage :index -1
-                         :displacement (- 8 sys.int::+tag-instance-storage+)
-                         :old old-raw :new new-raw :result actual
-                         :prefix '(lap:lock)))))
+    (emit (make-instance 'ir:move-instruction
+                         :source old-raw
+                         :destination :rax))
+    (emit (make-instance 'ir:move-instruction
+                         :source new-raw
+                         :destination :rdx))
+    (emit (make-instance 'x86-instruction
+                         :opcode 'lap:cmpxchg
+                         :prefix '(lap:lock)
+                         :operands (list (list storage (- sys.int::+tag-instance-storage+)) :rdx)
+                         :inputs (list :rax :rdx storage)
+                         :outputs '()
+                         :clobbers '(:rax)))))
