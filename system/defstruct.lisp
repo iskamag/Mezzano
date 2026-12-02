@@ -360,6 +360,10 @@
               (declaim (maybe-inline ,name))
               (defun ,name (&rest ,initargs)
                 (declare (dynamic-extent ,initargs))
+                ,@(when token
+                    `((when ,(constructor-obsolete-test token)
+                        (return-from ,name
+                          (mezzano.clos::construct-rebuilt-standard ',struct-name ,initargs)))))
                 ;; Check for allow-other-keys, invalid keys & odd-length initargs list.
                 (let ((aok nil))
                   (do ((itr ,initargs (cddr itr)))
@@ -378,10 +382,6 @@
                                                         for s in (structure-definition-slots struct-type)
                                                         collect (intern (symbol-name (structure-slot-definition-name s)) "KEYWORD"))))
                         (error "Invalid initarg ~S" (car itr))))))
-                ,@(when token
-                    `((when ,(constructor-obsolete-test token)
-                        (return-from ,name
-                          (mezzano.clos::construct-rebuilt-standard ',struct-name ,initargs)))))
                 (let ((,tmp (%allocate-struct ',struct-name)))
                   ,@(loop
                        for s in (structure-definition-slots struct-type)
