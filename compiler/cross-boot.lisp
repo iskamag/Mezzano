@@ -73,7 +73,10 @@
 (defun sys.int::%compiler-defun (name source-lambda)
   (when (or (gethash name *inline-modes*)
             (gethash name *inline-forms*))
-      (setf (gethash name *inline-forms*) source-lambda))
+    (setf (gethash name *inline-forms*) source-lambda)
+    (when (and (boundp 'mezzano.compiler::*file-local-inline-forms*)
+               (hash-table-p mezzano.compiler::*file-local-inline-forms*))
+      (setf (gethash source-lambda mezzano.compiler::*file-local-inline-forms*) t)))
   nil)
 
 (defun cas-hash-table (key hash-table default old new)
