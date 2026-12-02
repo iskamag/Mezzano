@@ -188,8 +188,11 @@
   (let ((table (fast-class-hash-table-table table)))
     (cond ((not table)
            nil)
-          ((consp table)
-           (funcall fn (car table) (cdr table)))
+          ((mezzano.extensions:weak-pointer-p table)
+           (multiple-value-bind (class value)
+               (mezzano.extensions:weak-pointer-pair table)
+             (when class
+               (funcall fn class value))))
           (t
            (dotimes (i (length table))
              (let ((slot (svref table i)))

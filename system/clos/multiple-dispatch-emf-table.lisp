@@ -120,11 +120,20 @@
               ;; This level is not present (or contains NIL), stop here.
               (return nil))))))))
 
+(defun make-empty-emf-cache-level ()
+  (%make-emf-cache-level
+   :eql-specializers (mezzano.garbage-collection.weak-objects:make-weak-alist)
+   :class-specializers (make-fast-class-hash-table)))
+
+(defun clear-emf-cache-with-level (cache n-args reordering-table top-level)
+  (mezzano.supervisor:with-mutex ((emf-cache-lock cache))
+    (setf (emf-cache-argument-count cache) n-args
+          (emf-cache-reordering-table cache) reordering-table
+          (emf-cache-top-level cache) top-level)))
+
 (defun clear-emf-cache (cache)
   (let* ((gf (emf-cache-generic-function cache))
          (n-args (length (safe-generic-function-relevant-arguments gf)))
-         (reordering-table (argument-reordering-table gf)))
-    (mezzano.supervisor:with-mutex ((emf-cache-lock cache))
-      (setf (emf-cache-argument-count cache) n-args
-            (emf-cache-reordering-table cache) reordering-table)
-      (setf (emf-cache-top-level cache) (make-emf-cache-level (emf-cache-generic-function cache) '())))))
+         (reordering-table (argument-reordering-table gf))
+         (top-level (make-emf-cache-level gf '())))
+    (clear-emf-cache-with-level cache n-args reordering-table top-level)))
