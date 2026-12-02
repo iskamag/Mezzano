@@ -281,7 +281,7 @@
                                    (progn
                                      (setf recurse (lambda (n) (+ 1 (funcall recurse (1+ n)))))
                                      (funcall recurse 0))
-                                 (sys.int::stack-overflow () :caught)))
+                                 (mezzano.internals::stack-overflow () :caught)))
                              :name "r15-stack-overflow-probe")))
                (assert (eq (first (mezzano.supervisor:thread-join thread)) :caught)))))
     (mezzano.supervisor:debug-print-line "R15 ALL PASS")
