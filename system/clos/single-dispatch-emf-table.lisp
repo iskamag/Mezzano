@@ -3,7 +3,8 @@
 (in-package :mezzano.clos)
 
 (defstruct (single-dispatch-emf-table
-             (:constructor %make-single-dispatch-emf-table (update-lock)))
+             (:constructor %make-single-dispatch-emf-table (update-lock))
+             :sealed)
   update-lock
   (table (make-fast-class-hash-table)))
 
@@ -19,25 +20,20 @@
    (single-dispatch-emf-table-table emf-table)
    class))
 
+(declaim (inline single-dispatch-emf-entry-by-object))
 (defun single-dispatch-emf-entry-by-object (emf-table object)
   (declare (optimize (speed 3) (safety 0) (debug 1))
            (type single-dispatch-emf-table emf-table))
   (let ((table (single-dispatch-emf-table-table emf-table)))
     (if (sys.int::instance-or-funcallable-instance-p object)
-        (let* ((layout (sys.int::%instance-layout object))
-               (new-instance (sys.int::layout-new-instance layout)))
-          (declare (type sys.int::layout layout))
-          (if new-instance
-              (let ((layout (sys.int::%instance-layout new-instance)))
-                (declare (type sys.int::layout layout))
-                (fast-class-hash-table-entry-known-hash
-                 table
-                 (sys.int::layout-class layout)
-                 (sys.int::layout-hash layout)))
-              (fast-class-hash-table-entry-known-hash
-               table
-               (sys.int::layout-class layout)
-               (sys.int::layout-hash layout))))
+        (loop for current = object then replacement
+              for storage = (sys.int::%instance-storage current)
+              for layout of-type sys.int::layout = (sys.int::%storage-layout storage)
+              for replacement = (sys.int::layout-new-instance layout)
+              unless replacement
+                do (return (fast-class-hash-table-entry-known-hash
+                            table (sys.int::layout-class layout)
+                            (sys.int::layout-hash layout))))
         ;; If it's not an instance, then it must be a built-in class
         (let* ((class (built-in-class-of object))
                ;; This is effectively inlining safe-class-hash when we know
@@ -51,12 +47,14 @@
                hash)))))
 
 (defun (setf single-dispatch-emf-entry) (value emf-table class)
-  (mezzano.supervisor:with-mutex ((single-dispatch-emf-table-update-lock emf-table))
-    (setf (fast-class-hash-table-entry
-           (single-dispatch-emf-table-table emf-table)
-           class)
-          value)))
+  (mezzano.supervisor:inhibit-thread-pool-blocking-hijack
+    (mezzano.supervisor:with-mutex ((single-dispatch-emf-table-update-lock emf-table))
+      (setf (fast-class-hash-table-entry
+             (single-dispatch-emf-table-table emf-table)
+             class)
+            value))))
 
 (defun clear-single-dispatch-emf-table (emf-table)
-  (mezzano.supervisor:with-mutex ((single-dispatch-emf-table-update-lock emf-table))
-    (clear-fast-class-hash-table (single-dispatch-emf-table-table emf-table))))
+  (mezzano.supervisor:inhibit-thread-pool-blocking-hijack
+    (mezzano.supervisor:with-mutex ((single-dispatch-emf-table-update-lock emf-table))
+      (clear-fast-class-hash-table (single-dispatch-emf-table-table emf-table)))))

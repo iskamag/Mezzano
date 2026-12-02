@@ -807,7 +807,7 @@ then NIL will be returned."
     for prev = (%object-ref-t fref +fref-dependents+)
     for new = (cons ptr prev)
     do
-       (when (find dependent prev)
+       (when (find dependent prev :key #'weak-pointer-value)
          (return))
        (when (eq (compare-and-swap
                   (%object-ref-t fref +fref-dependents+)
@@ -823,7 +823,7 @@ then NIL will be returned."
     for new = (loop for obj in current
                     for item = (weak-pointer-value obj)
                     when (and item (not (eql item dependent)))
-                      collect item)
+                      collect obj)
     until (eq (compare-and-swap
                (%object-ref-t fref +fref-dependents+)
                current new)
