@@ -25,92 +25,109 @@
 This does not control if inline caches are generated or not in compiled
 code, it's a runtime flag that turns cache participation on or off.")
 
+(defun inline-cache-known-header (class)
+  (mezzano.runtime::%make-instance-header
+   (class-layout class)
+   (if (typep class 'funcallable-standard-class)
+       sys.int::+object-tag-funcallable-instance+
+       sys.int::+object-tag-instance+)))
+
 (defun inline-cache-fast-reader (inline-cache gf class slot-definition)
   (let* ((slot-name (slot-definition-name slot-definition))
          (effective-slot (find slot-name (safe-class-slots class)
                                :key #'safe-slot-definition-name))
-         (known-header (mezzano.runtime::%make-instance-header
-                        (class-layout class))))
+         (known-header (inline-cache-known-header class)))
     (cond (effective-slot
            (let ((location (safe-slot-definition-location effective-slot))
                  (unbound-value *secret-unbound-value*))
              (if (consp location)
                  ;; Class-allocation cell
                  (lambda (instance)
-                   (cond ((and (sys.int::%value-has-tag-p instance sys.int::+tag-object+)
-                               (sys.int::%fast-instance-layout-eq-p instance known-header))
-                          (let ((value (cdr location)))
-                            (if (eq unbound-value value)
-                                (values (slot-unbound
-                                         (class-of instance)
-                                         instance
-                                         (if (consp location)
-                                             (car location)
-                                             (safe-slot-definition-name
-                                              slot-definition))))
-                                value)))
-                         (t
-                          (inline-cache-miss inline-cache gf instance))))
+                   (if (sys.int::%value-has-tag-p instance sys.int::+tag-object+)
+                       (let ((storage (sys.int::%instance-storage instance)))
+                         (cond ((sys.int::%fast-storage-layout-eq-p storage known-header)
+                                (let ((value (cdr location)))
+                                  (if (eq unbound-value value)
+                                      (values (slot-unbound
+                                               (class-of instance)
+                                               instance
+                                               (car location)))
+                                      value)))
+                               (t
+                                (inline-cache-miss inline-cache gf instance))))
+                       (inline-cache-miss inline-cache gf instance)))
                  ;; inline cell
                  (let ((index (mezzano.runtime::location-offset-t location)))
                    (lambda (instance)
-                     (cond ((and (sys.int::%value-has-tag-p instance sys.int::+tag-object+)
-                                 (sys.int::%fast-instance-layout-eq-p instance known-header))
-                            (let ((value (sys.int::%object-ref-t instance index)))
-                              (if (eq unbound-value value)
-                                  (values (slot-unbound
-                                           (class-of instance)
-                                           instance
-                                           (if (consp location)
-                                               (car location)
-                                               (safe-slot-definition-name
-                                                slot-definition))))
-                                  value)))
-                           (t
-                            (inline-cache-miss inline-cache gf instance))))))))
+                     (if (sys.int::%value-has-tag-p instance sys.int::+tag-object+)
+                         (let ((storage (sys.int::%instance-storage instance)))
+                           (cond ((sys.int::%fast-storage-layout-eq-p storage known-header)
+                                  (let ((value (sys.int::%storage-ref-t storage index)))
+                                    (if (eq unbound-value value)
+                                        (values (slot-unbound
+                                                 (class-of instance)
+                                                 instance
+                                                 slot-name))
+                                        value)))
+                                 (t
+                                  (inline-cache-miss inline-cache gf instance))))
+                         (inline-cache-miss inline-cache gf instance)))))))
           (t
-           ;; Slot not present, fall back on SLOT-VALUE.
+           ;; Slot not present on CLASS: guard on KNOWN-HEADER so other classes still dispatch via GF.
            (lambda (instance)
-             (slot-value instance slot-name))))))
+             (if (sys.int::%value-has-tag-p instance sys.int::+tag-object+)
+                 (let ((storage (sys.int::%instance-storage instance)))
+                   (if (sys.int::%fast-storage-layout-eq-p storage known-header)
+                       (slot-value instance slot-name)
+                       (inline-cache-miss inline-cache gf instance)))
+                 (inline-cache-miss inline-cache gf instance)))))))
 
 (defun inline-cache-fast-writer (inline-cache gf class slot-definition)
   (let* ((slot-name (slot-definition-name slot-definition))
          (effective-slot (find slot-name (safe-class-slots class)
                                :key #'safe-slot-definition-name))
-         (typecheck (safe-slot-definition-typecheck effective-slot))
-         (type (safe-slot-definition-type effective-slot))
-         (known-header (mezzano.runtime::%make-instance-header
-                        (class-layout class))))
+         (known-header (inline-cache-known-header class)))
     (cond (effective-slot
-           (let ((location (safe-slot-definition-location effective-slot)))
+           (let ((location (safe-slot-definition-location effective-slot))
+                 (typecheck (safe-slot-definition-typecheck effective-slot))
+                 (type (safe-slot-definition-type effective-slot)))
              (if (consp location)
                  ;; Class-allocation cell
                  (lambda (new-value instance)
-                   (cond ((and (sys.int::%value-has-tag-p instance sys.int::+tag-object+)
-                               (sys.int::%fast-instance-layout-eq-p instance known-header))
-                          (when (and typecheck (not (funcall typecheck new-value)))
-                            (error 'type-error
-                                   :datum new-value
-                                   :expected-type type))
-                          (setf (cdr location) new-value))
-                         (t
-                          (inline-cache-miss inline-cache gf new-value instance))))
+                   (if (sys.int::%value-has-tag-p instance sys.int::+tag-object+)
+                       (let ((storage (sys.int::%instance-storage instance)))
+                         (cond ((sys.int::%fast-storage-layout-eq-p storage known-header)
+                                (when (and typecheck (not (funcall typecheck new-value)))
+                                  (error 'type-error
+                                         :datum new-value
+                                         :expected-type type))
+                                (setf (cdr location) new-value))
+                               (t
+                                (inline-cache-miss inline-cache gf new-value instance))))
+                       (inline-cache-miss inline-cache gf new-value instance)))
                  ;; inline cell
                  (let ((index (mezzano.runtime::location-offset-t location)))
                    (lambda (new-value instance)
-                     (cond ((and (sys.int::%value-has-tag-p instance sys.int::+tag-object+)
-                                 (sys.int::%fast-instance-layout-eq-p instance known-header))
-                            (when (and typecheck (not (funcall typecheck new-value)))
-                              (error 'type-error
-                                     :datum new-value
-                                     :expected-type type))
-                            (setf (sys.int::%object-ref-t instance index) new-value))
-                           (t
-                            (inline-cache-miss inline-cache gf new-value instance))))))))
+                     (if (sys.int::%value-has-tag-p instance sys.int::+tag-object+)
+                         (let ((storage (sys.int::%instance-storage instance)))
+                           (cond ((sys.int::%fast-storage-layout-eq-p storage known-header)
+                                  (when (and typecheck (not (funcall typecheck new-value)))
+                                    (error 'type-error
+                                           :datum new-value
+                                           :expected-type type))
+                                  (setf (sys.int::%storage-ref-t storage index) new-value))
+                                 (t
+                                  (inline-cache-miss inline-cache gf new-value instance))))
+                         (inline-cache-miss inline-cache gf new-value instance)))))))
           (t
-           ;; Slot not present, fall back on SLOT-VALUE.
+           ;; Slot not present on CLASS: guard on KNOWN-HEADER so other classes still dispatch via GF.
            (lambda (new-value instance)
-             (setf (slot-value instance slot-name) new-value))))))
+             (if (sys.int::%value-has-tag-p instance sys.int::+tag-object+)
+                 (let ((storage (sys.int::%instance-storage instance)))
+                   (if (sys.int::%fast-storage-layout-eq-p storage known-header)
+                       (setf (slot-value instance slot-name) new-value)
+                       (inline-cache-miss inline-cache gf new-value instance)))
+                 (inline-cache-miss inline-cache gf new-value instance)))))))
 
 (defun inline-cache-fast-1-effective (inline-cache gf emfun argument-offset known-class)
   ;; Generate specialized dispatch functions for various combinations of
@@ -156,11 +173,7 @@ code, it's a runtime flag that turns cache participation on or off.")
                        for req from 1 to 5
                        collect `(gen-one ,idx ,req nil)
                        collect `(gen-one ,idx ,req t))))))
-    (let ((known-header (mezzano.runtime::%make-instance-header
-                         (class-layout known-class)
-                         (if (typep known-class 'funcallable-standard-class)
-                             sys.int::+object-tag-funcallable-instance+
-                             sys.int::+object-tag-instance+))))
+    (let ((known-header (inline-cache-known-header known-class)))
       (or (gen-all)
           (lambda (&rest args)
             (declare (dynamic-extent args))
@@ -172,69 +185,97 @@ code, it's a runtime flag that turns cache participation on or off.")
 
 (defparameter *in-populate-inline-cache* nil)
 
+(defun make-unpopulated-inline-cache-thunk (inline-cache gf)
+  (lambda (&rest args)
+    (apply #'populate-inline-cache inline-cache gf args)
+    (apply gf args)))
+
+(defun reset-inline-cache (gf inline-cache)
+  (let ((state (gf-publication-state gf))
+        (thunk (make-unpopulated-inline-cache-thunk inline-cache gf)))
+    (mezzano.supervisor:with-mutex ((gf-publication-state-lock state))
+      (incf (gf-publication-state-epoch state))
+      (set-funcallable-instance-function inline-cache thunk))))
+
+(defun invalidate-gf-inline-caches (gf)
+  (safe-map-dependents
+   gf
+   (lambda (dep)
+     (when (typep dep 'mezzano.runtime::inline-cache)
+       (reset-inline-cache gf dep)))))
+
+(setf *gf-inline-cache-invalidator* #'invalidate-gf-inline-caches)
+
+(defun publish-inline-cache-function (gf epoch inline-cache fn)
+  (invoke-gf-publication-hook gf :inline-cache)
+  (let ((state (gf-publication-state gf)))
+    (mezzano.supervisor:with-mutex ((gf-publication-state-lock state))
+      (when (eql (gf-publication-state-epoch state) epoch)
+        (set-funcallable-instance-function inline-cache fn)
+        t))))
+
 (defun populate-inline-cache (inline-cache gf &rest args)
   (when *in-populate-inline-cache*
     (return-from populate-inline-cache))
-  (let ((*in-populate-inline-cache* t))
-    ;; Figure out what kind of type checking to do.
-    ;; This basically mirrors the existing dispatch but tries to be more clever
-    ;; because we have more information (we know the exact values of the arguments).
-    (multiple-value-bind (single-dispatch-p argument-offset)
-        (generic-function-single-dispatch-p gf)
-      (let* ((tracep (safe-generic-function-trace-p gf))
-             (classes (mapcar #'class-of (required-portion gf args)))
-             (class (and argument-offset (nth argument-offset classes))))
-        (multiple-value-bind (applicable-methods validp)
-            (std-compute-applicable-methods-using-classes gf classes)
-          (let ((emfun (if applicable-methods
-                           (std-compute-effective-method-function
-                            gf applicable-methods)
-                           (lambda (&rest args)
-                             (apply #'no-applicable-method gf args)))))
-            (cond ((and applicable-methods
-                        validp
-                        (not tracep)
-                        single-dispatch-p
-                        (every 'primary-method-p applicable-methods)
-                        (eql (class-of (first applicable-methods))
-                             *the-class-standard-reader-method*)
-                        (std-class-instance-p class))
-                   ;; Reader method.
-                   (set-funcallable-instance-function
-                    inline-cache
-                    (inline-cache-fast-reader
-                     inline-cache gf class
-                     (accessor-method-slot-definition
-                      (first applicable-methods)))))
-                  ((and applicable-methods
-                        validp
-                        (not tracep)
-                        single-dispatch-p
-                        (every 'primary-method-p applicable-methods)
-                        (eql (class-of (first applicable-methods))
-                             *the-class-standard-writer-method*)
-                        (std-class-instance-p class))
-                   ;; Writer method, use a fast accessor.
-                   (set-funcallable-instance-function
-                    inline-cache
-                    (inline-cache-fast-writer
-                     inline-cache gf class
-                     (accessor-method-slot-definition
-                      (first applicable-methods)))))
-                  ((and applicable-methods
-                        validp
-                        (not tracep)
-                        single-dispatch-p
-                        (std-class-instance-p class))
-                   ;; 1-effective dispatch
-                   (set-funcallable-instance-function
-                    inline-cache
-                    (inline-cache-fast-1-effective
-                     inline-cache gf emfun argument-offset class)))
-                  (t
-                   ;; otherwise punt
-                   (set-funcallable-instance-function
-                    inline-cache gf)))))))))
+  (let ((*in-populate-inline-cache* t)
+        (classes (mapcar #'class-of (required-portion gf args))))
+    (dolist (c classes)
+      (register-redefinition-flusher gf c))
+    (multiple-value-bind (epoch)
+        (gf-publication-snapshot gf)
+      ;; Figure out what kind of type checking to do.
+      ;; This basically mirrors the existing dispatch but tries to be more clever
+      ;; because we have more information (we know the exact values of the arguments).
+      (multiple-value-bind (single-dispatch-p argument-offset)
+          (generic-function-single-dispatch-p gf)
+        (let* ((tracep (safe-generic-function-trace-p gf))
+               (class (and argument-offset (nth argument-offset classes))))
+          (multiple-value-bind (applicable-methods validp)
+              (std-compute-applicable-methods-using-classes gf classes)
+            (let ((emfun (if applicable-methods
+                             (std-compute-effective-method-function
+                              gf applicable-methods)
+                             (lambda (&rest args)
+                               (apply #'no-applicable-method gf args)))))
+              (let ((fast-fn
+                      (cond ((and applicable-methods
+                                  validp
+                                  (not tracep)
+                                  single-dispatch-p
+                                  (every 'primary-method-p applicable-methods)
+                                  (eql (class-of (first applicable-methods))
+                                       *the-class-standard-reader-method*)
+                                  (std-class-instance-p class))
+                             ;; Reader method.
+                             (inline-cache-fast-reader
+                              inline-cache gf class
+                              (accessor-method-slot-definition
+                               (first applicable-methods))))
+                            ((and applicable-methods
+                                  validp
+                                  (not tracep)
+                                  single-dispatch-p
+                                  (every 'primary-method-p applicable-methods)
+                                  (eql (class-of (first applicable-methods))
+                                       *the-class-standard-writer-method*)
+                                  (std-class-instance-p class))
+                             ;; Writer method, use a fast accessor.
+                             (inline-cache-fast-writer
+                              inline-cache gf class
+                              (accessor-method-slot-definition
+                               (first applicable-methods))))
+                            ((and applicable-methods
+                                  validp
+                                  (not tracep)
+                                  single-dispatch-p
+                                  (std-class-instance-p class))
+                             ;; 1-effective dispatch
+                             (inline-cache-fast-1-effective
+                              inline-cache gf emfun argument-offset class))
+                            (t
+                             ;; otherwise punt
+                             gf))))
+                (publish-inline-cache-function gf epoch inline-cache fast-fn)))))))))
 
 (defun inline-cache-miss (inline-cache gf &rest args)
   ;; Give up, call the function directly.
@@ -248,11 +289,7 @@ code, it's a runtime flag that turns cache participation on or off.")
 ;; cache. This is where we set up our generic-function inline caching.
 (defmethod update-dependent ((gf standard-generic-function) (dependent mezzano.runtime::inline-cache) &rest initargs)
   (declare (ignore initargs))
-  (set-funcallable-instance-function
-   dependent
-   (lambda (&rest args)
-     (apply #'populate-inline-cache dependent gf args)
-     (apply gf args))))
+  (reset-inline-cache gf dependent))
 
 (defmethod mezzano.runtime::initialize-inline-cache ((inline-cache mezzano.runtime::inline-cache) (gf standard-generic-function))
   (cond ((and *enable-generic-function-inline-caching*
