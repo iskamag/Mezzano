@@ -671,7 +671,9 @@ This should only fill in the START- slots and ignore the END- slots.")
   (debug-serial-repl-stop)
   ;; Platforms with a 16550-compatible UART run INITIALIZE-DEBUG-SERIAL during
   ;; boot; the REPL only has a driver to talk to in that case.
-  (when (boundp 'mezzano.supervisor::*debug-serial-irq*)
+  (when (and (boundp 'mezzano.supervisor::*debug-serial-irq*)
+             mezzano.supervisor::*debug-serial-irq*
+             (not (zerop mezzano.supervisor::*debug-serial-irq*)))
     ;; Remove existing interrupt handlers.
     (setf (mezzano.supervisor::irq-attachments
            (mezzano.supervisor::platform-irq mezzano.supervisor::*debug-serial-irq*))
@@ -684,7 +686,8 @@ This should only fill in the START- slots and ignore the END- slots.")
      mezzano.supervisor::*debug-serial-read-fn*
      mezzano.supervisor::*debug-serial-write-fn*
      mezzano.supervisor::*debug-serial-irq*
-     mezzano.supervisor::*debug-serial-baud*)
+     mezzano.supervisor::*debug-serial-baud*
+     mezzano.supervisor::*debug-serial-reinit*)
     (mezzano.supervisor::initialize-debug-serial-reads)
     (mezzano.supervisor:make-thread
      (lambda () (apply #'debug-serial-repl-main args))
