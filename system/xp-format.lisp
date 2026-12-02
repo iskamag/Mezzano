@@ -830,12 +830,58 @@
           (pprint-exit-if-list-exhausted)
           (write-char++ #\Space stream))))
 
-(defun print-format-padded-object (object stream)
-  ;; The regular non-pretty list printer does not detect circular tails.
-  ;; Keep the caller's *PRINT-PRETTY* binding while XP tracks those tails.
-  (let ((*format-circle-printing* t))
-    (maybe-initiate-xp-printing (lambda (xp value) (write+ value xp)) stream object)))
+(defun print-format-circle-array (stream array)
+  ;; Non-pretty circle-aware array printing without inserting pretty newlines.
+  (cond ((vectorp array)
+         (pprint-logical-block (stream nil :prefix "#(" :suffix ")")
+           (let ((end (length array)) (i 0))
+             (when (plusp end)
+               (loop (pprint-pop)
+                     (write+ (aref array i) stream)
+                     (if (= (incf i) end) (return nil))
+                     (write-char++ #\Space stream))))))
+        ((zerop (array-rank array))
+         (write-string++ "#0A " stream 0 4)
+         (write+ (aref array) stream))
+        (t
+         (let* ((bottom (1- (array-rank array)))
+                (indices (make-list (1+ bottom) :initial-element 0))
+                (dims (array-dimensions array)))
+           (labels ((print-slice (slice prefix)
+                      (pprint-logical-block (stream nil :prefix prefix :suffix ")")
+                        (let ((end (nth slice dims))
+                              (spot (nthcdr slice indices))
+                              (i 0))
+                          (when (plusp end)
+                            (loop (pprint-pop)
+                                  (setf (car spot) i)
+                                  (if (= slice bottom)
+                                      (write+ (apply #'aref array indices) stream)
+                                      (print-slice (1+ slice) "("))
+                                  (if (= (incf i) end) (return nil))
+                                  (write-char++ #\Space stream)))))))
+             (print-slice 0 (format nil "#~DA(" (1+ bottom))))))))
 
+(defun print-format-padded-pass1 (stream object)
+  ;; During XP's circularity-location pass, walk OBJECT directly on the outer
+  ;; XP stream instead of buffering into a nested string stream.
+  (when (and (xp-structure-p stream) (locating-circularities stream))
+    (let ((*format-circle-printing* t))
+      (write+ object stream))
+    t))
+
+(defun print-format-padded-object (object stream &optional outer-stream)
+  ;; The regular non-pretty printer does not detect circular lists/arrays.
+  ;; Keep the caller's *PRINT-PRETTY* and *CURRENT-LEVEL* bindings while XP
+  ;; tracks circularities, reusing any active outer circularity table.
+  (let ((*format-circle-printing* t)
+        (*format-padded-initial-level* *current-level*))
+    (cond ((and outer-stream (xp-structure-p outer-stream) (not (xp-structure-p stream)))
+           (do-xp-printing (lambda (xp value) (write+ value xp)) stream (list object) nil))
+          (t
+           (maybe-initiate-xp-printing (lambda (xp value) (write+ value xp)) stream object)))))
+
+(setf mezzano.format::*format-padded-object-pass1-printer* #'print-format-padded-pass1)
 (setf mezzano.format::*format-padded-object-printer* #'print-format-padded-object)
 
 
