@@ -338,7 +338,7 @@ If MANDATORY-P is non-NIL, it should be a string describing the allocation."
   (ensure (not (eql (physical-page-frame-type page-number) :free)) "Tried to free free frame.")
   (when mezzano.runtime::*paranoid-allocation*
     (dotimes (i (* n-pages 512))
-      (setf (physical-memref-signed-byte-64 (ash page-number 12) i) -1)))
+      (setf (sys.int::memref-signed-byte-64 (convert-to-pmap-address (ash page-number 12)) i) -1)))
   (when (verbose-physical-allocation-p)
     (debug-print-line "Freeing " n-pages " pages " page-number))
   (safe-without-interrupts (page-number n-pages)
@@ -358,7 +358,7 @@ NIL entries are ignored. Clears processed entries in FRAMES."
                    do (ensure (physical-page-exists frame) "Frame " frame " does not exist.")
                       (when mezzano.runtime::*paranoid-allocation*
                         (dotimes (j 512)
-                          (setf (physical-memref-signed-byte-64 (ash frame 12) j) -1)))
+                          (setf (sys.int::memref-signed-byte-64 (convert-to-pmap-address (ash frame 12)) j) -1)))
                       (when (verbose-physical-allocation-p)
                         (debug-print-line "Freeing 1 pages " frame)))
            (safe-without-interrupts (frames start end)
