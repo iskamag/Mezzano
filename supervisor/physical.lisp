@@ -160,6 +160,9 @@
 (sys.int::defglobal *physical-lock*)
 
 ;; Bootloader does everything for us. How kind.
+(sys.int::defglobal *physical-page-exists-hint* 0
+  "Most recently matching boot memory map entry; checked again on every lookup.")
+
 (defun initialize-physical-allocator ()
   (when (not (boundp '*physical-lock*))
     ;; First boot.
@@ -244,9 +247,6 @@ If MANDATORY-P is non-NIL, it should be a string describing the allocation."
                mandatory-p)
       (panic "No physical memory: " mandatory-p))
     frame))
-
-(sys.int::defglobal *physical-page-exists-hint* 0
-  "Most recently matching boot memory map entry; checked again on every lookup.")
 
 (defun physical-page-exists (page-number)
   (let ((page (* page-number +4k-page-size+))
