@@ -95,6 +95,7 @@
   (push :notify *events*)
   (check (inhibited-p))
   (fail-at :notify))
+(defun wake-pager-for-deferred-threads () nil)
 
 (defun source-definition (file kind name)
   ;; Read exactly the production definition. Earlier native #. forms and
