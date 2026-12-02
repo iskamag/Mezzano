@@ -53,5 +53,14 @@
       (assert (string= (with-output-to-string (*standard-output*)
                          (mezzano.format::interpret-format-control
                           (mezzano.format::parse-format-control "~20@S") (list object)))
-                       expected))))
+                       expected)))
+    ;; Zero-padding with non-default colinc must still preserve circle handling.
+    (assert (string= (format nil "~0,2S" object) "#1=(:A . #1#)")))
+  ;; Circular vector under padded ~S with *print-pretty* NIL must not overflow stack.
+  (let ((vec (vector 1)) (*print-circle* t) (*print-pretty* nil))
+    (setf (aref vec 0) vec)
+    (assert (string= (format nil "~10S" vec) "#1=#(#1#) ")))
+  ;; Non-real ~$ must respect width (as if by ~wD).
+  (assert (string= (format nil "~2,1,8$" :foo) "     FOO"))
+  (assert (string= (format nil "~2,1,8$" #C(1 2)) " #C(1 2)"))
   (mezzano.supervisor:debug-print-line "FORMAT-PADDING-PLURAL-GUEST-PASSED"))
