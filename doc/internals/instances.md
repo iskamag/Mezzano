@@ -30,6 +30,46 @@ It's a `sealed` structure-object allocated in the `wired` area with the followin
 * `HEAP-LAYOUT` - Used by the GC to know which words of the object contain Lisp values and which contain unboxed data. Either `NIL` meaning no values, `T` meaning all words contain values to be scanned, or a `SIMPLE-BIT-VECTOR` the size of the object with a `1` bit indicating that word contains a Lisp value.
 * `AREA` - Allocation area in which the object should be allocated.
 * `INSTANCE-SLOTS` - A `SIMPLE-VECTOR` containing two adjacent entries per slot in the instance. The first entry is the name of the slot, the second entry is the `location` of the slot in the instance.
+* `COMPATIBLE` - A wired `SIMPLE-VECTOR` used for direct structure slot access.
+  A structure layout records itself followed by its ancestor layouts, in
+  order; a normal standard-object layout records only itself. A copied layout
+  for a superseded instance shares the original vector.
+
+Compatibility vectors describe storage, not just class membership. A direct
+access must reject a superseded instance or any obsolete layout along the path
+to the target layout. Structure `TYPEP` checks fall back to the class parent
+chain for those stale paths; a complete, current vector without the target is
+a fast negative result. When a structure's inheritance changes without a
+storage change, it and its descendants keep their layouts and receive new
+compatibility vectors.
+
+When inherited slots change, structure definitions retain enough information
+to rebuild their descendants' effective slots and layouts. The old layouts are
+marked obsolete, and their slot metadata is kept until old instances have been
+collected. Migration copies fixed-vector elements as well as scalar slots.
+Constructors carry a version token so saved or inlined constructors can use a
+slow path after their class changes; current constructors keep a fast check.
+Small standard keyword constructors are declared inline by default so known
+keyword calls can avoid building and scanning an argument list. A local
+`NOTINLINE` declaration still requests an ordinary call.
+At speed 3 and safety 0, allocation of a known general-area structure can
+compare its current layout with the compiled layout and use its constant heap
+size on a match. A mismatch allocates using the current layout, so an old
+compiled constructor remains valid after class redefinition.
+When compiling a separate file, an imported constructor expansion containing
+an uninterned version token remains a named call: serializing a copy of that
+token would break redefinition checks. Definitions in the current file can
+share their original token and still inline.
+Constructors whose scalar slots all have type `T` and whose values are bound
+before allocation initialize those slots with one physical-storage/layout
+check. The resulting storage reference remains rooted until all stores finish.
+Stale layouts fall back to the ordinary named setters. Constructors with typed
+slots, fixed vectors, or slot initforms evaluated after allocation retain
+per-slot initialization, preserving type checks and initform evaluation order.
+
+A sealed structure that includes an unsealed parent can still acquire a new
+layout when that parent changes, so its compiled accesses must check for an
+obsolete layout.
 
 Layouts are allocated in the `wired` area since they are used by the GC. Allowing them to be movable would complicate the GC.
 
@@ -86,6 +126,17 @@ If the slot is not an instance slot or does not exist then `SLOT-LOCATION-USING-
 
 In the common case, where the instance has not been made obsolete or superseded, there is no indirection when accessing slots. Fast slot accessor methods (including `SLOT-VALUE` with a known slot name) cache the location of their slots, and access the instance directly using it. There is a need to check that the instance hasn't been superseded, however this can be done just by looking at the header word. If the instance has been superseded, then we fall off the cached path and do the full lookup.
 
+The allocator uses the architecture-specific CPU accessor for its allocation
+counter. A local CPU has that concrete layout, so its guarded header comparison
+succeeds directly. Access through the generic CPU ancestor would instead need
+a compatibility-vector lookup on every read and write. Both paths retain the
+same obsolete-layout and physical-storage safeguards. The allocator's internal
+`%INCF-STRUCT-SLOT` operation shares one such check for its read/add/write. For
+unconstrained scalar slots, the physical reference remains rooted through
+numeric addition, including bignum allocation and GC. Typed slots and stale
+layouts use the ordinary named accessors. This operation is not atomic; class
+redefinition still requires users of the class to be quiescent.
+
 ## GC snapping
 
 The GC is aware of instances and obsolete instances. When it tries to transport an obsolete instance, instead of transporting the obsolete instance it uses the new instance. This maintains identity as it will update all references to the original obsolete instance so they point to the new instance.
@@ -93,6 +144,19 @@ The GC is aware of instances and obsolete instances. When it tries to transport 
 ## Structures
 
 Since structure objects are also implemented using instances they get class redefinition effectively "for free", unlike most other Common Lisp implementations.
+
+When a structure's included parent changes, its direct-subclass links, its
+descendants' class precedence lists, and their layout compatibility vectors are
+updated. Structure direct slots exclude slots inherited from the parent.
+Cached generic-function and initarg information for the affected
+classes is invalidated. Compiled type checks fall back to the current class
+hierarchy for obsolete layouts, while compiled slot accesses use the checked
+access path. Cyclic inheritance and incompatible descendant slot definitions
+are rejected before the class graph changes. Other inherited-slot changes
+rebuild descendant metadata, layouts, and affected constructor functions.
+As with standard-class redefinition, these updates are not atomic with
+respect to concurrent use of the affected classes. Callers must arrange for
+other threads using those classes to be quiescent during redefinition.
 
 ## Tricky nonsense for unnecessary optimization
 
