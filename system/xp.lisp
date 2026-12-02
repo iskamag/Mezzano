@@ -935,13 +935,16 @@
         ((null stream) *standard-output*)
         (T stream)))
 
+(defvar *format-circle-printing* nil)
+(defvar *format-padded-initial-level* nil)
+
 (defun do-xp-printing (fn stream args locating-circularities)
   (let ((xp (make-instance 'xp-structure
                            :base-stream stream
                            :locating-circularities (if locating-circularities
                                                        0
                                                        nil)))
-        (*current-level* 0)
+        (*current-level* (or *format-padded-initial-level* 0))
         (result nil))
     (catch 'line-limit-abbreviation-exit
       (start-block xp nil nil nil)
@@ -958,8 +961,6 @@
       (attempt-to-output xp T T))
     result))
 
-(defvar *format-circle-printing* nil)
-
 (defun write+ (object xp)
   (unless (and *circularity-hash-table*
                (eq (circularity-process xp object nil) :subsequent))
@@ -973,6 +974,11 @@
             ((and *format-circle-printing* *circularity-hash-table*
                   (not *print-pretty*) (consp object))
              (print-format-circle-list xp object))
+            ((and *format-circle-printing* *circularity-hash-table*
+                  (not *print-pretty*) *print-array* (arrayp object)
+                  (not (stringp object)) (not (bit-vector-p object))
+                  (not (structure-type-p (type-of object))))
+             (print-format-circle-array xp object))
             ((maybe-print-fast xp object))
             #+(or)
             ((and *print-pretty*

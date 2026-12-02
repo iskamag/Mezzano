@@ -214,8 +214,10 @@
         (comma-interval (or (fourth params) 3)))
     (unless (integerp n)
       (return-from format-integer
-        (let ((*print-base* base))
-          (write n :stream stream :escape nil :readably nil))))
+        (let ((*print-base* base)
+              (*print-escape* nil)
+              (*print-readably* nil))
+          (format-padded-object stream n (or mincol 0) 1 0 padchar t nil))))
     (check-type padchar character)
     (check-type commachar character)
     (check-type comma-interval integer)
@@ -464,10 +466,12 @@
 
 ;;;; 22.3.4 FORMAT Printer Operations.
 
-(defun print-format-padded-object (object stream)
+(defun print-format-padded-object (object stream &optional outer-stream)
+  (declare (ignore outer-stream))
   (write object :stream stream))
 
 (defvar *format-padded-object-printer* 'print-format-padded-object)
+(defvar *format-padded-object-pass1-printer* nil)
 
 (defun format-padded-object (stream object mincol colinc minpad padchar at-sign colon)
   (setf mincol (or mincol 0) colinc (or colinc 1)
@@ -476,16 +480,20 @@
   (check-type colinc (integer 1))
   (check-type minpad (integer 0))
   (check-type padchar character)
+  (when (and *format-padded-object-pass1-printer*
+             (not (and colon (null object)))
+             (funcall *format-padded-object-pass1-printer* stream object))
+    (return-from format-padded-object nil))
   ;; FORMAT is used before string streams have been initialized.
   (when (and (zerop mincol) (zerop minpad))
     (return-from format-padded-object
       (if (and colon (null object))
           (write-string "()" stream)
-          (write object :stream stream))))
+          (funcall *format-padded-object-printer* object stream stream))))
   (let* ((text (if (and colon (null object))
                    "()"
                    (with-output-to-string (buffer)
-                     (funcall *format-padded-object-printer* object buffer))))
+                     (funcall *format-padded-object-printer* object buffer stream))))
          (padding (+ minpad (* colinc (ceiling (max 0 (- mincol (length text) minpad)) colinc)))))
     (when at-sign (dotimes (i padding) (write-char padchar stream)))
     (write-string text stream)
