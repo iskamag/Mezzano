@@ -12,6 +12,7 @@
 (sys.int::defglobal *pager-fast-path-misses*)
 
 (sys.int::defglobal *pager-waiting-threads*)
+(sys.int::defglobal *pager-deferred-threads* nil)
 (sys.int::defglobal *pager-current-thread*)
 (sys.int::defglobal *pager-lock*)
 (sys.int::defglobal *pager-disk-request*)
@@ -1082,8 +1083,11 @@ It will put the thread to sleep, while it waits for the page."
 
 (defun pager-invoke (function arg _arg3)
   (declare (ignore _arg3))
-  (when (not (pager-invoke-function-on-thread *pager-current-thread* function arg))
-    (panic "PAGER-INVOKE " function " " arg " on " *pager-current-thread* " failed! Out of stack space?")))
+  (case (pager-invoke-function-on-thread *pager-current-thread* function arg)
+    ((t) nil)
+    (:deferred :pager-request-deferred)
+    (otherwise
+     (panic "PAGER-INVOKE " function " " arg " on " *pager-current-thread* " failed! Out of stack space?"))))
 
 (defun pager-invoke-via-interrupt (function interrupt-frame arg)
   "Arrange for FUNCTION to be called with ARG, for use in exception handlers."
@@ -1108,15 +1112,25 @@ It will put the thread to sleep, while it waits for the page."
   (when (not (boundp '*pager-waiting-threads*))
     (setf *pager-noisy* nil
           *pager-waiting-threads* '()
+          *pager-deferred-threads* '()
           *pager-current-thread* nil
           *pager-lock* (place-spinlock-initializer)
           *pager-fast-path-enabled* t
           *pager-lazy-block-allocation-enabled* t))
+  (when (not (boundp '*pager-deferred-threads*))
+    (setf *pager-deferred-threads* '()))
   (setf *page-replacement-list-lock* (place-spinlock-initializer)
         *page-replacement-list-head* nil
         *page-replacement-list-tail* nil)
   (setf *pager-fast-path-hits* 0
         *pager-fast-path-misses* 0)
+  (when *pager-deferred-threads*
+    (let ((tail *pager-deferred-threads*))
+      (loop while (thread-queue-next tail)
+            do (setf tail (thread-queue-next tail)))
+      (setf (thread-queue-next tail) *pager-waiting-threads*
+            *pager-waiting-threads* *pager-deferred-threads*
+            *pager-deferred-threads* nil)))
   (when *pager-current-thread*
     ;; Push any current thread back on the waiting threads list.
     (setf (thread-queue-next *pager-current-thread*) *pager-waiting-threads*
@@ -1152,31 +1166,41 @@ It will put the thread to sleep, while it waits for the page."
 (sys.int::defglobal *panic-on-unhandled-paging-requests* t)
 
 (defun handle-pager-request ()
-  (setf (thread-pager-argument-1 *pager-current-thread*)
-        (funcall (thread-wait-item *pager-current-thread*)
-                 (thread-pager-argument-1 *pager-current-thread*)
-                 (thread-pager-argument-2 *pager-current-thread*)
-                 (thread-pager-argument-3 *pager-current-thread*)))
-  (wake-thread *pager-current-thread*))
+  (let ((result (funcall (thread-wait-item *pager-current-thread*)
+                         (thread-pager-argument-1 *pager-current-thread*)
+                         (thread-pager-argument-2 *pager-current-thread*)
+                         (thread-pager-argument-3 *pager-current-thread*))))
+    (unless (eql result :pager-request-deferred)
+      (setf (thread-pager-argument-1 *pager-current-thread*) result)
+      (wake-thread *pager-current-thread*))))
 
 (defun pager-invoke-function-on-thread (thread function &optional (arg nil arg-p))
-  (with-rw-lock-write (*vm-lock*)
-    ;; Ensure that enough of the stack is paged in to form a full
-    ;; interrupt frame.
-    (let* ((current-sp (thread-state-rsp thread))
-           (target-sp (- current-sp (stack-space-required-for-force-call-on-thread thread)))
-           ;; Unwrapping an x86 partial save reads R15 and saved RBP above
-           ;; current-sp. Include the whole wrapper if it crosses a page.
-           (top-sp #+x86-64 (if (thread-full-save-p thread) current-sp (+ current-sp 32))
-                   #-x86-64 current-sp))
-      (loop
-         for address from (align-down target-sp #x1000) below (align-up top-sp #x1000) by #x1000
-         do (when (not (wait-for-page-unlocked address t))
-              (return-from pager-invoke-function-on-thread nil))))
-    (if arg-p
-        (force-call-on-thread thread function arg)
-        (force-call-on-thread thread function))
-    t))
+  (loop
+    (with-rw-lock-write (*vm-lock*)
+      ;; Ensure that enough of the stack is paged in to form a full
+      ;; interrupt frame.
+      (let* ((current-sp (thread-state-rsp thread))
+             (target-sp (- current-sp (stack-space-required-for-force-call-on-thread thread)))
+             ;; Unwrapping an x86 partial save reads R15 and saved RBP above
+             ;; current-sp. Include the whole wrapper if it crosses a page.
+             (top-sp #+x86-64 (if (thread-full-save-p thread) current-sp (+ current-sp 32))
+                     #-x86-64 current-sp))
+        (loop
+           for address from (align-down target-sp #x1000) below (align-up top-sp #x1000) by #x1000
+           do (when (not (wait-for-page-unlocked address t))
+                (return-from pager-invoke-function-on-thread nil))))
+      (let ((mode (try-enter-pseudo-atomic-for-pager thread)))
+        (when mode
+          (unwind-protect
+               (if arg-p
+                   (force-call-on-thread thread function arg)
+                   (force-call-on-thread thread function))
+            (leave-pseudo-atomic-for-pager mode))
+          (return-from pager-invoke-function-on-thread t))))
+    ;; Another thread owns the world stop (e.g. GC); defer THREAD until the
+    ;; world resumes so the pager stays available for *WORLD-STOPPER* faults.
+    (when (defer-pager-thread-until-world-resumes thread)
+      (return-from pager-invoke-function-on-thread :deferred))))
 
 ;; These exist so that the function object exists in the wired area,
 ;; this is needed so the pager can safely read the entry point address.
@@ -1209,11 +1233,14 @@ It will put the thread to sleep, while it waits for the page."
          sys.int::+block-map-present+)
         (setf (thread-stack-guard-page-state thread) t)
         ;; Arrange for the thread to call the support function.
-        (when (pager-invoke-function-on-thread thread #'%raise-stack-overflow)
-          (debug-print-line "Pager invoked stack overflow handler.")
-          ;; Return and let the thread redo the fault.
-          (wake-thread thread)
-          (return-from handle-fault-in-pager))
+        (case (pager-invoke-function-on-thread thread #'%raise-stack-overflow)
+          ((t)
+           (debug-print-line "Pager invoked stack overflow handler.")
+           ;; Return and let the thread redo the fault.
+           (wake-thread thread)
+           (return-from handle-fault-in-pager))
+          (:deferred
+           (return-from handle-fault-in-pager)))
         (debug-print-line "Unable to invoke stack overflow handler - insufficient stack space?"))
       (when (and writep
                  (<= stack-guard-top faulting-address)
@@ -1240,11 +1267,14 @@ It will put the thread to sleep, while it waits for the page."
         (wake-thread thread)
         (return-from handle-fault-in-pager)))
     ;; Try to pass through to the support function.
-    (when (pager-invoke-function-on-thread thread #'%raise-memory-fault faulting-address)
-      (debug-print-line "Pager invoked memory fault handler on address " faulting-address)
-      ;; Return and let the thread redo the fault.
-      (wake-thread thread)
-      (return-from handle-fault-in-pager))
+    (case (pager-invoke-function-on-thread thread #'%raise-memory-fault faulting-address)
+      ((t)
+       (debug-print-line "Pager invoked memory fault handler on address " faulting-address)
+       ;; Return and let the thread redo the fault.
+       (wake-thread thread)
+       (return-from handle-fault-in-pager))
+      (:deferred
+       (return-from handle-fault-in-pager)))
     ;; TODO: Shouldn't panic at all, this should be dispatched to a debugger thread.
     (cond ((or (not (boundp '*panic-on-unhandled-paging-requests*))
                *panic-on-unhandled-paging-requests*)

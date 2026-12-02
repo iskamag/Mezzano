@@ -109,9 +109,8 @@
   (sys.lap-x86:sti)
   ;; Now safe to restore the callee-save registers.
   (sys.lap-x86:mov64 :r15 (:rsp))
-  (sys.lap-x86:add64 :rsp 16)
-  ;; Now safe to restore :RBP.
-  (sys.lap-x86:pop :rbp)
+  (:gc :frame :multiple-values 0)
+  (sys.lap-x86:leave)
   (:gc :no-frame :layout #*0 :multiple-values 0)
   ;; Done, return.
   (sys.lap-x86:ret))

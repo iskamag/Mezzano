@@ -211,5 +211,32 @@
                ;; The suspended continuation must survive a moving collection.
                (mezzano.internals::gc :full t)
                (assert (= (funcall continuation 32) 42)))))
+    (probe :unwind-protect-nlx
+           (lambda ()
+             (let ((fn (compile nil
+                                '(lambda (x flag)
+                                   (let ((a (list x 1))
+                                         (b (list x 2))
+                                         (c (list x 3)))
+                                     (block done
+                                       (unwind-protect
+                                            (when flag
+                                              (list a b))
+                                         (return-from done (list a b c)))
+                                       :unreachable))))))
+               (assert (equal (funcall fn :k t) '((:k 1) (:k 2) (:k 3))))
+               (assert (equal (funcall fn :m nil) '((:m 1) (:m 2) (:m 3)))))))
+    (probe :pager-stack-overflow
+           (lambda ()
+             (let* ((recurse nil)
+                    (thread (mezzano.supervisor:make-thread
+                             (lambda ()
+                               (handler-case
+                                   (progn
+                                     (setf recurse (lambda (n) (+ 1 (funcall recurse (1+ n)))))
+                                     (funcall recurse 0))
+                                 (sys.int::stack-overflow () :caught)))
+                             :name "r15-stack-overflow-probe")))
+               (assert (eq (first (mezzano.supervisor:thread-join thread)) :caught)))))
     (mezzano.supervisor:debug-print-line "R15 ALL PASS")
     t))
