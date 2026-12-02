@@ -47,12 +47,14 @@
                hash)))))
 
 (defun (setf single-dispatch-emf-entry) (value emf-table class)
-  (mezzano.supervisor:with-mutex ((single-dispatch-emf-table-update-lock emf-table))
-    (setf (fast-class-hash-table-entry
-           (single-dispatch-emf-table-table emf-table)
-           class)
-          value)))
+  (mezzano.supervisor:inhibit-thread-pool-blocking-hijack
+    (mezzano.supervisor:with-mutex ((single-dispatch-emf-table-update-lock emf-table))
+      (setf (fast-class-hash-table-entry
+             (single-dispatch-emf-table-table emf-table)
+             class)
+            value))))
 
 (defun clear-single-dispatch-emf-table (emf-table)
-  (mezzano.supervisor:with-mutex ((single-dispatch-emf-table-update-lock emf-table))
-    (clear-fast-class-hash-table (single-dispatch-emf-table-table emf-table))))
+  (mezzano.supervisor:inhibit-thread-pool-blocking-hijack
+    (mezzano.supervisor:with-mutex ((single-dispatch-emf-table-update-lock emf-table))
+      (clear-fast-class-hash-table (single-dispatch-emf-table-table emf-table)))))
