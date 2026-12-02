@@ -74,9 +74,10 @@
   (when (or (gethash name *inline-modes*)
             (gethash name *inline-forms*))
     (setf (gethash name *inline-forms*) source-lambda)
-    (when (and (boundp 'mezzano.compiler::*file-local-inline-forms*)
-               (hash-table-p mezzano.compiler::*file-local-inline-forms*))
-      (setf (gethash source-lambda mezzano.compiler::*file-local-inline-forms*) t)))
+    (let* ((pkg (find-package "MEZZANO.COMPILER"))
+           (sym (and pkg (find-symbol "*FILE-LOCAL-INLINE-FORMS*" pkg))))
+      (when (and sym (boundp sym) (hash-table-p (symbol-value sym)))
+        (setf (gethash source-lambda (symbol-value sym)) t))))
   nil)
 
 (defun cas-hash-table (key hash-table default old new)
