@@ -298,14 +298,12 @@ Protected by the world stop lock."
          (was-active (not (eql current idle))))
     (when was-active
       (acquire-global-thread-lock)
-      ;; Return this thread to the run queue.
+      ;; First preserve the interrupted thread and make it runnable.
       (setf (thread-state current) :runnable)
       (push-run-queue current)
       (preemption-timer-reset nil)
-      ;; Save thread state.
       (save-fpu-state current)
       (save-interrupted-state current interrupt-frame)
-      ;; Partially switch to the idle thread.
       (setf (thread-state idle) :active)
       (setf (cpu-quiesce-ack-pending (local-cpu)) t)
       (setf (sys.int::msr +msr-ia32-gs-base+) (sys.int::lisp-object-address idle)))
