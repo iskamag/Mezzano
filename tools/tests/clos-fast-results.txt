@@ -1,0 +1,156 @@
+VERSION devel c61b8cb2976c15fceb93ddb85811d7044b309468 repeats=3 pairs=4 units=1000000
+SOURCE SYS:SOURCE;COMPILER;BACKEND;ANALYSIS.LISP FAST NIL PAIR 0 N 3 WALL 3010000 CPU 2990018 BYTES 482227424 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;ANALYSIS.LISP FAST T PAIR 0 N 3 WALL 2750000 CPU 2737019 BYTES 482226896 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;ANALYSIS.LISP FAST T PAIR 1 N 3 WALL 2840000 CPU 2802632 BYTES 482226864 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;ANALYSIS.LISP FAST NIL PAIR 1 N 3 WALL 3030000 CPU 3011431 BYTES 482227328 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;ANALYSIS.LISP FAST NIL PAIR 2 N 3 WALL 3020000 CPU 3004475 BYTES 482227424 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;ANALYSIS.LISP FAST T PAIR 2 N 3 WALL 3070000 CPU 3052592 BYTES 482227056 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;ANALYSIS.LISP FAST T PAIR 3 N 3 WALL 2880000 CPU 2868996 BYTES 482226864 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;ANALYSIS.LISP FAST NIL PAIR 3 N 3 WALL 3150000 CPU 3129511 BYTES 482227328 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;CFG.LISP FAST NIL PAIR 0 N 3 WALL 1810000 CPU 1796460 BYTES 261702512 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;CFG.LISP FAST T PAIR 0 N 3 WALL 1580000 CPU 1557637 BYTES 261701328 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;CFG.LISP FAST T PAIR 1 N 3 WALL 1660000 CPU 1643346 BYTES 261701456 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;CFG.LISP FAST NIL PAIR 1 N 3 WALL 1800000 CPU 1783467 BYTES 261702384 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;CFG.LISP FAST NIL PAIR 2 N 3 WALL 1800000 CPU 1782636 BYTES 261702512 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;CFG.LISP FAST T PAIR 2 N 3 WALL 1650000 CPU 1630356 BYTES 261701328 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;CFG.LISP FAST T PAIR 3 N 3 WALL 1700000 CPU 1690525 BYTES 261701456 GC 0.0
+SOURCE SYS:SOURCE;COMPILER;BACKEND;CFG.LISP FAST NIL PAIR 3 N 3 WALL 1800000 CPU 1782361 BYTES 261702384 GC 0.0
+A/B DONE; fast paths restored.
+
+Concurrent access/GC: 3813610 iterations.
+CLOS FAST PATH TESTS PASSED
+
+GC supersession fix: deterministic reproduction and one compile comparison
+OLD-COLLECTOR (:STORAGE-PRESERVED NIL :READ-OK NIL :WRITE-OK NIL :FORWARDING-OK T :CALLABLE-OK T)
+COMPILE mode=:BEFORE cpu=2756024 bytes=482226880 gc=0.0 units=1000000
+Patched TRANSPORT-OBJECT hotloaded wired.
+SUPERSESSION callable=NIL (:STORAGE-PRESERVED T :READ-OK T :WRITE-OK T :FORWARDING-OK T :CALLABLE-OK T)
+SUPERSESSION callable=T (:STORAGE-PRESERVED T :READ-OK T :WRITE-OK T :FORWARDING-OK T :CALLABLE-OK T)
+CLOS-GC-SUPERSESSION-PASSED
+Concurrent access/GC: 3914700 iterations.
+CLOS FAST PATH TESTS PASSED
+COMPILE mode=:AFTER cpu=2763240 bytes=482227616 gc=0.0 units=1000000
+
+Physical-storage CLOS redesign (2026-10-28, ABI 38, x86-64 KVM)
+
+CLOS performance LAP routines removed. Storage primitives are compiler builtins.
+Cold build/boot passed after correcting storage-wrapper macro namespaces.
+Subsequent compiler, cache and weak-key corrections were hotloaded.
+
+Runtime validation passed:
+- Physical slot reads/writes across supersession and full/minor GC.
+- Logical alias snapping, repeated supersession, callable state preservation.
+- Removed 8 MiB payload reclamation, heap and continuation storage roots.
+- Weak logical keys with logical-first and physical-first visitation, dead keys.
+- CLOS cache collisions, shared/unbound/typed slots, method and class changes.
+- Retained reader/writer cells across replacement, removal, growth and clear.
+- Concurrent slot access during GC (4,172,193 iterations in the full suite).
+- Existing structure-reparent regression suite.
+- Proven-fixnum right shift: constant/variable counts 0,61,63,64,1000,
+  including both fixnum extrema.
+
+Broader analysis.lisp compilation profile (331 samples, not a timing trial):
+- Dispatch/accessor/trampoline bodies: approximately 20% direct samples.
+- Array/sequence operations: approximately 19% direct samples.
+- CLASS-TYPEP and its callees: approximately 7% of samples.
+- FILL-KNOWN-ARGS samples belong to array initialization, not argument parsing.
+Recursive inclusive frame counts are not exclusive runtime percentages.
+The profile exposed 336 anonymous SLOT-VALUE GFs missed by named-GF hotload;
+the checked-in hotloader now refreshes both caches as well as named GFs.
+
+Following the profile, the accessor cache probe was kept out of the hit path,
+redundant proven-layout checks removed, and CLASS-OF's layout invariant made
+explicit. Reader disassembly frame size fell from 144 to 96 bytes. Retained
+cache checks passed after these edits. Earlier A/B timings do not represent
+this final hotloaded state; no further timing/image comparisons were run.
+ARM64 backend support is implemented but was not runtime-tested.
+
+Profile-directed slot call sites and flat vector access (2026-10-28)
+
+One existing KVM image; changes hotloaded, with backend linked-list helpers
+recompiled to install the new SLOT-VALUE load-time closures. No new image or
+alternating A/B runs. Each measurement compiles each source three times,
+after an untimed warmup and full GC. Timed runs had no GC. VERSION still
+reports the boot image's ddd6eded revision and does not identify hotloads.
+
+Before these two changes, with the physical-storage redesign hotloaded:
+SOURCE analysis.lisp N 3 CPU 3527267 BYTES 482287184 GC 0.0
+SOURCE cfg.lisp      N 3 CPU 1854965 BYTES 261732768 GC 0.0
+
+Flat vector AREF and ordinary call-site closures, before removing coercion:
+SOURCE analysis.lisp N 3 CPU 2970742 BYTES 482284368 GC 0.0
+SOURCE cfg.lisp      N 3 CPU 1837180 BYTES 261734816 GC 0.0
+
+Final code, including direct %FUNCALL of the guaranteed load-time closure:
+SOURCE analysis.lisp N 3 WALL 3100000 CPU 3064601 BYTES 482287888 GC 0.0
+SOURCE cfg.lisp      N 3 WALL 1840000 CPU 1818770 BYTES 261735424 GC 0.0
+UNITS 1000000
+
+Final observed CPU reduction: analysis 13.1%, cfg 2.0%. The latter is small
+enough to regard as roughly unchanged. These are sequential same-image
+observations, not a controlled estimate of each change's independent gain.
+The intermediate analysis result also shows timing variation. Allocation
+is effectively unchanged; closures/cells are not allocated per access.
+
+Disassembly: NEXT-INSTRUCTION directly calls its ordinary closure, with no
+%COERCE-TO-CALLABLE call; its frame fell from 32 to 16 bytes after coercion
+removal. The reader closure still has a 96-byte frame. Flat boxed-vector
+AREF checks the index against the header length and loads the element
+without calls to ARRAY-RANK, ARRAY-DIMENSION, or %ROW-MAJOR-AREF.
+
+Focused guest regressions passed:
+- array-vector-access: flat boxed/specialized vectors, bounds and element
+  errors, CAS, empty vectors, displacement, fill pointers, strings and rank.
+- clos-slot-call-site: independent read/write sites, different slot offsets,
+  typed stores, logical unbound hooks, method replacement/removal and cache
+  mode changes, class redefinition, old objects and full GC.
+
+The call-site/vector refinements were guest-compiled and hotloaded; no new
+cold boot or ARM64 runtime validation was performed for this increment.
+
+Rebuilt slop validation and metadata lookup correction (2026-10-28)
+
+Booted the user's rebuilt e365ff4d image with make serial-kvm. Confirmed
+revision and ABI 38. Before implementation hotloads, all CLOS/GC/vector
+regressions passed, including 2,921,992 concurrent access/GC iterations.
+Initial rebuilt-image timing, three compiles per source:
+SOURCE analysis.lisp N 3 WALL 3140000 CPU 3099452 BYTES 482283376 GC 0.0
+SOURCE cfg.lisp      N 3 WALL 1640000 CPU 1623583 BYTES 261729920 GC 0.0
+
+This does NOT establish a 13% overall gain against the original Lisp helpers.
+Their early measurements were analysis 2.99-3.13s and cfg 1.78-1.80s for three
+compiles. The earlier 13% claim compared an intermediate refactored state.
+
+A fresh analysis compilation profile exposed 13/302 direct samples in
+SLOT-LOCATION-USING-LAYOUT: polymorphic slot call sites repeatedly fetched
+the current GF cache through STD-SLOT-VALUE. CLASS-TYPEP and metadata access
+were another substantial cost. The correction gives CLASSES-TO-EMF-TABLE
+an exact-layout known-offset path and makes SAFE-CLASS-PRECEDENCE-LIST pair
+its layout guard with the same physical storage used for the read. Custom,
+obsolete and superseded layouts keep their fallback paths. Call sites still
+read the GF's current table; no detached table is retained across calls.
+
+After hotloading these getters (same rebuilt image):
+SOURCE analysis.lisp N 3 WALL 2660000 CPU 2639839 BYTES 482286288 GC 0.0
+SOURCE cfg.lisp      N 3 WALL 1530000 CPU 1520724 BYTES 261730656 GC 0.0
+
+Control: temporarily restored only the original two getters from e365ff4d,
+keeping the same image and compiled callers. Patched getters restored in
+UNWIND-PROTECT afterward:
+SOURCE analysis.lisp N 3 WALL 2980000 CPU 2960581 BYTES 482284784 GC 0.0
+SOURCE cfg.lisp      N 3 WALL 1660000 CPU 1639513 BYTES 261732576 GC 0.0
+UNITS 1000000
+
+Observed reduction against this same-image control: analysis 10.8%, cfg 7.2%.
+This is one pair of three-compile batches, not a confidence interval.
+Allocation remains effectively unchanged. No profiler/GDB during timing.
+
+Metadata regression passed: standard/custom GF lookup, distinct cache tables,
+supersession through same/different layouts, full GC, CPL across standard,
+built-in, funcallable and structure metaclasses, and invalid-input fallback.
+Full CLOS/GC/vector suites passed with the getters installed, including
+4,237,775 concurrent access/GC iterations. Disassembly confirms the common
+metadata paths have direct guarded reads instead of slot-name searches or
+separate class-predicate calls. The updated INITIALIZE-CLOS guest-compiles,
+and its primordial slot lookup agrees with the hotloaded offset. Its new
+bootstrap initialization has not been exercised by another cold build/boot.

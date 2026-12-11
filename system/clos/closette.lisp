@@ -101,6 +101,7 @@ the old or new values are expected to be unbound.")
 (sys.int::defglobal *the-class-t*)
 (sys.int::defglobal *the-class-standard-gf*) ;standard-generic-function's class metaobject
 (sys.int::defglobal *the-layout-standard-generic-function*)
+(sys.int::defglobal *standard-generic-function-emf-table-location*)
 (sys.int::defglobal *the-class-standard-method*)    ;standard-method's class metaobject
 (sys.int::defglobal *the-layout-standard-method*)
 (sys.int::defglobal *the-class-standard-reader-method*)
@@ -118,23 +119,25 @@ the old or new values are expected to be unbound.")
 (sys.int::defglobal *built-in-class-precedence-list-location*)
 (sys.int::defglobal *built-in-class-hash-location*)
 
+(declaim (inline standard-instance-access (setf standard-instance-access)
+                 (sys.int::cas standard-instance-access)))
 (defun standard-instance-access (instance location)
   (if (consp location)
       (cdr location)
       ;; Bypass INSTANCE-ACCESS because we know all locations in
       ;; standard instances have type T
-      (sys.int::%object-ref-t instance (mezzano.runtime::location-offset-t location))))
+      (sys.int::%storage-ref-t (sys.int::%instance-storage instance) (mezzano.runtime::location-offset-t (the fixnum location)))))
 
 (defun (setf standard-instance-access) (new-value instance location)
   (if (consp location)
       (setf (cdr location) new-value)
-      (setf (sys.int::%object-ref-t instance (mezzano.runtime::location-offset-t location))
+      (setf (sys.int::%storage-ref-t (sys.int::%instance-storage instance) (mezzano.runtime::location-offset-t (the fixnum location)))
             new-value)))
 
 (defun (sys.int::cas standard-instance-access) (old new so fo instance location)
   (if (consp location)
       (sys.int::cas (cdr location) old new so fo)
-      (sys.int::cas (sys.int::%object-ref-t instance (mezzano.runtime::location-offset-t location))
+      (sys.int::cas (sys.int::%storage-ref-t (sys.int::%instance-storage instance) (mezzano.runtime::location-offset-t (the fixnum location)))
                     old new so fo)))
 
 ;; Instance and funcallable instances are accessed in the same way,
@@ -157,51 +160,19 @@ the old or new values are expected to be unbound.")
      do (return (svref instance-slots (1+ i)))
      finally (return nil)))
 
-;; TODO: This and FAST-SLOT-WRITE should use the correct slot access function.
-;; It doesn't really matter though, as instances and funcallable instances
-;; are all compatible.
-(defun fast-slot-read (instance location slot-definition)
-  (multiple-value-bind (slots layout)
-      ;; This is required in case the instance is obsolete.
-      (fetch-up-to-date-instance-slots-and-layout instance)
-    (declare (ignore layout))
-    (let* ((val (standard-instance-access slots location)))
-      (if (eq *secret-unbound-value* val)
-          (values (slot-unbound (class-of instance)
-                                instance
-                                (if (consp location)
-                                    (car location)
-                                    (safe-slot-definition-name slot-definition))))
-          val))))
-
-(defun fast-slot-write (new-value instance location slot-definition)
-  (declare (ignore slot-definition))
-  (multiple-value-bind (slots layout)
-      ;; This is required in case the instance is obsolete.
-      (fetch-up-to-date-instance-slots-and-layout instance)
-    (declare (ignore layout))
-    (setf (standard-instance-access slots location) new-value)))
-
 (defun fetch-up-to-date-instance-slots-and-layout (instance)
-  (loop
-    (let* ((layout (sys.int::%instance-layout instance))
-           (new-instance (sys.int::layout-new-instance layout)))
-       (cond ((null new-instance)
-              (cond ((sys.int::layout-obsolete layout)
-                     (update-instance-for-new-layout instance))
-                    (t
-                     (return (values instance layout)))))
-             (t
-              ;; Obsolete instance.
-              ;; There should never be nested layers of obsolete instances.
-              (let* ((real-layout (sys.int::%instance-layout new-instance)))
-                ;; But it's possible that the layout of the new instance is obsolete
-                ;; FIXME: This needs to use NEW-INSTANCE to populate the new instance,
-                ;; but the old instance must be what gets superseded.
-                (cond ((sys.int::layout-obsolete real-layout)
-                       (update-instance-for-new-layout instance))
-                      (t
-                       (return (values new-instance real-layout))))))))))
+  ;; INSTANCE is a logical identity. STORAGE is a physical GC root, captured
+  ;; before its layout is read; a caller may safely retain it with an offset.
+  ;; Replacement links are immutable and may form chains until GC collapses
+  ;; logical aliases. Never return a physical reference to a user/MOP hook.
+  (loop with current = instance
+        for storage = (sys.int::%instance-storage current)
+        for layout = (sys.int::%storage-layout storage)
+        for replacement = (sys.int::layout-new-instance layout)
+        do (cond (replacement (setf current replacement))
+                 ((sys.int::layout-obsolete layout)
+                  (update-instance-for-new-layout current))
+                 (t (return (values storage layout))))))
 
 (defun find-effective-slot (object slot-name)
   (find slot-name (safe-class-slots (class-of object))
@@ -284,11 +255,17 @@ the old or new values are expected to be unbound.")
         (setf (gethash slot-name *fast-slot-value-readers*) gf)))
     gf))
 
+(defun make-slot-value-reader (slot-name)
+  ;; Share method lookup and invalidation, but keep receiver locality at the
+  ;; compiled call site instead of sharing one last-cell across all users of
+  ;; a slot name. The result is an ordinary closure, not a funcallable instance.
+  (compute-reader-discriminator (fast-slot-value-reader slot-name) nil 0 nil t))
+
 (define-compiler-macro slot-value (&whole whole object slot-name)
   (cond ((typep slot-name '(cons (eql quote) (cons symbol null)))
-         `(funcall (load-time-value
-                    (mezzano.runtime::make-inline-cache
-                     (fast-slot-value-reader ,slot-name)))
+         ;; The factory always returns a closure; no function-designator
+         ;; coercion is needed each time this call site executes.
+         `(mezzano.runtime::%funcall (load-time-value (make-slot-value-reader ,slot-name))
                    ,object))
         (t
          whole)))
@@ -357,11 +334,12 @@ the old or new values are expected to be unbound.")
         (setf (gethash slot-name *fast-slot-value-writers*) gf)))
     gf))
 
+(defun make-slot-value-writer (slot-name)
+  (compute-writer-discriminator (fast-slot-value-writer slot-name) nil 1 nil t))
+
 (define-compiler-macro (setf slot-value) (&whole whole value object slot-name)
   (cond ((typep slot-name '(cons (eql quote) (cons symbol null)))
-         `(funcall (load-time-value
-                    (mezzano.runtime::make-inline-cache
-                     (fast-slot-value-writer ,slot-name)))
+         `(mezzano.runtime::%funcall (load-time-value (make-slot-value-writer ,slot-name))
                    ,value
                    ,object))
         (t
@@ -449,7 +427,8 @@ the old or new values are expected to be unbound.")
 (defun class-of (x)
   (cond ((sys.int::instance-or-funcallable-instance-p x)
          (let* ((layout (sys.int::%instance-layout x))
-                (new-instance (sys.int::layout-new-instance layout)))
+                (new-instance (sys.int::layout-new-instance (the sys.int::layout layout))))
+           (declare (type sys.int::layout layout))
            (cond ((null new-instance)
                   (sys.int::layout-class layout))
                  (t
@@ -715,14 +694,27 @@ the old or new values are expected to be unbound.")
          (class-name class))))
 
 (defun safe-class-precedence-list (class)
-  (cond ((standard-class-instance-p class)
-         (standard-instance-access class *standard-class-precedence-list-location*))
-        ((built-in-class-instance-p class)
-         (standard-instance-access class *built-in-class-precedence-list-location*))
-        ((funcallable-standard-class-instance-p class)
-         (std-slot-value class 'precedence-list))
-        (t
-         (class-precedence-list class))))
+  ;; Keep the layout guard and known-offset read on the same physical object.
+  (when (sys.int::instance-or-funcallable-instance-p class)
+    (let* ((storage (sys.int::%instance-storage class))
+           (layout (sys.int::%storage-layout storage)))
+      (declare (type sys.int::layout layout))
+      (unless (or (sys.int::layout-obsolete layout)
+                  (sys.int::layout-new-instance layout))
+        (cond ((eq layout *the-layout-standard-class*)
+               (return-from safe-class-precedence-list
+                 (sys.int::%storage-ref-t
+                  storage (mezzano.runtime::location-offset-t
+                           (the fixnum *standard-class-precedence-list-location*)))))
+              ((eq layout *the-layout-built-in-class*)
+               (return-from safe-class-precedence-list
+                 (sys.int::%storage-ref-t
+                  storage (mezzano.runtime::location-offset-t
+                           (the fixnum *built-in-class-precedence-list-location*)))))
+              ((eq layout *the-layout-funcallable-standard-class*)
+               (return-from safe-class-precedence-list
+                 (std-slot-value class 'precedence-list)))))))
+  (class-precedence-list class))
 (defun (setf safe-class-precedence-list) (value class)
   (setf (std-slot-value class 'precedence-list) value))
 
@@ -1370,6 +1362,21 @@ Other arguments are included directly."
   (setf (std-slot-value generic-function 'relevant-arguments) value))
 
 (defun classes-to-emf-table (generic-function)
+  ;; Read the authoritative slot on every call-site miss, without searching
+  ;; the standard GF layout by name. Superseded/private layouts take the slow
+  ;; path, and the storage root keeps a selected offset valid across GC.
+  (when (sys.int::funcallable-instance-p generic-function)
+    (let* ((storage (sys.int::%instance-storage generic-function))
+           (layout (sys.int::%storage-layout storage)))
+      (declare (type sys.int::layout layout))
+      (when (and (eq layout *the-layout-standard-generic-function*)
+                 (not (sys.int::layout-obsolete layout))
+                 (not (sys.int::layout-new-instance layout)))
+        (let ((value (sys.int::%storage-ref-t
+                      storage (mezzano.runtime::location-offset-t
+                               (the fixnum *standard-generic-function-emf-table-location*)))))
+          (unless (eq value *secret-unbound-value*)
+            (return-from classes-to-emf-table value))))))
   (std-slot-value generic-function 'classes-to-emf-table))
 (defun (setf classes-to-emf-table) (new-value generic-function)
   (setf (std-slot-value generic-function 'classes-to-emf-table) new-value))
@@ -1534,11 +1541,130 @@ has only has class specializer."
 ;;; and storing the discriminating function, and clearing the effective method
 ;;; function table.
 
+;;; Generic-function cache publication synchronization.
+;;;
+;;; Dispatch fast paths remain lock-free. Slow misses and invalidations
+;;; coordinate through a per-GF epoch and lock so stale computations can never
+;;; repopulate a retired table or overwrite newer cache/discriminator state.
+
+(defstruct (gf-publication-state
+             (:constructor %make-gf-publication-state (lock))
+             :sealed)
+  lock
+  (epoch 0))
+
+(sys.int::defglobal *gf-publication-states*
+    (make-hash-table :weakness :key))
+(sys.int::defglobal *gf-publication-states-lock*
+    (mezzano.supervisor:make-mutex '*gf-publication-states*))
+(sys.int::defglobal *gf-inline-cache-invalidator* nil)
+(defvar *gf-publication-hook* nil)
+
+(defmacro with-gf-publication-lock ((state) &body body)
+  ;; CLOS cache locks are acquired on slow dispatch paths (including from
+  ;; thread-pool workers). Inhibit thread-pool blocking hijack so contention
+  ;; on these locks never re-enters CLOS via THREAD-POOL-BLOCK.
+  `(mezzano.supervisor:inhibit-thread-pool-blocking-hijack
+     (mezzano.supervisor:with-mutex ((gf-publication-state-lock ,state))
+       ,@body)))
+
+(defun gf-publication-state (gf)
+  (mezzano.supervisor:inhibit-thread-pool-blocking-hijack
+    (mezzano.supervisor:with-mutex (*gf-publication-states-lock*)
+      (or (gethash gf *gf-publication-states*)
+          (setf (gethash gf *gf-publication-states*)
+                (%make-gf-publication-state
+                 (mezzano.supervisor:make-mutex `(gf-publication ,gf))))))))
+
+(defun gf-publication-snapshot (gf)
+  (let ((state (gf-publication-state gf)))
+    (with-gf-publication-lock (state)
+      (values (gf-publication-state-epoch state)
+              (classes-to-emf-table gf)))))
+
+(defun invoke-gf-publication-hook (gf kind)
+  (let ((hook *gf-publication-hook*))
+    (when hook
+      (funcall hook gf kind))))
+
+(defun clear-retired-gf-table (table)
+  (cond ((single-dispatch-emf-table-p table)
+         (clear-single-dispatch-emf-table table))
+        ((emf-cache-p table)
+         (clear-emf-cache-with-level table
+                                     (emf-cache-argument-count table)
+                                     (emf-cache-reordering-table table)
+                                     (make-empty-emf-cache-level)))))
+
+(defun publish-gf-single-dispatch-entry (gf epoch emf-table class entry &optional (kind :single-dispatch-entry))
+  (invoke-gf-publication-hook gf kind)
+  (let ((state (gf-publication-state gf)))
+    (with-gf-publication-lock (state)
+      (when (and (eql (gf-publication-state-epoch state) epoch)
+                 (single-dispatch-emf-table-p emf-table)
+                 (eq emf-table (classes-to-emf-table gf)))
+        (setf (single-dispatch-emf-entry emf-table class) entry)
+        t))))
+
+(defun publish-gf-emf-cache-entry (gf epoch emf-table args emfun)
+  (invoke-gf-publication-hook gf :emf-cache-entry)
+  (let ((state (gf-publication-state gf)))
+    (with-gf-publication-lock (state)
+      (when (and (eql (gf-publication-state-epoch state) epoch)
+                 (emf-cache-p emf-table)
+                 (eq emf-table (classes-to-emf-table gf)))
+        (insert-into-emf-cache emf-table args emfun)
+        t))))
+
+(defun publish-gf-discriminator (gf epoch discriminator &optional (kind :discriminator))
+  (invoke-gf-publication-hook gf kind)
+  (let ((state (gf-publication-state gf)))
+    (with-gf-publication-lock (state)
+      (when (eql (gf-publication-state-epoch state) epoch)
+        (set-funcallable-instance-function gf discriminator)
+        t))))
+
+(defun publish-gf-discriminator-and-table (gf epoch new-table new-discriminator &optional (kind :discriminator-and-table))
+  (invoke-gf-publication-hook gf kind)
+  (let ((state (gf-publication-state gf)))
+    (with-gf-publication-lock (state)
+      (when (eql (gf-publication-state-epoch state) epoch)
+        (incf (gf-publication-state-epoch state))
+        (clear-retired-gf-table (classes-to-emf-table gf))
+        (setf (classes-to-emf-table gf) new-table)
+        (set-funcallable-instance-function gf new-discriminator)
+        t))))
+
 (defun reset-gf-emf-table (gf)
-  (cond ((single-dispatch-emf-table-p (classes-to-emf-table gf))
-         (clear-single-dispatch-emf-table (classes-to-emf-table gf)))
-        ((classes-to-emf-table gf)
-         (clear-emf-cache (classes-to-emf-table gf)))))
+  (let ((state (gf-publication-state gf)))
+    (loop
+      (let* ((table (classes-to-emf-table gf))
+             (prepared (when (emf-cache-p table)
+                         (list (length (safe-generic-function-relevant-arguments gf))
+                               (argument-reordering-table gf)
+                               (make-emf-cache-level gf '())))))
+        (when (with-gf-publication-lock (state)
+                (let ((current (classes-to-emf-table gf)))
+                  (cond ((single-dispatch-emf-table-p current)
+                         (incf (gf-publication-state-epoch state))
+                         (clear-single-dispatch-emf-table current)
+                         t)
+                        ((and (emf-cache-p current) (eq current table) prepared)
+                         (incf (gf-publication-state-epoch state))
+                         (clear-emf-cache-with-level current
+                                                     (first prepared)
+                                                     (second prepared)
+                                                     (third prepared))
+                         t)
+                        ((not current)
+                         (incf (gf-publication-state-epoch state))
+                         t)
+                        (t
+                         nil))))
+          (return)))))
+  (let ((fn *gf-inline-cache-invalidator*))
+    (when fn
+      (funcall fn gf))))
 
 (defun required-portion (gf args)
   (let ((number-required (length (gf-required-arglist gf))))
@@ -1606,22 +1732,28 @@ has only has class specializer."
         (unless (eql (first spec) class-t)
           (setf (bit relevant-args i) 1))))
     (setf (safe-generic-function-relevant-arguments gf) relevant-args))
-  (reset-gf-emf-table gf)
-  (let ((tracep (safe-generic-function-trace-p gf)))
-    (setf (classes-to-emf-table gf) (cond ((and (not tracep)
-                                                (generic-function-single-dispatch-p gf))
-                                           (make-single-dispatch-emf-table gf))
-                                          ((and (not tracep)
-                                                (generic-function-unspecialized-dispatch-p gf))
-                                           nil)
-                                          (t
-                                           (make-emf-cache gf)))))
-  (set-funcallable-instance-function
-   gf
-   (funcall (if (standard-generic-function-instance-p gf)
-                #'std-compute-discriminating-function
-                #'compute-discriminating-function)
-            gf))
+  (let* ((tracep (safe-generic-function-trace-p gf))
+         (new-table (cond ((and (not tracep)
+                                (generic-function-single-dispatch-p gf))
+                           (make-single-dispatch-emf-table gf))
+                          ((and (not tracep)
+                                (generic-function-unspecialized-dispatch-p gf))
+                           nil)
+                          (t
+                           (make-emf-cache gf))))
+         (new-discriminator (funcall (if (standard-generic-function-instance-p gf)
+                                         #'std-compute-discriminating-function
+                                         #'compute-discriminating-function)
+                                     gf))
+         (state (gf-publication-state gf)))
+    (with-gf-publication-lock (state)
+      (incf (gf-publication-state-epoch state))
+      (clear-retired-gf-table (classes-to-emf-table gf))
+      (setf (classes-to-emf-table gf) new-table)
+      (set-funcallable-instance-function gf new-discriminator)))
+  (let ((fn *gf-inline-cache-invalidator*))
+    (when fn
+      (funcall fn gf)))
   (values))
 
 ;;; make-instance-standard-generic-function creates and initializes an
@@ -1876,17 +2008,21 @@ has only has class specializer."
     with entry = (if weak
                      (mezzano.extensions:make-weak-pointer dependent)
                      dependent)
-    for dependents = (std-slot-value metaobject 'dependents)
-    until (loop for enry in dependents
-                  thereis (if (mezzano.extensions:weak-pointer-p entry)
-                              (eql (mezzano.extensions:weak-pointer-value entry)
+    for raw-dependents = (std-slot-value metaobject 'dependents)
+    for dependents = (remove-if (lambda (existing)
+                                  (and (mezzano.extensions:weak-pointer-p existing)
+                                       (null (mezzano.extensions:weak-pointer-value existing))))
+                                raw-dependents)
+    until (loop for existing in dependents
+                  thereis (if (mezzano.extensions:weak-pointer-p existing)
+                              (eql (mezzano.extensions:weak-pointer-value existing)
                                    dependent)
-                              (eql entry dependent)))
+                              (eql existing dependent)))
     until (eq (mezzano.extensions:cas
                (std-slot-value metaobject 'dependents)
-	           dependents
+	           raw-dependents
                (list* entry dependents))
-	          dependents))
+	          raw-dependents))
   (values))
 
 (defun safe-add-dependent (metaobject dependent)
@@ -1968,31 +2104,146 @@ has only has class specializer."
 
 ;;; compute-discriminating-function
 
-(defun compute-reader-discriminator (gf emf-table argument-offset slot-definition)
-  (lambda (object)
-    (let* ((location (single-dispatch-emf-entry-by-object emf-table object)))
-      (if location
-          (fast-slot-read object location slot-definition)
-          (slow-single-dispatch-method-lookup* gf argument-offset (list object) :reader)))))
+(defmacro with-current-instance-storage ((storage layout object) &body body)
+  `(let* ((,storage (sys.int::%instance-storage ,object))
+          (,layout (the sys.int::layout (sys.int::%storage-layout ,storage))))
+     (declare (type sys.int::layout ,layout))
+     (when (or (sys.int::layout-new-instance ,layout)
+               (sys.int::layout-obsolete ,layout))
+       (multiple-value-setq (,storage ,layout)
+         (fetch-up-to-date-instance-slots-and-layout ,object)))
+     ,@body))
 
-(defstruct (writer-discriminator-entry
-             :sealed)
-  location
-  typecheck
-  type)
+;; Keep the probe out of the discriminator: its loop and cold error paths
+;; otherwise enlarge the frame and register spills even on last-cell hits.
+(declaim (notinline accessor-cache-cell))
+(defun accessor-cache-cell (emf-table layout)
+  (declare (type single-dispatch-emf-table emf-table)
+           (type sys.int::layout layout))
+  (fast-class-hash-table-cell-known-hash
+   (single-dispatch-emf-table-table emf-table)
+   (sys.int::layout-class layout) (sys.int::layout-hash layout)))
 
-(defun compute-writer-discriminator (gf emf-table argument-offset slot-definition)
-  (lambda (new-value object)
-    (let* ((location (single-dispatch-emf-entry-by-object emf-table object)))
-      (cond (location
-             (let ((typecheck (writer-discriminator-entry-typecheck location)))
-               (when (and typecheck (not (funcall typecheck new-value)))
-                 (error 'type-error
-                        :datum new-value
-                        :expected-type (writer-discriminator-entry-type location))))
-             (fast-slot-write new-value object (writer-discriminator-entry-location location) slot-definition))
-            (t
-             (slow-single-dispatch-method-lookup* gf argument-offset (list new-value object) :writer))))))
+(defun slot-value-cache-cell (gf layout)
+  ;; Finalizing a shared GF invalidates its old cells and replaces its table.
+  ;; Consult the current table on a call-site miss; tracing or changed methods
+  ;; may have switched it to another cache representation.
+  (let ((table (classes-to-emf-table gf)))
+    (when (single-dispatch-emf-table-p table)
+      (accessor-cache-cell table layout))))
+
+(defstruct (reader-discriminator-entry :sealed)
+  (layout nil :read-only t)
+  (location nil :read-only t)
+  (slot-name nil :read-only t))
+
+(declaim (inline read-cached-slot))
+(defun read-cached-slot (object storage entry)
+  (declare (type reader-discriminator-entry entry))
+  (let ((value (standard-instance-access storage (reader-discriminator-entry-location entry))))
+    (if (eq value *secret-unbound-value*)
+        (values (slot-unbound (class-of object) object
+                             (reader-discriminator-entry-slot-name entry)))
+        value)))
+
+(declaim (inline read-accessor-entry))
+(defun read-accessor-entry (object storage layout entry)
+  (declare (type reader-discriminator-entry entry)
+           (type sys.int::layout layout))
+  (if (and (eq layout (reader-discriminator-entry-layout entry))
+           (not (sys.int::layout-obsolete layout)))
+      (read-cached-slot object storage entry)
+      (slot-value object (reader-discriminator-entry-slot-name entry))))
+
+(defun compute-reader-discriminator (gf emf-table argument-offset slot-definition
+                                     &optional call-site-p)
+  (declare (ignore slot-definition))
+  (let ((last-cell nil))
+    (lambda (object)
+      (block nil
+        (when (sys.int::instance-or-funcallable-instance-p object)
+          (with-current-instance-storage (storage layout object)
+            ;; Snapshot the shared pointer once. A hit retains only a weak
+            ;; cell between calls, and its immutable entry establishes the
+            ;; class through the exact current layout without a key lookup.
+            (let* ((cell last-cell)
+                   (entry (and cell
+                               (sys.int::%weak-pointer-value
+                                (the mezzano.extensions:weak-pointer cell)))))
+              (when (and (reader-discriminator-entry-p entry)
+                         (eq layout (reader-discriminator-entry-layout
+                                       (the reader-discriminator-entry entry))))
+                (return (read-cached-slot object storage entry)))
+              (setf cell (if call-site-p
+                            (slot-value-cache-cell gf layout)
+                            (accessor-cache-cell emf-table layout))
+                    last-cell cell
+                    entry (and cell
+                               (sys.int::%weak-pointer-value
+                                (the mezzano.extensions:weak-pointer cell))))
+              (when (reader-discriminator-entry-p entry)
+                (return (read-accessor-entry object storage layout entry))))))
+        (if call-site-p
+            (funcall gf object)
+            (slow-single-dispatch-method-lookup* gf argument-offset (list object) :reader))))))
+
+(defstruct (writer-discriminator-entry :sealed)
+  (location nil :read-only t)
+  (typecheck nil :read-only t)
+  (type nil :read-only t)
+  (layout nil :read-only t)
+  (slot-name nil :read-only t))
+
+(declaim (inline write-cached-slot))
+(defun write-cached-slot (new-value storage entry)
+  (declare (type writer-discriminator-entry entry))
+  ;; STORAGE remains a physical GC root across an arbitrary typecheck.
+  (let ((typecheck (writer-discriminator-entry-typecheck entry)))
+    (when (and typecheck (not (funcall typecheck new-value)))
+      (error 'type-error :datum new-value
+             :expected-type (writer-discriminator-entry-type entry))))
+  (setf (standard-instance-access storage
+                                  (writer-discriminator-entry-location entry))
+        new-value))
+
+(declaim (inline write-accessor-entry))
+(defun write-accessor-entry (new-value object storage layout entry)
+  (declare (type writer-discriminator-entry entry)
+           (type sys.int::layout layout))
+  (if (and (eq layout (writer-discriminator-entry-layout entry))
+           (not (sys.int::layout-obsolete layout)))
+      (write-cached-slot new-value storage entry)
+      (setf (slot-value object (writer-discriminator-entry-slot-name entry))
+            new-value)))
+
+(defun compute-writer-discriminator (gf emf-table argument-offset slot-definition
+                                     &optional call-site-p)
+  (declare (ignore slot-definition))
+  (let ((last-cell nil))
+    (lambda (new-value object)
+      (block nil
+        (when (sys.int::instance-or-funcallable-instance-p object)
+          (with-current-instance-storage (storage layout object)
+            (let* ((cell last-cell)
+                   (entry (and cell
+                               (sys.int::%weak-pointer-value
+                                (the mezzano.extensions:weak-pointer cell)))))
+              (when (and (writer-discriminator-entry-p entry)
+                         (eq layout (writer-discriminator-entry-layout
+                                       (the writer-discriminator-entry entry))))
+                (return (write-cached-slot new-value storage entry)))
+              (setf cell (if call-site-p
+                            (slot-value-cache-cell gf layout)
+                            (accessor-cache-cell emf-table layout))
+                    last-cell cell
+                    entry (and cell
+                               (sys.int::%weak-pointer-value
+                                (the mezzano.extensions:weak-pointer cell))))
+              (when (writer-discriminator-entry-p entry)
+                (return (write-accessor-entry new-value object storage layout entry))))))
+        (if call-site-p
+            (funcall gf new-value object)
+            (slow-single-dispatch-method-lookup* gf argument-offset (list new-value object) :writer))))))
 
 (defun compute-1-effective-discriminator (gf emf-table argument-offset)
   ;; TODO: This table should be a weak-alist, but that's not thread-safe.
@@ -2103,85 +2354,97 @@ has only has class specializer."
 
 (defun register-redefinition-flusher (gf class)
   "Cause GF's EMF table to be flushed when CLASS is redefined."
-  (mezzano.supervisor:with-mutex (*redefinition-flush-table-lock*)
-    (pushnew gf (gethash class *redefinition-flush-table* '()))))
+  (mezzano.supervisor:inhibit-thread-pool-blocking-hijack
+    (mezzano.supervisor:with-mutex (*redefinition-flush-table-lock*)
+      (pushnew gf (gethash class *redefinition-flush-table* '())))))
 
 (defun flush-emf-tables-on-class-redefinition (class)
   ;; CLASS is being redefined, flush any associated EMF tables and wipe away the entry.
-  (let ((gfs (mezzano.supervisor:with-mutex (*redefinition-flush-table-lock*)
-               (prog1
-                   (gethash class *redefinition-flush-table*)
-                 (remhash class *redefinition-flush-table*)))))
+  (let ((gfs (mezzano.supervisor:inhibit-thread-pool-blocking-hijack
+               (mezzano.supervisor:with-mutex (*redefinition-flush-table-lock*)
+                 (prog1
+                     (gethash class *redefinition-flush-table*)
+                   (remhash class *redefinition-flush-table*))))))
     (dolist (gf gfs)
       (reset-gf-emf-table gf))))
 
 (defun slow-single-dispatch-method-lookup* (gf argument-offset args state)
   (declare (notinline slot-value (setf slot-value))) ; Bootstrap hack
-  (let ((emf-table (classes-to-emf-table gf)))
-    (ecase state
-      (:reader
-       (let* ((classes (mapcar #'class-of (required-portion gf args)))
-              (class (nth argument-offset classes))
-              (applicable-methods
-               (if (eql (class-of gf) *the-class-standard-gf*)
-                   (std-compute-applicable-methods-using-classes gf classes)
-                   (compute-applicable-methods-using-classes gf classes))))
-         (cond ((and (not (null applicable-methods))
-                     (every 'primary-method-p applicable-methods)
-                     (typep (first applicable-methods) 'standard-reader-method)
-                     (std-class-p (class-of class)))
-                (register-redefinition-flusher gf class)
-                (let* ((instance (first args))
-                       (slot-def (accessor-method-slot-definition (first applicable-methods)))
-                       (slot-name (slot-definition-name slot-def))
-                       (effective-slot (find-effective-slot instance slot-name)))
-                  (cond (effective-slot
-                         (let ((location (safe-slot-definition-location effective-slot)))
-                           (setf (single-dispatch-emf-entry emf-table class) location)
-                           (fast-slot-read (first args) location slot-def)))
-                        (t
-                         ;; Slot not present, fall back on SLOT-VALUE.
-                         (slot-value instance slot-name)))))
-               (t ;; Give up and use the full path.
-                (slow-single-dispatch-method-lookup* gf argument-offset args :never-called)))))
-      (:writer
-       (let* ((classes (mapcar #'class-of (required-portion gf args)))
-              (class (nth argument-offset classes))
-              (applicable-methods
-               (if (eql (class-of gf) *the-class-standard-gf*)
-                   (std-compute-applicable-methods-using-classes gf classes)
-                   (compute-applicable-methods-using-classes gf classes))))
-         (cond ((and (not (null applicable-methods))
-                     (every 'primary-method-p applicable-methods)
-                     (typep (first applicable-methods) 'standard-writer-method)
-                     (std-class-p (class-of class)))
-                (let* ((instance (second args))
-                       (slot-def (accessor-method-slot-definition (first applicable-methods)))
-                       (slot-name (slot-definition-name slot-def))
-                       (effective-slot (find-effective-slot instance slot-name))
-                       (new-value (first args)))
-                  (register-redefinition-flusher gf class)
-                  (cond (effective-slot
-                         (let* ((location (safe-slot-definition-location effective-slot))
-                                (typecheck (safe-slot-definition-typecheck effective-slot))
-                                (type (safe-slot-definition-type effective-slot))
-                                (entry (make-writer-discriminator-entry
-                                        :location location
-                                        :typecheck typecheck
-                                        :type type)))
-                           (setf (single-dispatch-emf-entry emf-table class) entry)
-                           (when (and typecheck (not (funcall typecheck new-value)))
-                             (error 'type-error
-                                    :datum new-value
-                                    :expected-type type))
-                           (fast-slot-write new-value instance location slot-def)))
-                        (t
-                         ;; Slot not present, fall back on SLOT-VALUE.
-                         (setf (slot-value instance slot-name) new-value)))))
-               (t ;; Give up and use the full path.
-                (slow-single-dispatch-method-lookup* gf argument-offset args :never-called)))))
-      (:never-called
-       (reset-gf-emf-table gf)
+  (ecase state
+    (:reader
+     (let* ((classes (mapcar #'class-of (required-portion gf args)))
+            (class (nth argument-offset classes)))
+       (when (std-class-p (class-of class))
+         (register-redefinition-flusher gf class))
+       (multiple-value-bind (epoch emf-table)
+           (gf-publication-snapshot gf)
+         (let ((applicable-methods
+                 (if (eql (class-of gf) *the-class-standard-gf*)
+                     (std-compute-applicable-methods-using-classes gf classes)
+                     (compute-applicable-methods-using-classes gf classes))))
+           (cond ((and (not (null applicable-methods))
+                       (every 'primary-method-p applicable-methods)
+                       (typep (first applicable-methods) 'standard-reader-method)
+                       (std-class-p (class-of class)))
+                  (let* ((instance (first args))
+                         (slot-def (accessor-method-slot-definition (first applicable-methods)))
+                         (slot-name (slot-definition-name slot-def))
+                         (effective-slot (find-effective-slot instance slot-name)))
+                    (cond (effective-slot
+                           (multiple-value-bind (storage layout)
+                               (fetch-up-to-date-instance-slots-and-layout instance)
+                             (let* ((location (or (slot-location-using-layout slot-name layout)
+                                                  (safe-slot-definition-location effective-slot)))
+                                    (entry (make-reader-discriminator-entry
+                                            :layout layout :location location :slot-name slot-name)))
+                               (publish-gf-single-dispatch-entry gf epoch emf-table class entry :reader-entry)
+                               (read-accessor-entry instance storage layout entry))))
+                          (t
+                           ;; Slot not present, fall back on SLOT-VALUE.
+                           (slot-value instance slot-name)))))
+                 (t ;; Give up and use the full path.
+                  (slow-single-dispatch-method-lookup* gf argument-offset args :never-called)))))))
+    (:writer
+     (let* ((classes (mapcar #'class-of (required-portion gf args)))
+            (class (nth argument-offset classes)))
+       (when (std-class-p (class-of class))
+         (register-redefinition-flusher gf class))
+       (multiple-value-bind (epoch emf-table)
+           (gf-publication-snapshot gf)
+         (let ((applicable-methods
+                 (if (eql (class-of gf) *the-class-standard-gf*)
+                     (std-compute-applicable-methods-using-classes gf classes)
+                     (compute-applicable-methods-using-classes gf classes))))
+           (cond ((and (not (null applicable-methods))
+                       (every 'primary-method-p applicable-methods)
+                       (typep (first applicable-methods) 'standard-writer-method)
+                       (std-class-p (class-of class)))
+                  (let* ((instance (second args))
+                         (slot-def (accessor-method-slot-definition (first applicable-methods)))
+                         (slot-name (slot-definition-name slot-def))
+                         (effective-slot (find-effective-slot instance slot-name))
+                         (new-value (first args)))
+                    (cond (effective-slot
+                           (multiple-value-bind (storage layout)
+                               (fetch-up-to-date-instance-slots-and-layout instance)
+                             (let* ((location (or (slot-location-using-layout slot-name layout)
+                                                  (safe-slot-definition-location effective-slot)))
+                                    (typecheck (safe-slot-definition-typecheck effective-slot))
+                                    (type (safe-slot-definition-type effective-slot))
+                                    (entry (make-writer-discriminator-entry
+                                            :location location
+                                            :typecheck typecheck
+                                            :type type :layout layout :slot-name slot-name)))
+                               (publish-gf-single-dispatch-entry gf epoch emf-table class entry :writer-entry)
+                               (write-accessor-entry new-value instance storage layout entry))))
+                          (t
+                           ;; Slot not present, fall back on SLOT-VALUE.
+                           (setf (slot-value instance slot-name) new-value)))))
+                 (t ;; Give up and use the full path.
+                  (slow-single-dispatch-method-lookup* gf argument-offset args :never-called)))))))
+    (:never-called
+     (multiple-value-bind (epoch)
+         (gf-publication-snapshot gf)
        (let* ((classes (mapcar #'class-of (required-portion gf args)))
               (class (nth argument-offset classes))
               (applicable-methods (if (eql (class-of gf) *the-class-standard-gf*)
@@ -2192,26 +2455,29 @@ has only has class specializer."
                      (typep (first applicable-methods) 'standard-reader-method)
                      (std-class-p (class-of class)))
                 ;; Switch to reader-method.
-                (set-funcallable-instance-function
-                 gf
-                 (compute-reader-discriminator gf emf-table argument-offset
-                                               (accessor-method-slot-definition (first applicable-methods))))
+                (let* ((new-table (make-single-dispatch-emf-table gf))
+                       (disc (compute-reader-discriminator
+                              gf new-table argument-offset
+                              (accessor-method-slot-definition (first applicable-methods)))))
+                  (publish-gf-discriminator-and-table gf epoch new-table disc :reader-discriminator))
                 (apply gf args))
                ((and (not (null applicable-methods))
                      (every 'primary-method-p applicable-methods)
                      (typep (first applicable-methods) 'standard-writer-method)
                      (std-class-p (class-of class)))
                 ;; Switch to writer-method.
-                (set-funcallable-instance-function
-                 gf
-                 (compute-writer-discriminator gf emf-table argument-offset
-                                               (accessor-method-slot-definition (first applicable-methods))))
+                (let* ((new-table (make-single-dispatch-emf-table gf))
+                       (disc (compute-writer-discriminator
+                              gf new-table argument-offset
+                              (accessor-method-slot-definition (first applicable-methods)))))
+                  (publish-gf-discriminator-and-table gf epoch new-table disc :writer-discriminator))
                 (apply gf args))
                (t ;; Switch to 1-effective.
-                (set-funcallable-instance-function
-                 gf
-                 (compute-1-effective-discriminator gf emf-table argument-offset))
-                (slow-single-dispatch-method-lookup gf args (class-of (nth argument-offset args))))))))))
+                (let* ((new-table (make-single-dispatch-emf-table gf))
+                       (disc (compute-1-effective-discriminator gf new-table argument-offset)))
+                  (if (publish-gf-discriminator-and-table gf epoch new-table disc :1-effective-discriminator)
+                      (slow-single-dispatch-method-lookup gf args (class-of (nth argument-offset args)))
+                      (apply gf args))))))))))
 
 (defun safe-generic-function-trace-p (generic-function)
   (if (standard-generic-function-instance-p generic-function)
@@ -2220,42 +2486,48 @@ has only has class specializer."
 
 (defun std-compute-discriminating-function (gf)
   (lambda (&rest args)
-    (multiple-value-bind (single-dispatch-p argument-offset)
-        (generic-function-single-dispatch-p gf)
-      (let ((tracep (safe-generic-function-trace-p gf)))
-        ;; Force the n-effective discriminator when tracing, that
-        ;; eliminate special cases for reader/writer methods too.
-        (cond ((and (not tracep) single-dispatch-p)
-               (slow-single-dispatch-method-lookup* gf argument-offset args :never-called))
-              ((and (not tracep) (generic-function-unspecialized-dispatch-p gf))
-               (slow-unspecialized-dispatch-method-lookup gf args))
-              (t
-               (set-funcallable-instance-function
-                gf
-                (compute-n-effective-discriminator gf (classes-to-emf-table gf) (length (gf-required-arglist gf))))
-               (apply gf args)))))))
+    (multiple-value-bind (epoch emf-table)
+        (gf-publication-snapshot gf)
+      (multiple-value-bind (single-dispatch-p argument-offset)
+          (generic-function-single-dispatch-p gf)
+        (let ((tracep (safe-generic-function-trace-p gf)))
+          ;; Force the n-effective discriminator when tracing, that
+          ;; eliminate special cases for reader/writer methods too.
+          (cond ((and (not tracep) single-dispatch-p)
+                 (slow-single-dispatch-method-lookup* gf argument-offset args :never-called))
+                ((and (not tracep) (generic-function-unspecialized-dispatch-p gf))
+                 (slow-unspecialized-dispatch-method-lookup gf args))
+                (t
+                 (when (emf-cache-p emf-table)
+                   (publish-gf-discriminator
+                    gf epoch
+                    (compute-n-effective-discriminator gf emf-table (length (gf-required-arglist gf)))
+                    :n-effective-discriminator))
+                 (apply gf args))))))))
 
 (defun slow-method-lookup (gf args)
   (let ((std-gf-p (eq (class-of gf) *the-class-standard-gf*))
         (classes (mapcar #'class-of (required-portion gf args))))
-    (multiple-value-bind (applicable-methods validp)
-        (if std-gf-p
-            (std-compute-applicable-methods-using-classes gf classes)
-            (compute-applicable-methods-using-classes gf classes))
-      (unless validp
-        (setf applicable-methods (if std-gf-p
-                                     (std-compute-applicable-methods gf args)
-                                     (compute-applicable-methods gf args))))
-      (when (not applicable-methods)
-        (return-from slow-method-lookup
-          (apply #'no-applicable-method gf args)))
-      (let ((emfun (if std-gf-p
-                       (std-compute-effective-method-function gf applicable-methods)
-                       (compute-effective-method-function gf applicable-methods))))
-        (insert-into-emf-cache (classes-to-emf-table gf) args emfun)
-        (dolist (c classes)
-          (register-redefinition-flusher gf c))
-        (apply emfun args)))))
+    (dolist (c classes)
+      (register-redefinition-flusher gf c))
+    (multiple-value-bind (epoch emf-table)
+        (gf-publication-snapshot gf)
+      (multiple-value-bind (applicable-methods validp)
+          (if std-gf-p
+              (std-compute-applicable-methods-using-classes gf classes)
+              (compute-applicable-methods-using-classes gf classes))
+        (unless validp
+          (setf applicable-methods (if std-gf-p
+                                       (std-compute-applicable-methods gf args)
+                                       (compute-applicable-methods gf args))))
+        (when (not applicable-methods)
+          (return-from slow-method-lookup
+            (apply #'no-applicable-method gf args)))
+        (let ((emfun (if std-gf-p
+                         (std-compute-effective-method-function gf applicable-methods)
+                         (compute-effective-method-function gf applicable-methods))))
+          (publish-gf-emf-cache-entry gf epoch emf-table args emfun)
+          (apply emfun args))))))
 
 (defun reordered-argument (gf arguments index)
   (nth (reordered-method-argument-index gf index)
@@ -2263,7 +2535,7 @@ has only has class specializer."
 
 (defun reordered-method-specializer (gf method index)
   (nth (reordered-method-argument-index gf index)
-       (method-specializers method)))
+       (safe-method-specializers method)))
 
 (defun has-eql-specializer-in-reordered-position-p (gf method index)
   (typep (reordered-method-specializer gf method index) 'eql-specializer))
@@ -2304,84 +2576,101 @@ always match."
 (defun slow-single-dispatch-method-lookup (gf args class)
   (let* ((classes (mapcar #'class-of (required-portion gf args)))
          (standard-gf-p (eql (class-of gf) *the-class-standard-gf*)))
-    (multiple-value-bind (applicable-methods validp)
-        (if standard-gf-p
-            (std-compute-applicable-methods-using-classes gf classes)
-            (compute-applicable-methods-using-classes gf classes))
-      (when (not validp)
-        ;; EQL specialized.
-        (setf applicable-methods (if standard-gf-p
-                                     (std-compute-applicable-methods gf args)
-                                     (compute-applicable-methods gf args))))
-      (let ((emfun (cond ((and applicable-methods
-                               (every 'primary-method-p applicable-methods)
-                               standard-gf-p
-                               (eql (class-of (first applicable-methods))
-                                    *the-class-standard-reader-method*)
-                               (std-class-instance-p class))
-                          ;; This is a reader method and a specialized accessor can be used.
-                          (let* ((instance (first args))
-                                 (slot-def (accessor-method-slot-definition (first applicable-methods)))
-                                 (slot-name (slot-definition-name slot-def))
-                                 (effective-slot (find-effective-slot instance slot-name)))
-                            (cond (effective-slot
-                                   (let ((location (safe-slot-definition-location effective-slot)))
+    (register-redefinition-flusher gf class)
+    (multiple-value-bind (epoch emf-table)
+        (gf-publication-snapshot gf)
+      (multiple-value-bind (applicable-methods validp)
+          (if standard-gf-p
+              (std-compute-applicable-methods-using-classes gf classes)
+              (compute-applicable-methods-using-classes gf classes))
+        (when (not validp)
+          ;; EQL specialized.
+          (setf applicable-methods (if standard-gf-p
+                                       (std-compute-applicable-methods gf args)
+                                       (compute-applicable-methods gf args))))
+        (let ((emfun (cond ((and applicable-methods
+                                 (every 'primary-method-p applicable-methods)
+                                 standard-gf-p
+                                 (eql (class-of (first applicable-methods))
+                                      *the-class-standard-reader-method*)
+                                 (std-class-instance-p class))
+                            ;; This is a reader method and a specialized accessor can be used.
+                            (let* ((instance (first args))
+                                   (slot-def (accessor-method-slot-definition (first applicable-methods)))
+                                   (slot-name (slot-definition-name slot-def))
+                                   (effective-slot (find-effective-slot instance slot-name)))
+                              (cond (effective-slot
+                                     (multiple-value-bind (storage layout)
+                                         (fetch-up-to-date-instance-slots-and-layout instance)
+                                       (declare (ignore storage))
+                                       (let ((entry (make-reader-discriminator-entry
+                                                     :layout layout
+                                                     :location (or (slot-location-using-layout slot-name layout)
+                                                                   (safe-slot-definition-location effective-slot))
+                                                     :slot-name slot-name)))
+                                         (lambda (object)
+                                           (declare (sys.int::lambda-name cached-slot-reader))
+                                           (with-current-instance-storage (storage layout object)
+                                             (read-accessor-entry object storage layout entry))))))
+                                    (t
+                                     ;; Slot not present, fall back on SLOT-VALUE.
                                      (lambda (object)
-                                       (declare (sys.int::lambda-name fast-slot-reader))
-                                       (fast-slot-read object location slot-def))))
-                                  (t
-                                   ;; Slot not present, fall back on SLOT-VALUE.
-                                   (lambda (object)
-                                     (declare (sys.int::lambda-name slow-slot-reader))
-                                     (slot-value object slot-name))))))
-                         ((and applicable-methods
-                               (every 'primary-method-p applicable-methods)
-                               standard-gf-p
-                               (eql (class-of (first applicable-methods))
-                                    *the-class-standard-writer-method*)
-                               (std-class-instance-p class))
-                          ;; This is a writer method and a specialized accessor can be used.
-                          (let* ((instance (second args))
-                                 (slot-def (accessor-method-slot-definition (first applicable-methods)))
-                                 (slot-name (slot-definition-name slot-def))
-                                 (effective-slot (find-effective-slot instance slot-name)))
-                            (cond (effective-slot
-                                   (let* ((location (safe-slot-definition-location effective-slot))
-                                          (typecheck (safe-slot-definition-typecheck effective-slot))
-                                          (type (safe-slot-definition-type effective-slot)))
-                                     (lambda (new-value object)
-                                       (when (and typecheck (not (funcall typecheck new-value)))
-                                         (error 'type-error
-                                                :datum new-value
-                                                :expected-type type))
-                                       (fast-slot-write new-value object location slot-def))))
-                                  (t
-                                   ;; Slot not present, fall back on SLOT-VALUE.
-                                   (lambda (value object)
-                                     (declare (sys.int::lambda-name slow-slot-writer))
-                                     (setf (slot-value object slot-name) value))))))
-                         (applicable-methods
-                          (std-compute-effective-method-function gf applicable-methods))
-                         (t
-                          (lambda (&rest args)
-                            (apply #'no-applicable-method gf args))))))
-        ;; Cache is only valid for non-eql methods.
-        (when validp
-          (register-redefinition-flusher gf class)
-          (setf (single-dispatch-emf-entry (classes-to-emf-table gf) class) emfun))
-        (apply emfun args)))))
+                                       (declare (sys.int::lambda-name slow-slot-reader))
+                                       (slot-value object slot-name))))))
+                           ((and applicable-methods
+                                 (every 'primary-method-p applicable-methods)
+                                 standard-gf-p
+                                 (eql (class-of (first applicable-methods))
+                                      *the-class-standard-writer-method*)
+                                 (std-class-instance-p class))
+                            ;; This is a writer method and a specialized accessor can be used.
+                            (let* ((instance (second args))
+                                   (slot-def (accessor-method-slot-definition (first applicable-methods)))
+                                   (slot-name (slot-definition-name slot-def))
+                                   (effective-slot (find-effective-slot instance slot-name)))
+                              (cond (effective-slot
+                                     (multiple-value-bind (storage layout)
+                                         (fetch-up-to-date-instance-slots-and-layout instance)
+                                       (declare (ignore storage))
+                                       (let ((entry (make-writer-discriminator-entry
+                                                     :layout layout
+                                                     :location (or (slot-location-using-layout slot-name layout)
+                                                                   (safe-slot-definition-location effective-slot))
+                                                     :typecheck (safe-slot-definition-typecheck effective-slot)
+                                                     :type (safe-slot-definition-type effective-slot)
+                                                     :slot-name slot-name)))
+                                         (lambda (new-value object)
+                                           (declare (sys.int::lambda-name cached-slot-writer))
+                                           (with-current-instance-storage (storage layout object)
+                                             (write-accessor-entry new-value object storage layout entry))))))
+                                    (t
+                                     ;; Slot not present, fall back on SLOT-VALUE.
+                                     (lambda (value object)
+                                       (declare (sys.int::lambda-name slow-slot-writer))
+                                       (setf (slot-value object slot-name) value))))))
+                           (applicable-methods
+                            (std-compute-effective-method-function gf applicable-methods))
+                           (t
+                            (lambda (&rest args)
+                              (apply #'no-applicable-method gf args))))))
+          ;; Cache is only valid for non-eql methods.
+          (when validp
+            (publish-gf-single-dispatch-entry gf epoch emf-table class emfun :1-effective-entry))
+          (apply emfun args))))))
 
 (defun slow-unspecialized-dispatch-method-lookup (gf args)
-  (let* ((classes (loop
-                     for req in (required-portion gf args)
-                     collect *the-class-t*))
-         (applicable-methods (std-compute-applicable-methods-using-classes gf classes)))
-    (cond (applicable-methods
-           (let ((emfun (std-compute-effective-method-function gf applicable-methods)))
-             (set-funcallable-instance-function gf emfun)
-             (apply emfun args)))
-          (t
-           (apply #'no-applicable-method gf args)))))
+  (multiple-value-bind (epoch)
+      (gf-publication-snapshot gf)
+    (let* ((classes (loop
+                       for req in (required-portion gf args)
+                       collect *the-class-t*))
+           (applicable-methods (std-compute-applicable-methods-using-classes gf classes)))
+      (cond (applicable-methods
+             (let ((emfun (std-compute-effective-method-function gf applicable-methods)))
+               (publish-gf-discriminator gf epoch emfun :unspecialized-emfun)
+               (apply emfun args)))
+            (t
+             (apply #'no-applicable-method gf args))))))
 
 ;;; compute-applicable-methods-using-classes
 
@@ -3775,10 +4064,8 @@ always match."
 
 (defun update-instance-for-new-layout (instance)
   (let* ((class (class-of instance))
-         (old-potentially-obsolete-layout (sys.int::%instance-layout instance))
-         (old-instance (or (sys.int::layout-new-instance old-potentially-obsolete-layout)
-                           instance))
-         (old-layout (sys.int::%instance-layout old-instance))
+         (old-instance (sys.int::%instance-storage instance))
+         (old-layout (sys.int::%storage-layout old-instance))
          (new-layout (safe-class-slot-storage-layout class))
          (old-layout-slots (layout-instance-slots-list old-layout))
          (new-layout-slots (layout-instance-slots-list new-layout))
@@ -3787,6 +4074,7 @@ always match."
          (new-instance (allocate-instance class))
          (property-list '())
          (old-structure-slots (gethash old-layout *obsolete-structure-layout-slots*)))
+    (assert (null (sys.int::layout-new-instance old-layout)))
     ;; The complicated bit.
     ;; Slots have been added or removed.
     ;; Copy slots that were not added/discarded.
