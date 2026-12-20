@@ -20,7 +20,7 @@ to store Lisp values. The GC will scan these registers.
 
 `R14` contains the constant NIL (equivalent to arm64 `x26`).
 
-LLF version 37 introduces this x86-64 callee-save convention. Earlier compiled
+LLF version 38 introduces this x86-64 callee-save convention. Earlier compiled
 code is incompatible: an old non-local exit target can bypass a callee's
 epilogue without restoring the caller's R15. Recompile all LLFs.
 

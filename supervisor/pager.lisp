@@ -1218,6 +1218,10 @@ It will put the thread to sleep, while it waits for the page."
            (stack-return-top (+ stack-guard-top +thread-stack-guard-return-size+)))
       (when (and (<= stack-base faulting-address)
                  (< faulting-address stack-guard-top))
+        ;; Defer before unprotecting the soft guard area if another thread
+        ;; already owns the world stop.
+        (when (defer-pager-thread-until-world-resumes thread)
+          (return-from handle-fault-in-pager))
         (debug-print-line "Fault on soft stack guard page for thread " thread ", address " faulting-address)
         (debug-print-line "  Unprotecting guard area " stack-base "-" stack-guard-top)
         (protect-memory-range-in-pager
@@ -1239,6 +1243,18 @@ It will put the thread to sleep, while it waits for the page."
            (wake-thread thread)
            (return-from handle-fault-in-pager))
           (:deferred
+           ;; A world stop started before thread-state conversion entered
+           ;; pseudo-atomic. Restore the guard permissions so replaying the
+           ;; fault after the world resumes re-enters HANDLE-FAULT-IN-PAGER
+           ;; instead of mapping the guard page in WAIT-FOR-PAGE.
+           (protect-memory-range-in-pager
+            stack-base +thread-stack-soft-guard-size+
+            sys.int::+block-map-zero-fill+)
+           (protect-memory-range-in-pager
+            stack-guard-top +thread-stack-guard-return-size+
+            (logior sys.int::+block-map-present+
+                    sys.int::+block-map-writable+))
+           (setf (thread-stack-guard-page-state thread) nil)
            (return-from handle-fault-in-pager)))
         (debug-print-line "Unable to invoke stack overflow handler - insufficient stack space?"))
       (when (and writep

@@ -1059,7 +1059,8 @@ footholds will be reenabled, otherwise footholds will stay inhibited."
   (safe-without-interrupts (thread)
     (with-symbol-spinlock (*pager-lock*)
       (acquire-stw-locks)
-      (cond (*world-stopper*
+      (cond ((and *world-stopper*
+                  (not (eql *world-stopper* thread)))
              (setf (thread-queue-next thread) *pager-deferred-threads*
                    *pager-deferred-threads* thread)
              (release-stw-locks)
