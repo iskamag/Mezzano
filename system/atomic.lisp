@@ -103,6 +103,9 @@
                      ((eql name '%object-ref-t)
                       (values `(%atomic-object-ref-t ,@vars ,ro)
                               `(funcall #'(setf %atomic-object-ref-t) ,new ,@vars ,wo)))
+                     ((eql name '%storage-ref-t)
+                      (values `(%atomic-storage-ref-t ,@vars ,ro)
+                              `(funcall #'(setf %atomic-storage-ref-t) ,new ,@vars ,wo)))
                      (t
                       (values `(error "Atomic loads not available for place ~S" ',name)
                               `(error "Atomic stores not available for place ~S" ',name)))))

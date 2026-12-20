@@ -742,6 +742,65 @@
                        :failure-order failure-order
                        :value-tag sys.int::+tag-instance-storage+)))
 
+(define-builtin sys.int::%dcas-storage ((object offset old-1 old-2 new-1 new-2 (:constant success-order (typep success-order 'atomic-order)) (:constant failure-order (typep failure-order 'atomic-order))) (result value-1 value-2) :has-wrapper nil)
+  (emit (make-instance 'ir:move-instruction
+                       :source object
+                       :destination :x1))
+  ;; CASP needs paired registers, so we hard-code them here.
+  (emit (make-instance 'ir:move-instruction
+                       :source old-1
+                       :destination :x2))
+  (emit (make-instance 'ir:move-instruction
+                       :source old-2
+                       :destination :x3))
+  (emit (make-instance 'ir:move-instruction
+                       :source new-1
+                       :destination :x6))
+  (emit (make-instance 'ir:move-instruction
+                       :source new-2
+                       :destination :x7))
+  (emit (make-instance 'arm64-casp-instruction
+                       :result result
+                       :index offset
+                       :success-order success-order
+                       :failure-order failure-order
+                       :value-tag sys.int::+tag-instance-storage+))
+  (emit (make-instance 'ir:move-instruction
+                       :source :x2
+                       :destination value-1))
+  (emit (make-instance 'ir:move-instruction
+                       :source :x3
+                       :destination value-2)))
+
+(define-builtin sys.int::%atomic-storage-ref-t ((object offset (:constant order (typep order 'atomic-order))) result :has-wrapper nil)
+  (emit (make-instance 'ir:move-instruction
+                       :source object
+                       :destination :x1))
+  (emit (make-instance 'arm64-atomic-instruction
+                       :opcode (ecase order
+                                 (:relaxed 'lap:ldr)
+                                 ((:acquire :acq-rel :seq-cst) 'lap:ldar))
+                       :old-value result
+                       :index offset
+                       :value-tag sys.int::+tag-instance-storage+
+                       :rhs nil)))
+
+(define-builtin (setf sys.int::%atomic-storage-ref-t) ((value object offset (:constant order (typep order 'atomic-order))) result :has-wrapper nil)
+  (emit (make-instance 'ir:move-instruction
+                       :source object
+                       :destination :x1))
+  (emit (make-instance 'arm64-atomic-instruction
+                       :opcode (ecase order
+                                 (:relaxed 'lap:str)
+                                 ((:release :acq-rel :seq-cst) 'lap:stlr))
+                       :old-value nil
+                       :index offset
+                       :value-tag sys.int::+tag-instance-storage+
+                       :rhs value))
+  (emit (make-instance 'ir:move-instruction
+                       :source value
+                       :destination result)))
+
 (define-builtin sys.int::%cas-storage-header ((storage expected replacement) result)
   (let ((old-raw (make-instance 'ir:virtual-register :kind :integer))
         (new-raw (make-instance 'ir:virtual-register :kind :integer))

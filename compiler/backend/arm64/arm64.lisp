@@ -142,7 +142,9 @@
   ((%result :initarg :result :accessor arm64-cas-result)
    (%index :initarg :index :accessor arm64-cas-index)
    (%success-order :initarg :success-order :accessor arm64-cas-success-order)
-   (%failure-order :initarg :failure-order :accessor arm64-cas-failure-order)))
+   (%failure-order :initarg :failure-order :accessor arm64-cas-failure-order)
+   (%value-tag :initarg :value-tag :initform sys.int::+tag-object+
+               :reader arm64-cas-value-tag)))
 
 (defmethod ra:instruction-clobbers ((instruction arm64-casp-instruction) (architecture c:arm64-target))
   '(:x9 :x0 :x1 :x2 :x3 :x4 :x6 :x7))

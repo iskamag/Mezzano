@@ -78,11 +78,9 @@
       (raise-struct-type-error object class slot-name)
       (sys.int::%%unreachable))
     (let* ((slot (find-struct-slot class slot-name))
-           (loc (mezzano.clos:slot-definition-location slot)))
-      (atomic-instance-access
-       (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object)
-       loc
-       order))))
+           (storage (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object))
+           (loc (instance-slot-location storage (mezzano.clos:slot-definition-name slot))))
+      (atomic-instance-access storage loc order))))
 
 (defun (setf sys.int::%atomic-struct-slot) (value object class-name slot-name order)
   (let ((class (sys.int::get-structure-type class-name)))
@@ -91,14 +89,11 @@
       (sys.int::%%unreachable))
     (let* ((slot (find-struct-slot class slot-name))
            (type (mezzano.clos:slot-definition-type slot))
-           (loc (mezzano.clos:slot-definition-location slot)))
+           (storage (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object))
+           (loc (instance-slot-location storage (mezzano.clos:slot-definition-name slot))))
       (when (not (eq type 't))
         (assert (typep value type)))
-      (setf (instance-access
-             (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object)
-             loc
-             order)
-            value))))
+      (setf (atomic-instance-access storage loc order) value))))
 
 
 (macrolet ((def (name fn)

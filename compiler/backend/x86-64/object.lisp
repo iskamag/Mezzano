@@ -685,6 +685,36 @@
                        :source value
                        :destination result)))
 
+(define-builtin sys.int::%atomic-storage-ref-t ((object index (:constant order (typep order 'atomic-order))) result :has-wrapper nil)
+  (with-builtin-storage-access (ea ea-inputs object index 8)
+    (emit (make-instance 'x86-instruction
+                         :opcode 'lap:mov64
+                         :operands (list result ea)
+                         :inputs ea-inputs
+                         :outputs (list result)))))
+
+(define-builtin (setf sys.int::%atomic-storage-ref-t) ((value object index (:constant order (typep order 'atomic-order))) result :has-wrapper nil)
+  (if (eql order :seq-cst)
+      (let ((scratch (make-instance 'ir:virtual-register)))
+        (emit (make-instance 'x86-atomic-instruction
+                           :opcode 'lap:xchg64
+                           :object object
+                           :displacement (- 8 sys.int::+tag-instance-storage+)
+                           :index (if (constant-value-p index '(signed-byte 29))
+                                      (fetch-constant-value index)
+                                      index)
+                           :rhs value
+                           :result scratch)))
+      (with-builtin-storage-access (ea ea-inputs object index 8)
+        (emit (make-instance 'x86-instruction
+                             :opcode 'lap:mov64
+                             :operands (list ea value)
+                             :inputs (list* value ea-inputs)
+                             :outputs (list)))))
+  (emit (make-instance 'ir:move-instruction
+                       :source value
+                       :destination result)))
+
 (define-builtin sys.int::%storage-layout ((object) result)
   (let ((temp1 (make-instance 'ir:virtual-register)))
     (emit (make-instance 'x86-instruction

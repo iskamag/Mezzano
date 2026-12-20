@@ -1212,6 +1212,7 @@ First return value is a list of elements, second is the final dotted component (
         (sys.int::%atomic-fixnum-logand-object 'sys.int::%atomic-fixnum-logand-storage)
         (sys.int::%atomic-fixnum-logior-object 'sys.int::%atomic-fixnum-logior-storage)
         (sys.int::%atomic-fixnum-logxor-object 'sys.int::%atomic-fixnum-logxor-storage)
+        (sys.int::%atomic-object-ref-t 'sys.int::%atomic-storage-ref-t)
         (t
          (when (and (symbolp operator)
                     (eql (search "%OBJECT-REF-" (symbol-name operator)) 0))
@@ -1360,20 +1361,22 @@ First return value is a list of elements, second is the final dotted component (
       (arguments form)
     (let ((slot-def (find-struct-slot structure-name slot-name))
           (struct (sys.int::get-structure-type (ast-value structure-name))))
-      (cond ((match-optimize-settings form '((= safety 0) (= speed 3)))
-             (ast (atomic-struct-slot-access-form slot-def object nil order)
-                  form))
+      (cond ((and (sys.int::structure-layout-permanent-p struct)
+                  (match-optimize-settings form '((= safety 0) (= speed 3))))
+             (struct-access-ast (atomic-struct-slot-access-form slot-def object nil order)
+                                form struct))
             (t
-             (ast `(let ((obj ,object)
-                         (order ,order))
-                     (if ,(struct-type-test-form 'obj struct)
-                         ,(atomic-struct-slot-access-form slot-def 'obj nil 'order)
-                         (notinline-call sys.int::%atomic-struct-slot
-                                         obj
-                                         ',(ast-value structure-name)
-                                         ',(ast-value slot-name)
-                                         order)))
-                  form))))))
+             (struct-access-ast
+              `(let ((obj ,object)
+                     (order ,order))
+                 (if ,(struct-type-test-form 'obj struct object)
+                     ,(atomic-struct-slot-access-form slot-def 'obj nil 'order)
+                     (notinline-call sys.int::%atomic-struct-slot
+                                     obj
+                                     ',(ast-value structure-name)
+                                     ',(ast-value slot-name)
+                                     order)))
+              form struct))))))
 
 (defun simplify-setf-atomic-struct-slot (form)
   (change-made)
@@ -1381,28 +1384,30 @@ First return value is a list of elements, second is the final dotted component (
       (arguments form)
     (let ((slot-def (find-struct-slot structure-name slot-name))
           (struct (sys.int::get-structure-type (ast-value structure-name))))
-      (cond ((match-optimize-settings form '((= safety 0) (= speed 3)))
-             (ast (atomic-struct-slot-access-form slot-def object 'setf order value)
-                  form))
+      (cond ((and (sys.int::structure-layout-permanent-p struct)
+                  (match-optimize-settings form '((= safety 0) (= speed 3))))
+             (struct-access-ast (atomic-struct-slot-access-form slot-def object 'setf order value)
+                                form struct))
             (t
-             (ast `(let ((val ,value)
-                         (obj ,object)
-                         (order ,order))
-                     (if ,(struct-type-test-form 'obj struct)
-                         (progn
-                           (if (source-fragment (typep val ',(mezzano.clos:slot-definition-type slot-def)))
-                               'nil
-                               (progn
-                                 (call sys.int::raise-type-error val ',(mezzano.clos:slot-definition-type slot-def))
-                                 (call sys.int::%%unreachable)))
-                           ,(atomic-struct-slot-access-form slot-def 'obj 'setf 'order 'val))
-                         (notinline-call (setf sys.int::%atomic-struct-slot)
-                                         val
-                                         obj
-                                         ',(ast-value structure-name)
-                                         ',(ast-value slot-name)
-                                         order)))
-                  form))))))
+             (struct-access-ast
+              `(let ((val ,value)
+                     (obj ,object)
+                     (order ,order))
+                 (if ,(struct-type-test-form 'obj struct object)
+                     (progn
+                       (if (source-fragment (typep val ',(mezzano.clos:slot-definition-type slot-def)))
+                           'nil
+                           (progn
+                             (call sys.int::raise-type-error val ',(mezzano.clos:slot-definition-type slot-def))
+                             (call sys.int::%%unreachable)))
+                       ,(atomic-struct-slot-access-form slot-def 'obj 'setf 'order 'val))
+                     (notinline-call (setf sys.int::%atomic-struct-slot)
+                                     val
+                                     obj
+                                     ',(ast-value structure-name)
+                                     ',(ast-value slot-name)
+                                     order)))
+              form struct))))))
 
 (defun test-atomic-fixnum-op-struct-slot-transform-viability (form)
   (destructuring-bind (object structure-name slot-name value order)

@@ -626,7 +626,32 @@ thread's stack if this function is called from normal code."
 (define-atomic-wrapper %atomic-fixnum-logxor-object (object offset value))
 (define-atomic-wrapper %xchg-object (object offset new))
 (define-atomic-wrapper %atomic-fixnum-add-storage (object offset delta))
+#+x86-64
 (define-atomic-wrapper %atomic-fixnum-logand-storage (object offset value))
 (define-atomic-wrapper %atomic-fixnum-logior-storage (object offset value))
 (define-atomic-wrapper %atomic-fixnum-logxor-storage (object offset value))
 (define-atomic-wrapper %xchg-storage (object offset new))
+
+(define-compiler-macro %atomic-storage-ref-t (&whole whole object offset order)
+  (cond ((null order)
+         `(%atomic-storage-ref-t ,object ,offset :seq-cst))
+        (t whole)))
+
+(defun %atomic-storage-ref-t (object offset order)
+  (ecase (or order :seq-cst)
+    (:relaxed (%atomic-storage-ref-t object offset :relaxed))
+    (:acquire (%atomic-storage-ref-t object offset :acquire))
+    (:acq-rel (%atomic-storage-ref-t object offset :acq-rel))
+    (:seq-cst (%atomic-storage-ref-t object offset :seq-cst))))
+
+(define-compiler-macro (setf %atomic-storage-ref-t) (&whole whole value object offset order)
+  (cond ((null order)
+         `(funcall #'(setf %atomic-storage-ref-t) ,value ,object ,offset :seq-cst))
+        (t whole)))
+
+(defun (setf %atomic-storage-ref-t) (value object offset order)
+  (ecase (or order :seq-cst)
+    (:relaxed (funcall #'(setf %atomic-storage-ref-t) value object offset :relaxed))
+    (:release (funcall #'(setf %atomic-storage-ref-t) value object offset :release))
+    (:acq-rel (funcall #'(setf %atomic-storage-ref-t) value object offset :acq-rel))
+    (:seq-cst (funcall #'(setf %atomic-storage-ref-t) value object offset :seq-cst))))
