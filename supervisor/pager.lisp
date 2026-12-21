@@ -299,26 +299,69 @@ Returns NIL if the entry is missing and ALLOCATE is false."
                   sys.int::+block-map-committed+
                   flags))))
 
-(defun release-block-at-virtual-address (address)
-  ;; Update the block info for this address.
-  (let ((bme-addr (block-info-for-virtual-address-1 address)))
-    (when (or (not bme-addr)
-              (zerop (sys.int::memref-unsigned-byte-64 bme-addr 0)))
+(declaim (inline bme-entry-info))
+(defun bme-entry-info (bme-base index)
+  (let ((entry (sys.int::memref-unsigned-byte-64 bme-base index)))
+    (if (zerop (block-info-block-id entry))
+        0
+        entry)))
+
+(defun release-block-at-bme (address bme-base index)
+  (let ((bme (sys.int::memref-unsigned-byte-64 bme-base index)))
+    (when (zerop bme)
       (panic "Block " address " entry is zero or not allocated!"))
-    (let* ((bme (sys.int::memref-unsigned-byte-64 bme-addr 0))
-           (block-id (block-info-block-id bme)))
+    (let ((block-id (block-info-block-id bme)))
       (cond ((block-info-committed-p bme)
              (cond ((not (eql block-id sys.int::+block-map-id-lazy+))
                     (store-free block-id 1))
                    (t
                     (decf *store-fudge-factor*))))
             (t
-             #+(or)(debug-print-line "Block " (sys.int::memref-unsigned-byte-64 bme-addr 0) " vaddr " address " is uncommitted.")
+             #+(or)(debug-print-line "Block " bme " vaddr " address " is uncommitted.")
              (ensure (not (eql block-id sys.int::+block-map-id-lazy+))
                      "Tried to release non-committed deferred block.")
              (store-deferred-free block-id 1)
              (decf *store-fudge-factor*)))
-      (setf (sys.int::memref-unsigned-byte-64 bme-addr 0) 0))))
+      (setf (sys.int::memref-unsigned-byte-64 bme-base index) 0))))
+
+(defun release-block-at-virtual-address (address)
+  ;; Update the block info for this address.
+  (let ((bme-addr (block-info-for-virtual-address-1 address)))
+    (when (not bme-addr)
+      (panic "Block " address " entry is zero or not allocated!"))
+    (release-block-at-bme address bme-addr 0)))
+
+(defun release-blocks-in-range (start pages)
+  ;; START .. START + PAGES*4K must lie within a single 2 MiB BML1 leaf.
+  (let ((bme-base (block-info-for-virtual-address-1 start)))
+    (when (not bme-base)
+      (panic "Block " start " entry is zero or not allocated!"))
+    (dotimes (i pages)
+      (release-block-at-bme (+ start (* i #x1000)) bme-base i))))
+
+(defun protect-blocks-in-range (base length flags)
+  (loop with offset = 0
+        with clear-mask = (lognot (logior sys.int::+block-map-present+
+                                          sys.int::+block-map-writable+
+                                          sys.int::+block-map-track-dirty+))
+        while (< offset length)
+        for start = (+ base offset)
+        for remaining-in-l1 = (- +2m-page-size+
+                                 (logand start (1- +2m-page-size+)))
+        for size = (min (- length offset) remaining-in-l1)
+        for pages = (truncate size #x1000)
+        for bme-base = (block-info-for-virtual-address-1 start)
+        do
+           (when (not bme-base)
+             (panic "Virtual address " start " not mapped??"))
+           (dotimes (i pages)
+             (let ((entry (sys.int::memref-unsigned-byte-64 bme-base i)))
+               (when (or (zerop entry)
+                         (zerop (block-info-block-id entry)))
+                 (panic "Virtual address " (+ start (* i #x1000)) " not mapped??"))
+               (setf (sys.int::memref-unsigned-byte-64 bme-base i)
+                     (logior (logand entry clear-mask) flags))))
+           (incf offset size)))
 
 (defun set-address-flags (address flags)
   ;; Update the block info for this address.
@@ -355,6 +398,34 @@ Returns NIL if the entry is missing and ALLOCATE is false."
      (release-physical-pages frame 1))
     (t
      (panic "Releasing page " frame " with bad type " (physical-page-frame-type frame)))))
+
+(defun release-retired-vm-pages (frames count allow-wired stackp)
+  ;; Prepare each retired VM page under *VM-LOCK* write lock, then return
+  ;; releasable physical frames in bounded lock batches.
+  (dotimes (i count)
+    (let ((frame (svref frames i)))
+      (when frame
+        (case (physical-page-frame-type frame)
+          (:active
+           (remove-from-page-replacement-list frame))
+          (:active-writeback
+           (setf (physical-page-frame-type frame) :inactive-writeback
+                 (svref frames i) nil))
+          (:wired
+           (when (not allow-wired)
+             (panic "Releasing page wired " frame))
+           ;; Release the backing frame, if any.
+           (when (not stackp)
+             (let ((backing-frame (physical-page-frame-next frame)))
+               (when backing-frame
+                 (ecase (physical-page-frame-type backing-frame)
+                   (:wired-backing
+                    (release-physical-pages backing-frame 1))
+                   (:wired-backing-writeback
+                    (setf (physical-page-frame-type backing-frame) :inactive-writeback)))))))
+          (t
+           (panic "Releasing page " frame " with bad type " (physical-page-frame-type frame)))))))
+  (release-physical-pages-batch frames count))
 
 (defun pager-rpc (fn &optional arg1 arg2 arg3)
   (without-footholds
@@ -494,49 +565,65 @@ Returns NIL if the entry is missing and ALLOCATE is false."
   ;; The VM writer excludes fast page faults (which try the reader lock).
   ;; Scratch storage is wired and shared only while holding that writer lock.
   (ensure (rw-lock-write-held-p *vm-lock*))
-  (loop for offset from 0 below length by (* +pager-tlb-batch-pages+ #x1000)
+  (loop with offset = 0
+        while (< offset length)
         for start = (+ base offset)
-        for size = (min (- length offset) (* +pager-tlb-batch-pages+ #x1000))
+        ;; Keep each chunk inside one 2 MiB L1 page table and BML1 leaf.
+        for remaining-in-l1 = (- +2m-page-size+
+                                 (logand start (1- +2m-page-size+)))
+        for size = (min (- length offset)
+                        (* +pager-tlb-batch-pages+ #x1000)
+                        remaining-in-l1)
         for pages = (truncate size #x1000)
         do
-           (dotimes (i pages)
-             (setf (svref *pager-tlb-retired-frames* i) nil))
            ;; No allocation or metadata refill may occur between this scan and
            ;; retirement. With no resident PTEs there are no translations to drop.
-           (when (loop for i below pages
-                       for pte = (get-pte-for-address (+ start (* i #x1000)) nil)
-                       thereis (and pte (page-present-p pte 0)))
-             (begin-tlb-shootdown)
-             (dotimes (i pages)
-               (let* ((address (+ start (* i #x1000)))
-                      (pte (get-pte-for-address address nil)))
-                 (when (and pte (page-present-p pte 0))
-                   (let ((flags (unless releasep
-                                  (block-info-for-virtual-address address))))
-                     (cond ((or releasep
-                                (not (block-info-present-p flags))
-                                (block-info-zero-fill-p flags))
-                            (setf (svref *pager-tlb-retired-frames* i)
-                                  (ash (pte-physical-address (page-table-entry pte 0)) -12)
-                                  (page-table-entry pte 0) 0))
-                           (t
-                            (update-pte pte :writable
-                                        (and (block-info-writable-p flags)
-                                             (not (block-info-track-dirty-p flags))))))))))
-             (tlb-shootdown-range start size)
-             (finish-tlb-shootdown)
-             ;; FINISH acknowledges every peer before any frame can be reused.
-             (dotimes (i pages)
-               (let ((frame (svref *pager-tlb-retired-frames* i)))
-                 (when frame
-                   (release-vm-page frame :allow-wired allow-wired :stackp stackp)
-                   (setf (svref *pager-tlb-retired-frames* i) nil)))))
+           (let ((pte-base (get-pte-for-address start nil)))
+             (when pte-base
+               (let ((first-present
+                       (loop for i below pages
+                             when (page-present-p pte-base i)
+                               return i)))
+                 (when first-present
+                   (let ((n-retired 0)
+                         (last-present first-present)
+                         (bme-base (unless releasep
+                                     (block-info-for-virtual-address-1 start))))
+                     (begin-tlb-shootdown)
+                     (loop for i from first-present below pages
+                           when (page-present-p pte-base i)
+                             do (setf last-present i)
+                                (let ((flags (unless releasep
+                                               (if bme-base
+                                                   (bme-entry-info bme-base i)
+                                                   0))))
+                                  (cond ((or releasep
+                                             (not (block-info-present-p flags))
+                                             (block-info-zero-fill-p flags))
+                                         (setf (svref *pager-tlb-retired-frames* n-retired)
+                                               (ash (pte-physical-address (page-table-entry pte-base i)) -12)
+                                               (page-table-entry pte-base i) 0)
+                                         (incf n-retired))
+                                        (t
+                                         (update-pte (+ pte-base (* i 8))
+                                                     :writable
+                                                     (and (block-info-writable-p flags)
+                                                          (not (block-info-track-dirty-p flags))))))))
+                     (tlb-shootdown-range (+ start (* first-present #x1000))
+                                          (* (1+ (- last-present first-present)) #x1000))
+                     (finish-tlb-shootdown)
+                     ;; FINISH acknowledges every peer before any frame can be reused.
+                     (when (> n-retired 0)
+                       (release-retired-vm-pages *pager-tlb-retired-frames*
+                                                 n-retired
+                                                 allow-wired
+                                                 stackp)))))))
            (when releasep
              ;; Store metadata refill may evict pages. Retire the whole chunk
              ;; before freeing its backing blocks, so no eviction can write
              ;; through a block ID that has already been returned to the store.
-             (dotimes (i pages)
-               (release-block-at-virtual-address (+ start (* i #x1000)))))))
+             (release-blocks-in-range start pages))
+           (incf offset size)))
 
 (defun release-memory-range-in-pager (base length ignore3)
   (declare (ignore ignore3))
@@ -569,16 +656,7 @@ Returns NIL if the entry is missing and ALLOCATE is false."
   (with-rw-lock-write (*vm-lock*)
     ;; These metadata writes neither allocate nor free backing store. The
     ;; writer lock keeps fast faults from restoring the old permission bits.
-    (dotimes (i (truncate length #x1000))
-      (let* ((address (+ base (* i #x1000)))
-             (block-info (or (block-info-for-virtual-address address)
-                             (panic "Virtual address " address " not mapped??")))
-             (page-flags (logior (logand block-info
-                                         (lognot (logior sys.int::+block-map-present+
-                                                         sys.int::+block-map-writable+
-                                                         sys.int::+block-map-track-dirty+)))
-                                 flags)))
-        (set-address-flags address page-flags)))
+    (protect-blocks-in-range base length flags)
     (update-memory-range-ptes-in-pager base length nil nil nil)))
 
 (defun update-wired-dirty-bits ()
