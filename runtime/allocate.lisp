@@ -584,6 +584,8 @@
        (sys.int::%gc :reason :general :full (not (eql gc-count 1)))
        (go OUTER-LOOP))))
 
+;; Keep the expansion available for explicit, narrowly scoped inlining.
+(declaim (sys.int::maybe-inline %allocate-object))
 (defun %allocate-object (tag data size area)
   (declare (optimize (speed 3) (safety 0) (debug 0)))
   (when sys.int::*gc-in-progress*
@@ -595,8 +597,14 @@
     (let ((bytes (* words 8))
           (local-cpu (mezzano.supervisor::local-cpu)))
       (declare (type mezzano.supervisor::cpu local-cpu))
-      (incf (mezzano.supervisor::cpu-bytes-consed local-cpu)
-            bytes)
+      ;; Match the concrete CPU layout and share one checked physical storage
+      ;; snapshot for the read/add/write. The counter remains a general integer.
+      (sys.int::%incf-struct-slot
+       local-cpu
+       '#+x86-64 mezzano.supervisor::x86-64-cpu
+        #+arm64 mezzano.supervisor::arm64-cpu
+        #-(or x86-64 arm64) mezzano.supervisor::cpu
+       'mezzano.supervisor::bytes-consed bytes)
       (incf (mezzano.supervisor:thread-bytes-consed
              (mezzano.supervisor:current-thread))
             bytes))
@@ -915,11 +923,22 @@
           (setf (sys.int::%object-ref-unsigned-byte-8 object (+ gc-info-offset i)) (aref gc-info i))))
       object)))
 
+;; Expose layout reads to the caller's type and optimization information.
+(declaim (inline sys.int::%allocate-instance))
 (defun sys.int::%allocate-instance (layout)
   (%allocate-object sys.int::+object-tag-instance+
                     (sys.int::lisp-object-address layout)
                     (sys.int::layout-heap-size layout)
                     (sys.int::layout-area layout)))
+
+;; SIZE is guarded by the caller's check of the current layout. Making it a
+;; constant at that call site also makes the aligned allocation size constant.
+(declaim (inline %allocate-general-instance-known-size))
+(defun %allocate-general-instance-known-size (layout size)
+  (declare (inline %allocate-object))
+  (%allocate-object sys.int::+object-tag-instance+
+                    (sys.int::lisp-object-address layout)
+                    size nil))
 
 (declaim (special sys.int::*funcallable-instance-trampoline*))
 

@@ -1162,14 +1162,23 @@ First return value is a list of elements, second is the final dotted component (
                  (mezzano.clos:class-slots struct-class)
                  :key #'mezzano.clos:slot-definition-name)))))
 
-(defun struct-type-test-form (object struct)
-  (if (mezzano.clos:class-sealed struct)
-      `(if (call sys.int::%value-has-tag-p ,object ',sys.int::+tag-object+)
-           (call sys.int::%fast-instance-layout-eq-p
-                 ,object
-                 ',(mezzano.runtime::%make-instance-header
-                    (mezzano.clos:class-layout struct)))
-           'nil)
+(defun struct-type-test-form (object struct &optional source-object)
+  (if (sys.int::structure-layout-permanent-p struct)
+      ;; The original argument remains in its binding, including any THE
+      ;; assertion and its type check. Once its type establishes this permanent
+      ;; layout, testing the bound value's tag/header again adds no information.
+      ;; Mutable structures still need the snapshot and layout check below:
+      ;; their declared class does not establish a fixed physical layout.
+      (if (and source-object
+               (match-transform-argument (class-name struct)
+                                         source-object))
+          ''t
+          `(if (call sys.int::%value-has-tag-p ,object ',sys.int::+tag-object+)
+               (call sys.int::%fast-instance-layout-eq-p
+                     ,object
+                     ',(mezzano.runtime::%make-instance-header
+                        (mezzano.clos:class-layout struct)))
+               'nil))
       `(if ,(struct-slot-access-form (find 'sys.int::obsolete
                                            (mezzano.clos:class-slots
                                             (sys.int::get-structure-type 'sys.int::layout))
@@ -1188,24 +1197,78 @@ First return value is a list of elements, second is the final dotted component (
                          ',(mezzano.clos:class-layout struct)))
                'nil))))
 
+(defun struct-storage-operator (operator)
+  ;; Only these primitives interpret an instance pointer as physical storage.
+  (if (consp operator)
+      (let ((base (struct-storage-operator (second operator))))
+        (when base (list (first operator) base)))
+      (case operator
+        (sys.int::%fast-instance-layout-eq-p 'sys.int::%fast-storage-layout-eq-p)
+        (sys.int::structure-layout-compatible-p 'sys.int::structure-storage-layout-compatible-p)
+        (sys.int::%instance-layout 'sys.int::%storage-layout)
+        (sys.int::%dcas-object 'sys.int::%dcas-storage)
+        (sys.int::%xchg-object 'sys.int::%xchg-storage)
+        (sys.int::%atomic-fixnum-add-object 'sys.int::%atomic-fixnum-add-storage)
+        (sys.int::%atomic-fixnum-logand-object 'sys.int::%atomic-fixnum-logand-storage)
+        (sys.int::%atomic-fixnum-logior-object 'sys.int::%atomic-fixnum-logior-storage)
+        (sys.int::%atomic-fixnum-logxor-object 'sys.int::%atomic-fixnum-logxor-storage)
+        (sys.int::%atomic-object-ref-t 'sys.int::%atomic-storage-ref-t)
+        (t
+         (when (and (symbolp operator)
+                    (eql (search "%OBJECT-REF-" (symbol-name operator)) 0))
+           (intern (concatenate 'string "%STORAGE-REF-"
+                                (subseq (symbol-name operator) 12))
+                   :mezzano.internals))))))
+
+(defun struct-access-ast (expansion context struct)
+  ;; A layout check and the access it authorizes must refer to the SAME
+  ;; physical storage, even across calls, collection, and class migration.
+  ;; Keep OBJ logical for errors/slow paths; STORAGE is an internal GC root.
+  ;; Permanent layouts cannot migrate and need no additional instruction.
+  (if (sys.int::structure-layout-permanent-p struct)
+      (ast expansion context)
+      (labels ((rewrite (form active)
+                 (cond ((atom form) form)
+                       ((member (car form) '(quote source-fragment notinline-call)) form)
+                       ((and (eq (car form) 'let)
+                             (assoc 'obj (second form)))
+                        `(let ,(second form)
+                           (let ((storage (if (call sys.int::%value-has-tag-p obj
+                                                   ',sys.int::+tag-object+)
+                                              (call sys.int::%instance-storage obj)
+                                              'nil)))
+                             ,@(mapcar (lambda (body) (rewrite body t)) (cddr form)))))
+                       ((and active (eq (car form) 'call)
+                             (member 'obj (cddr form)))
+                        (cond ((eq (second form) 'sys.int::%value-has-tag-p)
+                               `(call sys.int::%value-has-tag-p storage
+                                      ',sys.int::+tag-instance-storage+))
+                              ((struct-storage-operator (second form))
+                               `(call ,(struct-storage-operator (second form))
+                                      ,@(substitute 'storage 'obj (cddr form))))
+                              (t form)))
+                       (t (mapcar (lambda (part) (rewrite part active)) form)))))
+        (ast (rewrite expansion nil) context))))
+
 (defun simplify-struct-slot (form)
   (change-made)
   (destructuring-bind (object structure-name slot-name)
       (arguments form)
     (let ((slot-def (find-struct-slot structure-name slot-name))
           (struct (sys.int::get-structure-type (ast-value structure-name))))
-      (cond ((match-optimize-settings form '((= safety 0) (= speed 3)))
-             (ast (struct-slot-access-form slot-def object nil)
-                  form))
+      (cond ((and (sys.int::structure-layout-permanent-p struct)
+                  (match-optimize-settings form '((= safety 0) (= speed 3))))
+             (struct-access-ast (struct-slot-access-form slot-def object nil)
+                  form struct))
             (t
-             (ast `(let ((obj ,object))
-                     (if ,(struct-type-test-form 'obj struct)
+             (struct-access-ast `(let ((obj ,object))
+                     (if ,(struct-type-test-form 'obj struct object)
                          ,(struct-slot-access-form slot-def 'obj nil)
                          (notinline-call sys.int::%struct-slot
                                          obj
                                          ',(ast-value structure-name)
                                          ',(ast-value slot-name))))
-                  form))))))
+                  form struct))))))
 
 (defun simplify-setf-struct-slot (form)
   (change-made)
@@ -1213,13 +1276,14 @@ First return value is a list of elements, second is the final dotted component (
       (arguments form)
     (let ((slot-def (find-struct-slot structure-name slot-name))
           (struct (sys.int::get-structure-type (ast-value structure-name))))
-      (cond ((match-optimize-settings form '((= safety 0) (= speed 3)))
-             (ast (struct-slot-access-form slot-def object 'setf value)
-                  form))
+      (cond ((and (sys.int::structure-layout-permanent-p struct)
+                  (match-optimize-settings form '((= safety 0) (= speed 3))))
+             (struct-access-ast (struct-slot-access-form slot-def object 'setf value)
+                  form struct))
             (t
-             (ast `(let ((val ,value)
+             (struct-access-ast `(let ((val ,value)
                          (obj ,object))
-                     (if ,(struct-type-test-form 'obj struct)
+                     (if ,(struct-type-test-form 'obj struct object)
                          (progn
                            (if (source-fragment (typep val ',(mezzano.clos:slot-definition-type slot-def)))
                                'nil
@@ -1232,7 +1296,95 @@ First return value is a list of elements, second is the final dotted component (
                                          obj
                                          ',(ast-value structure-name)
                                          ',(ast-value slot-name))))
-                  form))))))
+                  form struct))))))
+
+(defun unconstrained-scalar-struct-slot-p (struct-name slot-name)
+  (let ((slot (find-struct-slot struct-name slot-name)))
+    (and slot
+         (eq (mezzano.clos:slot-definition-type slot) t)
+         (null (mezzano.clos:structure-slot-definition-fixed-vector slot)))))
+
+(defun simplify-incf-struct-slot (form)
+  (change-made)
+  (destructuring-bind (object structure-name slot-name delta) (arguments form)
+    (let ((slot (find-struct-slot structure-name slot-name))
+          (struct (sys.int::get-structure-type (ast-value structure-name))))
+      (struct-access-ast
+       `(let ((obj ,object) (delta ,delta))
+          (if ,(if (and (sys.int::structure-layout-permanent-p struct)
+                        (match-optimize-settings form '((= safety 0) (= speed 3))))
+                   ''t
+                   (struct-type-test-form 'obj struct object))
+              ;; Bind the sum separately so both accesses are rewritten to
+              ;; physical storage. Addition may allocate a bignum; STORAGE
+              ;; remains a GC root across that call, retaining the selected slot.
+              (let ((new (call sys.int::binary-+
+                               ,(struct-slot-access-form slot 'obj nil) delta)))
+                ,(struct-slot-access-form slot 'obj 'setf 'new))
+              (notinline-call sys.int::%incf-struct-slot
+                              obj ,structure-name ,slot-name delta)))
+       form struct))))
+
+(defun struct-initialization-slots (form)
+  (let ((args (arguments form)))
+    (when (and (>= (length args) 4) (evenp (length args)))
+      (loop for pair on (cddr args) by #'cddr
+            for slot = (find-struct-slot (second args) (first pair))
+            ;; Limit batching to unconstrained scalar slots: user type tests
+            ;; must not redefine a class between a shared check and a store.
+            unless (and slot
+                        (eq (mezzano.clos:slot-definition-type slot) t)
+                        (null (mezzano.clos:structure-slot-definition-fixed-vector slot)))
+              do (return nil)
+            collect slot))))
+
+(defun simplify-initialize-struct-slots (form slots)
+  (change-made)
+  (let* ((args (arguments form))
+         (struct (sys.int::get-structure-type (ast-value (second args))))
+         (values (loop for pair on (cddr args) by #'cddr collect (gensym "VALUE"))))
+    (struct-access-ast
+     `(let ((obj ,(first args))
+            ,@(loop for pair on (cddr args) by #'cddr for value in values
+                    collect `(,value ,(second pair))))
+        (progn
+          (if ,(if (and (sys.int::structure-layout-permanent-p struct)
+                        (match-optimize-settings form '((= safety 0) (= speed 3))))
+                   ''t
+                   (struct-type-test-form 'obj struct (first args)))
+            (progn
+              ,@(loop for slot in slots for value in values
+                      collect (struct-slot-access-form slot 'obj 'setf value)))
+            (progn
+              ,@(loop for pair on (cddr args) by #'cddr for value in values
+                      collect `(notinline-call (setf sys.int::%struct-slot)
+                                               ,value obj ,(second args) ,(first pair)))))
+          obj))
+     form struct)))
+
+(defun simplify-allocate-struct (form class)
+  ;; Cross compilation can have a structure definition without a target layout
+  ;; object yet. In that case retain the existing known-class allocation path.
+  (when (match-optimize-settings form '((= safety 0) (= speed 3)))
+    (let ((layout (mezzano.clos:class-layout class)))
+      (when (and (ignore-errors (typep layout 'sys.int::layout))
+             (boundp 'mezzano.runtime::*structure-class-slot-storage-layout-location*)
+             (null (sys.int::layout-area layout))
+             (typep (sys.int::layout-heap-size layout) '(integer 0 #.most-positive-fixnum)))
+        (let ((offset (mezzano.runtime::location-offset-t
+                       mezzano.runtime::*structure-class-slot-storage-layout-location*))
+              (size (sys.int::layout-heap-size layout)))
+          ;; The class slot is mutable under redefinition. Guard the constants
+          ;; against its current layout, and use the ordinary current-layout
+          ;; allocator when an old compiled constructor is called afterwards.
+          (return-from simplify-allocate-struct
+            (ast `(let ((current-layout (call sys.int::%object-ref-t ',class ',offset)))
+                    (if (call eql current-layout ',layout)
+                        (call mezzano.runtime::%allocate-general-instance-known-size
+                              current-layout ',size)
+                        (call sys.int::%allocate-instance current-layout)))
+                 form))))))
+  (ast `(call mezzano.runtime::%allocate-struct-known-class ',class) form))
 
 (defun simplify-cas-struct-slot (form)
   (change-made)
@@ -1240,21 +1392,22 @@ First return value is a list of elements, second is the final dotted component (
       (arguments form)
     (let ((slot-def (find-struct-slot structure-name slot-name))
           (struct (sys.int::get-structure-type (ast-value structure-name))))
-      (cond ((match-optimize-settings form '((= safety 0) (= speed 3)))
-             (ast `(let ((old ,old)
+      (cond ((and (sys.int::structure-layout-permanent-p struct)
+                  (match-optimize-settings form '((= safety 0) (= speed 3))))
+             (struct-access-ast `(let ((old ,old)
                          (new ,new)
                          (obj ,object)
                          (so ,so)
                          (fo ,fo))
                      ,(struct-slot-access-form slot-def 'obj 'sys.int::cas 'old 'new 'so 'fo))
-                  form))
+                  form struct))
             (t
-             (ast `(let ((old ,old)
+             (struct-access-ast `(let ((old ,old)
                          (new ,new)
                          (obj ,object)
                          (so ,so)
                          (fo ,fo))
-                     (if ,(struct-type-test-form 'obj struct)
+                     (if ,(struct-type-test-form 'obj struct object)
                          (progn
                            (if (source-fragment (typep old ',(mezzano.clos:slot-definition-type slot-def)))
                                'nil
@@ -1272,7 +1425,7 @@ First return value is a list of elements, second is the final dotted component (
                                          obj
                                          ',(ast-value structure-name)
                                          ',(ast-value slot-name))))
-                form))))))
+                form struct))))))
 
 (defun atomic-struct-slot-access-form (slot-def object fn-namespace order &rest additional-args)
   (let ((type (mezzano.runtime::location-type
@@ -1296,20 +1449,22 @@ First return value is a list of elements, second is the final dotted component (
       (arguments form)
     (let ((slot-def (find-struct-slot structure-name slot-name))
           (struct (sys.int::get-structure-type (ast-value structure-name))))
-      (cond ((match-optimize-settings form '((= safety 0) (= speed 3)))
-             (ast (atomic-struct-slot-access-form slot-def object nil order)
-                  form))
+      (cond ((and (sys.int::structure-layout-permanent-p struct)
+                  (match-optimize-settings form '((= safety 0) (= speed 3))))
+             (struct-access-ast (atomic-struct-slot-access-form slot-def object nil order)
+                                form struct))
             (t
-             (ast `(let ((obj ,object)
-                         (order ,order))
-                     (if ,(struct-type-test-form 'obj struct)
-                         ,(atomic-struct-slot-access-form slot-def 'obj nil 'order)
-                         (notinline-call sys.int::%atomic-struct-slot
-                                         obj
-                                         ',(ast-value structure-name)
-                                         ',(ast-value slot-name)
-                                         order)))
-                  form))))))
+             (struct-access-ast
+              `(let ((obj ,object)
+                     (order ,order))
+                 (if ,(struct-type-test-form 'obj struct object)
+                     ,(atomic-struct-slot-access-form slot-def 'obj nil 'order)
+                     (notinline-call sys.int::%atomic-struct-slot
+                                     obj
+                                     ',(ast-value structure-name)
+                                     ',(ast-value slot-name)
+                                     order)))
+              form struct))))))
 
 (defun simplify-setf-atomic-struct-slot (form)
   (change-made)
@@ -1317,28 +1472,30 @@ First return value is a list of elements, second is the final dotted component (
       (arguments form)
     (let ((slot-def (find-struct-slot structure-name slot-name))
           (struct (sys.int::get-structure-type (ast-value structure-name))))
-      (cond ((match-optimize-settings form '((= safety 0) (= speed 3)))
-             (ast (atomic-struct-slot-access-form slot-def object 'setf order value)
-                  form))
+      (cond ((and (sys.int::structure-layout-permanent-p struct)
+                  (match-optimize-settings form '((= safety 0) (= speed 3))))
+             (struct-access-ast (atomic-struct-slot-access-form slot-def object 'setf order value)
+                                form struct))
             (t
-             (ast `(let ((val ,value)
-                         (obj ,object)
-                         (order ,order))
-                     (if ,(struct-type-test-form 'obj struct)
-                         (progn
-                           (if (source-fragment (typep val ',(mezzano.clos:slot-definition-type slot-def)))
-                               'nil
-                               (progn
-                                 (call sys.int::raise-type-error val ',(mezzano.clos:slot-definition-type slot-def))
-                                 (call sys.int::%%unreachable)))
-                           ,(atomic-struct-slot-access-form slot-def 'obj 'setf 'order 'val))
-                         (notinline-call (setf sys.int::%atomic-struct-slot)
-                                         val
-                                         obj
-                                         ',(ast-value structure-name)
-                                         ',(ast-value slot-name)
-                                         order)))
-                  form))))))
+             (struct-access-ast
+              `(let ((val ,value)
+                     (obj ,object)
+                     (order ,order))
+                 (if ,(struct-type-test-form 'obj struct object)
+                     (progn
+                       (if (source-fragment (typep val ',(mezzano.clos:slot-definition-type slot-def)))
+                           'nil
+                           (progn
+                             (call sys.int::raise-type-error val ',(mezzano.clos:slot-definition-type slot-def))
+                             (call sys.int::%%unreachable)))
+                       ,(atomic-struct-slot-access-form slot-def 'obj 'setf 'order 'val))
+                     (notinline-call (setf sys.int::%atomic-struct-slot)
+                                     val
+                                     obj
+                                     ',(ast-value structure-name)
+                                     ',(ast-value slot-name)
+                                     order)))
+              form struct))))))
 
 (defun test-atomic-fixnum-op-struct-slot-transform-viability (form)
   (destructuring-bind (object structure-name slot-name value order)
@@ -1375,16 +1532,17 @@ First return value is a list of elements, second is the final dotted component (
     (let ((slot-def (find-struct-slot structure-name slot-name))
           (struct (sys.int::get-structure-type (ast-value structure-name)))
           (op (atomic-op-for-atomic-struct-slot-op (name form))))
-      (cond ((match-optimize-settings form '((= safety 0) (= speed 3)))
-             (ast `(let ((obj ,object)
+      (cond ((and (sys.int::structure-layout-permanent-p struct)
+                  (match-optimize-settings form '((= safety 0) (= speed 3))))
+             (struct-access-ast `(let ((obj ,object)
                          (value ,value))
                      (call ,op obj ',(struct-slot-accessor-index slot-def) value ,order))
-                  form))
+                  form struct))
             (t
-             (ast `(let ((obj ,object)
+             (struct-access-ast `(let ((obj ,object)
                          (value ,value)
                          (order ,order))
-                     (if ,(struct-type-test-form 'obj struct)
+                     (if ,(struct-type-test-form 'obj struct object)
                          (progn
                            (if (source-fragment (typep value 'fixnum))
                                'nil
@@ -1398,7 +1556,7 @@ First return value is a list of elements, second is the final dotted component (
                                          ',(ast-value slot-name)
                                          value
                                          order)))
-                form))))))
+                form struct))))))
 
 (defun test-atomic-swap-struct-slot-transform-viability (form)
   (destructuring-bind (object structure-name slot-name value order)
@@ -1417,20 +1575,21 @@ First return value is a list of elements, second is the final dotted component (
       (arguments form)
     (let ((slot-def (find-struct-slot structure-name slot-name))
           (struct (sys.int::get-structure-type (ast-value structure-name))))
-      (cond ((match-optimize-settings form '((= safety 0) (= speed 3)))
-             (ast `(let ((obj ,object)
+      (cond ((and (sys.int::structure-layout-permanent-p struct)
+                  (match-optimize-settings form '((= safety 0) (= speed 3))))
+             (struct-access-ast `(let ((obj ,object)
                          (value ,value))
                      (call sys.int::%xchg-object
                            obj
                            ',(struct-slot-accessor-index slot-def)
                            value
                            ,order))
-                  form))
+                  form struct))
             (t
-             (ast `(let ((obj ,object)
+             (struct-access-ast `(let ((obj ,object)
                          (value ,value)
                          (order ,order))
-                     (if ,(struct-type-test-form 'obj struct)
+                     (if ,(struct-type-test-form 'obj struct object)
                          (progn
                            (if (source-fragment (typep value ',(mezzano.clos:slot-definition-type slot-def)))
                                'nil
@@ -1448,7 +1607,7 @@ First return value is a list of elements, second is the final dotted component (
                                          ',(ast-value slot-name)
                                          value
                                          order)))
-                form))))))
+                form struct))))))
 
 (defun test-dcas-struct-slot-transform-viability
     (structure-name-1 slot-name-1 structure-name-2 slot-name-2)
@@ -1527,19 +1686,20 @@ First return value is a list of elements, second is the final dotted component (
            (struct (if (member struct-2 (mezzano.clos:class-precedence-list struct-1))
                        struct-2
                        struct-1)))
-      (cond ((match-optimize-settings form '((= safety 0) (= speed 3)))
-             (ast `(let ((old-1 ,old-1) (old-2 ,old-2)
+      (cond ((and (sys.int::structure-layout-permanent-p struct)
+                  (match-optimize-settings form '((= safety 0) (= speed 3))))
+             (struct-access-ast `(let ((old-1 ,old-1) (old-2 ,old-2)
                          (new-1 ,new-1) (new-2 ,new-2)
                          (obj ,object))
                      ,(generate-dcas-form slot-def-1 slot-def-2 'obj 'old-1 'old-2 'new-1 'new-2
                                           success-order failure-order))
-                  form))
+                  form struct))
             (t
-             (ast `(let ((old-1 ,old-1) (old-2 ,old-2)
+             (struct-access-ast `(let ((old-1 ,old-1) (old-2 ,old-2)
                          (new-1 ,new-1) (new-2 ,new-2)
                          (obj ,object)
                          (so ,success-order) (fo ,failure-order))
-                     (if ,(struct-type-test-form 'obj struct)
+                     (if ,(struct-type-test-form 'obj struct object)
                          (progn
                            (if (source-fragment (typep old-1 ',(mezzano.clos:slot-definition-type slot-def-1)))
                                'nil
@@ -1570,7 +1730,7 @@ First return value is a list of elements, second is the final dotted component (
                                          old-1 old-2
                                          new-1 new-2
                                          so fo)))
-                form))))))
+                form struct))))))
 
 (defun simplify-struct-vector-slot-check-bounds (index slot-def)
   `(tagbody foo
@@ -1618,22 +1778,23 @@ First return value is a list of elements, second is the final dotted component (
       (arguments form)
     (let ((slot-def (find-struct-slot structure-name slot-name))
           (struct (sys.int::get-structure-type (ast-value structure-name))))
-      (cond ((match-optimize-settings form '((= safety 0) (= speed 3)))
-             (ast (struct-vector-slot-access-form slot-def object nil index t)
-                  form))
+      (cond ((and (sys.int::structure-layout-permanent-p struct)
+                  (match-optimize-settings form '((= safety 0) (= speed 3))))
+             (struct-access-ast (struct-vector-slot-access-form slot-def object nil index t)
+                  form struct))
             (t
-             (ast `(let ((obj ,object)
+             (struct-access-ast `(let ((obj ,object)
                          (ind ,index))
                      (progn
                        ,(simplify-struct-vector-slot-check-bounds 'ind slot-def)
-                       (if ,(struct-type-test-form 'obj struct)
+                       (if ,(struct-type-test-form 'obj struct object)
                            ,(struct-vector-slot-access-form slot-def 'obj nil 'ind nil)
                            (notinline-call sys.int::%struct-vector-slot
                                            obj
                                            ',(ast-value structure-name)
                                            ',(ast-value slot-name)
                                            ind))))
-                  form))))))
+                  form struct))))))
 
 (defun simplify-setf-struct-vector-slot (form)
   (change-made)
@@ -1641,16 +1802,17 @@ First return value is a list of elements, second is the final dotted component (
       (arguments form)
     (let ((slot-def (find-struct-slot structure-name slot-name))
           (struct (sys.int::get-structure-type (ast-value structure-name))))
-      (cond ((match-optimize-settings form '((= safety 0) (= speed 3)))
-             (ast (struct-vector-slot-access-form slot-def object 'setf index t value)
-                  form))
+      (cond ((and (sys.int::structure-layout-permanent-p struct)
+                  (match-optimize-settings form '((= safety 0) (= speed 3))))
+             (struct-access-ast (struct-vector-slot-access-form slot-def object 'setf index t value)
+                  form struct))
             (t
-             (ast `(let ((val ,value)
+             (struct-access-ast `(let ((val ,value)
                          (obj ,object)
                          (ind ,index))
                      (progn
                        ,(simplify-struct-vector-slot-check-bounds 'ind slot-def)
-                       (if ,(struct-type-test-form 'obj struct)
+                       (if ,(struct-type-test-form 'obj struct object)
                            (progn
                              (if (source-fragment (typep val ',(mezzano.clos:slot-definition-type slot-def)))
                                  'nil
@@ -1664,7 +1826,7 @@ First return value is a list of elements, second is the final dotted component (
                                            ',(ast-value structure-name)
                                            ',(ast-value slot-name)
                                            ind))))
-                form))))))
+                form struct))))))
 
 (defun simplify-cas-struct-vector-slot (form)
   (change-made)
@@ -1672,17 +1834,18 @@ First return value is a list of elements, second is the final dotted component (
       (arguments form)
     (let ((slot-def (find-struct-slot structure-name slot-name))
           (struct (sys.int::get-structure-type (ast-value structure-name))))
-      (cond ((match-optimize-settings form '((= safety 0) (= speed 3)))
-             (ast `(let ((old ,old)
+      (cond ((and (sys.int::structure-layout-permanent-p struct)
+                  (match-optimize-settings form '((= safety 0) (= speed 3))))
+             (struct-access-ast `(let ((old ,old)
                          (new ,new)
                          (so ,so)
                          (fo ,fo)
                          (obj ,object)
                          (ind ,index))
                      ,(struct-vector-slot-access-form slot-def 'obj 'sys.int::cas 'ind t 'old 'new 'so 'fo))
-                form))
+                form struct))
           (t
-           (ast `(let ((old ,old)
+           (struct-access-ast `(let ((old ,old)
                        (new ,new)
                        (so ,so)
                        (fo ,fo)
@@ -1690,7 +1853,7 @@ First return value is a list of elements, second is the final dotted component (
                        (ind ,index))
                    (progn
                      ,(simplify-struct-vector-slot-check-bounds 'ind slot-def)
-                     (if ,(struct-type-test-form 'obj struct)
+                     (if ,(struct-type-test-form 'obj struct object)
                          (progn
                            (if (source-fragment (typep old ',(mezzano.clos:slot-definition-type slot-def)))
                                'nil
@@ -1711,7 +1874,7 @@ First return value is a list of elements, second is the final dotted component (
                                          ',(ast-value structure-name)
                                          ',(ast-value slot-name)
                                          ind))))
-                form))))))
+                form struct))))))
 
 (defun integer-type-p (type)
   (or (eql type 'integer)
@@ -1963,6 +2126,16 @@ least one value."
           (= (length (arguments form)) 4)
           (find-struct-slot (third (arguments form)) (fourth (arguments form))))
      (simplify-setf-struct-slot form))
+    ((and (eq (name form) 'sys.int::%incf-struct-slot)
+          (local-inlining-permitted-p form)
+          (= (length (arguments form)) 4)
+          (unconstrained-scalar-struct-slot-p (second (arguments form))
+                                             (third (arguments form))))
+     (simplify-incf-struct-slot form))
+    ((and (eq (name form) 'sys.int::%initialize-struct-slots)
+          (local-inlining-permitted-p form)
+          (struct-initialization-slots form))
+     (simplify-initialize-struct-slots form (struct-initialization-slots form)))
     ;; ((cas %struct-slot) old new so fo s 'def 'slot) => fast-cas
     ((and (equal (name form) '(sys.int::cas sys.int::%struct-slot))
           (local-inlining-permitted-p form)
@@ -2022,7 +2195,9 @@ least one value."
           (= (length (arguments form)) 8)
           (find-struct-slot (sixth (arguments form)) (seventh (arguments form))))
      (simplify-cas-struct-vector-slot form))
-    ;; (%allocate-struct 'name) => (%allocate-struct 'struct)
+    ;; Resolve the class before inlining allocation, avoiding FIND-CLASS in
+    ;; each constructor call. The known-class helper still reads the current
+    ;; layout, so structure redefinition remains visible.
     ((and (eql (name form) 'sys.int::%allocate-struct)
           (local-inlining-permitted-p form)
           (= (length (arguments form)) 1)
@@ -2030,8 +2205,8 @@ least one value."
           (symbolp (ast-value (first (arguments form))))
           (sys.int::get-structure-type (ast-value (first (arguments form))) nil))
      (change-made)
-     (ast `(call sys.int::%allocate-struct ',(sys.int::get-structure-type (ast-value (first (arguments form)))))
-          form))
+     (simplify-allocate-struct
+      form (sys.int::get-structure-type (ast-value (first (arguments form))))))
     ((and (eql (name form) 'mezzano.runtime::%fixnum-<)
           (local-inlining-permitted-p form)
           (= (length (arguments form)) 2)

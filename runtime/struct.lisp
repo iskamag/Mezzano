@@ -3,6 +3,8 @@
 (in-package :mezzano.runtime)
 
 (sys.int::defglobal *structure-class-layout*) ; layout of structure-class instances
+;; Initialized by the cold generator, before cold toplevel constructors run.
+(sys.int::defglobal *structure-class-slot-storage-layout-location*)
 
 (defun structure-class-p (object)
   ;; If the object's layout is structure-class's slot layout,
@@ -38,8 +40,9 @@
       (raise-struct-type-error object class slot-name)
       (sys.int::%%unreachable))
     (let* ((slot (find-struct-slot class slot-name))
-           (loc (mezzano.clos:slot-definition-location slot)))
-      (instance-access (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object) loc))))
+           (storage (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object))
+           (loc (instance-slot-location storage (mezzano.clos:slot-definition-name slot))))
+      (instance-access storage loc))))
 
 (defun (setf sys.int::%struct-slot) (value object class-name slot-name)
   (let ((class (sys.int::get-structure-type class-name)))
@@ -48,10 +51,26 @@
       (sys.int::%%unreachable))
     (let* ((slot (find-struct-slot class slot-name))
            (type (mezzano.clos:slot-definition-type slot))
-           (loc (mezzano.clos:slot-definition-location slot)))
+           (storage (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object))
+           (loc (instance-slot-location storage (mezzano.clos:slot-definition-name slot))))
       (when (not (eq type 't))
         (assert (typep value type)))
-      (setf (instance-access (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object) loc) value))))
+      (setf (instance-access storage loc) value))))
+
+(defun sys.int::%incf-struct-slot (object class-name slot-name delta)
+  ;; A non-atomic numeric read/modify/write. The compiler can share a physical
+  ;; storage snapshot for unconstrained scalar slots. Like other structure
+  ;; accesses, this requires users of the class to be quiescent on redefinition.
+  (incf (sys.int::%struct-slot object class-name slot-name) delta))
+
+(defun sys.int::%initialize-struct-slots (object class-name &rest names-and-values)
+  ;; Internal constructor operation: OBJECT is fresh and unpublished, and
+  ;; every value has already been evaluated. Keep the ordinary named setters
+  ;; as the fallback for obsolete constructor expansions and layouts.
+  (declare (dynamic-extent names-and-values))
+  (loop for (name value) on names-and-values by #'cddr
+        do (setf (sys.int::%struct-slot object class-name name) value))
+  object)
 
 (defun (sys.int::cas sys.int::%struct-slot) (old new so fo object class-name slot-name)
   (let ((class (sys.int::get-structure-type class-name)))
@@ -60,11 +79,12 @@
       (sys.int::%%unreachable))
     (let* ((slot (find-struct-slot class slot-name))
            (type (mezzano.clos:slot-definition-type slot))
-           (loc (mezzano.clos:slot-definition-location slot)))
+           (storage (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object))
+           (loc (instance-slot-location storage (mezzano.clos:slot-definition-name slot))))
       (when (not (eq type 't))
         (assert (typep old type))
         (assert (typep new type)))
-      (sys.int::cas (instance-access (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object) loc)
+      (sys.int::cas (instance-access storage loc)
                     old new so fo))))
 
 (defun sys.int::%atomic-struct-slot (object class-name slot-name order)
@@ -73,11 +93,9 @@
       (raise-struct-type-error object class slot-name)
       (sys.int::%%unreachable))
     (let* ((slot (find-struct-slot class slot-name))
-           (loc (mezzano.clos:slot-definition-location slot)))
-      (atomic-instance-access
-       (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object)
-       loc
-       order))))
+           (storage (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object))
+           (loc (instance-slot-location storage (mezzano.clos:slot-definition-name slot))))
+      (atomic-instance-access storage loc order))))
 
 (defun (setf sys.int::%atomic-struct-slot) (value object class-name slot-name order)
   (let ((class (sys.int::get-structure-type class-name)))
@@ -86,14 +104,12 @@
       (sys.int::%%unreachable))
     (let* ((slot (find-struct-slot class slot-name))
            (type (mezzano.clos:slot-definition-type slot))
-           (loc (mezzano.clos:slot-definition-location slot)))
+           (storage (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object))
+           (loc (instance-slot-location storage (mezzano.clos:slot-definition-name slot))))
       (when (not (eq type 't))
         (assert (typep value type)))
-      (setf (instance-access
-             (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object)
-             loc
-             order)
-            value))))
+      (setf (atomic-instance-access storage loc order) value))))
+
 
 (macrolet ((def (name fn)
              `(defun ,name (object class-name slot-name value order)
@@ -104,7 +120,8 @@
                     (sys.int::%%unreachable))
                   (let* ((slot (find-struct-slot class slot-name))
                          (type (mezzano.clos:slot-definition-type slot))
-                         (loc (mezzano.clos:slot-definition-location slot)))
+                         (storage (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object))
+           (loc (instance-slot-location storage (mezzano.clos:slot-definition-name slot))))
                     (when (not (or (eq type 'fixnum)
                                    (and (subtypep type 'fixnum)
                                         (subtypep 'fixnum type))))
@@ -113,14 +130,14 @@
                     (when (mezzano.clos:structure-slot-definition-read-only slot)
                       (error "Slot ~S in structure type ~S is read-only" slot class))
                     (,fn
-                     (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object)
+                     storage
                      (location-offset-t loc)
                      value
                      order))))))
-  (def sys.int::%atomic-fixnum-add-struct-slot sys.int::%atomic-fixnum-add-object)
-  (def sys.int::%atomic-fixnum-logand-struct-slot sys.int::%atomic-fixnum-logand-object)
-  (def sys.int::%atomic-fixnum-logior-struct-slot sys.int::%atomic-fixnum-logior-object)
-  (def sys.int::%atomic-fixnum-logxor-struct-slot sys.int::%atomic-fixnum-logxor-object))
+  (def sys.int::%atomic-fixnum-add-struct-slot sys.int::%atomic-fixnum-add-storage)
+  (def sys.int::%atomic-fixnum-logand-struct-slot sys.int::%atomic-fixnum-logand-storage)
+  (def sys.int::%atomic-fixnum-logior-struct-slot sys.int::%atomic-fixnum-logior-storage)
+  (def sys.int::%atomic-fixnum-logxor-struct-slot sys.int::%atomic-fixnum-logxor-storage))
 
 (defun sys.int::%atomic-swap-struct-slot (object class-name slot-name value order)
   (let ((class (sys.int::get-structure-type class-name)))
@@ -129,13 +146,14 @@
       (sys.int::%%unreachable))
     (let* ((slot (find-struct-slot class slot-name))
            (type (mezzano.clos:slot-definition-type slot))
-           (loc (mezzano.clos:slot-definition-location slot)))
+           (storage (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object))
+           (loc (instance-slot-location storage (mezzano.clos:slot-definition-name slot))))
       (when (not (eq type 't))
         (assert (typep value type)))
       (when (mezzano.clos:structure-slot-definition-read-only slot)
         (error "Slot ~S in structure type ~S is read-only" slot class))
-      (sys.int::%xchg-object
-       (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object)
+      (sys.int::%xchg-storage
+       storage
        (location-offset-t loc)
        value
        order))))
@@ -157,8 +175,9 @@
            (slot-2 (find-struct-slot class-2 place-2-slot-name))
            (type-1 (mezzano.clos:slot-definition-type slot-1))
            (type-2 (mezzano.clos:slot-definition-type slot-2))
-           (loc-1 (mezzano.clos:slot-definition-location slot-1))
-           (loc-2 (mezzano.clos:slot-definition-location slot-2)))
+           (storage (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object))
+           (loc-1 (instance-slot-location storage (mezzano.clos:slot-definition-name slot-1)))
+           (loc-2 (instance-slot-location storage (mezzano.clos:slot-definition-name slot-2))))
       (when (not (eq type-1 't))
         (assert (typep old-1 type-1))
         (assert (typep new-1 type-1)))
@@ -172,7 +191,7 @@
       (when (not (eql (mezzano.clos:structure-slot-definition-dcas-sibling slot-1) place-2-slot-name))
         (error "Slots ~S and ~S in structure types ~S and ~S are not DCAS siblings"
                slot-1 slot-2 class-1 class-2))
-      (instance-dcas (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object)
+      (instance-dcas storage
                      loc-1 loc-2 old-1 old-2 new-1 new-2
                      success-order failure-order))))
 
@@ -186,9 +205,10 @@
       (raise-struct-type-error object class slot-name)
       (sys.int::%%unreachable))
     (let* ((slot (find-struct-slot class slot-name))
-           (loc (mezzano.clos:slot-definition-location slot)))
+           (storage (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object))
+           (loc (instance-slot-location storage (mezzano.clos:slot-definition-name slot))))
       (check-vector-slot-bounds slot index)
-      (instance-access (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object) loc index))))
+      (instance-access storage loc index))))
 
 (defun (setf sys.int::%struct-vector-slot) (value object class-name slot-name index)
   (let ((class (sys.int::get-structure-type class-name)))
@@ -197,11 +217,12 @@
       (sys.int::%%unreachable))
     (let* ((slot (find-struct-slot class slot-name))
            (type (mezzano.clos:slot-definition-type slot))
-           (loc (mezzano.clos:slot-definition-location slot)))
+           (storage (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object))
+           (loc (instance-slot-location storage (mezzano.clos:slot-definition-name slot))))
       (check-vector-slot-bounds slot index)
       (when (not (eq type 't))
         (assert (typep value type)))
-      (setf (instance-access (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object) loc index) value))))
+      (setf (instance-access storage loc index) value))))
 
 (defun (sys.int::cas sys.int::%struct-vector-slot) (old new so fo object class-name slot-name index)
   (let ((class (sys.int::get-structure-type class-name)))
@@ -210,12 +231,13 @@
       (sys.int::%%unreachable))
     (let* ((slot (find-struct-slot class slot-name))
            (type (mezzano.clos:slot-definition-type slot))
-           (loc (mezzano.clos:slot-definition-location slot)))
+           (storage (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object))
+           (loc (instance-slot-location storage (mezzano.clos:slot-definition-name slot))))
       (check-vector-slot-bounds slot index)
       (when (not (eq type 't))
         (assert (typep old type))
         (assert (typep new type)))
-      (sys.int::cas (instance-access (mezzano.clos::fetch-up-to-date-instance-slots-and-layout object) loc index)
+      (sys.int::cas (instance-access storage loc index)
                     old new so fo))))
 
 (defun structure-object-class (object)
@@ -239,21 +261,98 @@
     (when (eq object-class structure-class)
       (return t))))
 
+(defmacro structure-layout-match-p (object layout stale-form)
+  ;; Share the fast path, but let TYPEP resolve class membership on a stale
+  ;; path while slot access declines to use stale storage.  A complete,
+  ;; current vector that does not contain LAYOUT is a definite miss.
+  (let ((object-var (gensym "OBJECT"))
+        (layout-var (gensym "LAYOUT")))
+    `(let ((,object-var ,object)
+           (,layout-var ,layout))
+       (when (sys.int::instance-p ,object-var)
+         (let ((object-layout (sys.int::%instance-layout ,object-var)))
+           (if (sys.int::layout-new-instance object-layout)
+               ,stale-form
+               ;; The fixed vector length bounds the raw element reads.
+               (loop with compatible of-type simple-vector = (sys.int::layout-compatible object-layout)
+                     for i of-type fixnum below (length compatible)
+                     do (let ((l (sys.int::%object-ref-t compatible i)))
+                          (when (sys.int::layout-obsolete l)
+                            (return ,stale-form))
+                          (when (eq l ,layout-var)
+                            (return t)))
+                     ;; Every published structure vector starts with its own
+                     ;; layout, whose obsoleteness was checked in the loop.
+                     finally (when (sys.int::layout-obsolete ,layout-var)
+                               (return ,stale-form)))))))))
+
 (defun sys.int::structure-layout-compatible-p (object layout)
-  "Test if an object is compatible with the given layout."
+  "Test if OBJECT's current storage is compatible with LAYOUT."
   (declare (optimize (speed 3) (safety 0) (debug 0)))
-  (when (sys.int::instance-p object)
-    (loop with object-layout of-type sys.int::layout = (sys.int::%instance-layout object)
-          with compatible of-type simple-vector = (sys.int::layout-compatible object-layout)
-          for l across compatible
-            thereis (eq l layout))))
+  (structure-layout-match-p object layout nil))
+
+(defun sys.int::structure-storage-layout-compatible-p (storage layout)
+  "Test physical STORAGE without allowing GC to substitute another layout."
+  (declare (optimize (speed 3) (safety 0) (debug 0)))
+  (when (and (sys.int::%value-has-tag-p storage sys.int::+tag-instance-storage+)
+             ;; The caller has checked only the pointer tag, not the object type.
+             (eql (logand (sys.int::%storage-ref-unsigned-byte-8-unscaled storage -8)
+                          (ash (1- (ash 1 sys.int::+object-type-size+))
+                               sys.int::+object-type-shift+))
+                  (ash sys.int::+object-tag-instance+ sys.int::+object-type-shift+)))
+    (let ((actual (sys.int::%storage-layout storage)))
+      (unless (sys.int::layout-new-instance actual)
+        (loop with compatible of-type simple-vector = (sys.int::layout-compatible actual)
+              for i of-type fixnum below (length compatible)
+              for candidate = (sys.int::%object-ref-t compatible i)
+              when (sys.int::layout-obsolete candidate) do (return nil)
+              when (eq candidate layout) do (return t))))))
+
+(defun sys.int::structure-layout-typep (object layout)
+  "Test structure class membership, falling back only for a stale path."
+  (declare (optimize (speed 3) (safety 0) (debug 0)))
+  (structure-layout-match-p object layout
+                            (sys.int::structure-type-p object (sys.int::layout-class layout))))
+
+(defun sys.int::make-structure-compatible-layouts (parent)
+  "Make a wired vector with room for a layout and its parent layouts."
+  (let ((parents
+          (loop for current = parent then next
+                while current
+                for class-p = (structure-class-p current)
+                for layout = (if class-p
+                                 (instance-access-by-name current 'mezzano.clos::slot-storage-layout)
+                                 (sys.int::structure-definition-layout current))
+                for next = (if class-p
+                               (instance-access-by-name current 'mezzano.clos::parent)
+                               (sys.int::structure-definition-parent current))
+                when layout collect layout)))
+    (make-array (1+ (length parents))
+                :initial-contents (cons nil parents)
+                :area :wired)))
+
+(defun sys.int::finish-compatible-layouts (layout)
+  "Install LAYOUT in the first element of its unpublished compatible vector."
+  (setf (svref (sys.int::layout-compatible layout) 0) layout)
+  layout)
+
+(declaim (inline %allocate-struct-known-class))
+(defun %allocate-struct-known-class (structure-class)
+  ;; The compiler and the checked entry point below establish the class type.
+  ;; Cache the location, not the layout: redefining a structure replaces its
+  ;; slot-storage-layout, but structure-class itself cannot be reinitialized.
+  ;; SLOT-STORAGE-LAYOUT is a Lisp-value slot. Its representation, like its
+  ;; location, is fixed, so no generic representation dispatch is needed.
+  (let ((layout (sys.int::%object-ref-t
+                 structure-class
+                 (location-offset-t (the fixnum *structure-class-slot-storage-layout-location*)))))
+    (sys.int::%allocate-instance layout)))
 
 (defun sys.int::%allocate-struct (structure-class)
   (when (symbolp structure-class)
     (setf structure-class (find-class structure-class)))
   (assert (structure-class-p structure-class))
-  (let ((layout (instance-access-by-name structure-class 'mezzano.clos::slot-storage-layout)))
-    (sys.int::%allocate-instance layout)))
+  (%allocate-struct-known-class structure-class))
 
 (defun %copy-structure-slow (structure class new)
   ;; Copy STRUCTURE slot-by-slot.
@@ -349,8 +448,8 @@
                                                                           collect (sys.int::structure-slot-definition-name slot)
                                                                           collect (sys.int::structure-slot-definition-location slot))
                                                      :area :wired)
-                         ;; TODO
-                         :compatible (make-array 0 :area :wired))))
+                         :compatible (sys.int::make-structure-compatible-layouts parent))))
+    (sys.int::finish-compatible-layouts layout-object)
     (setf (sys.int::structure-definition-layout def) layout-object)
     def))
 

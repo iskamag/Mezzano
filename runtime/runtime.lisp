@@ -515,6 +515,97 @@ thread's stack if this function is called from normal code."
          (:acquire (%dcas-object object offset old-1 old-2 new-1 new-2 :seq-cst :acquire))
          (:seq-cst (%dcas-object object offset old-1 old-2 new-1 new-2 :seq-cst :seq-cst)))))))
 
+(define-compiler-macro %cas-storage (&whole whole object offset old new success-order failure-order)
+  ;; Make the optional orders explicit so the compiler can see them.
+  (cond ((or (null success-order)
+             (and (null failure-order)
+                  (or (null success-order)
+                      (keywordp success-order))))
+         (when (null success-order)
+           (setf success-order :seq-cst))
+         (when (and (null failure-order)
+                    (keywordp success-order))
+           (setf failure-order (cas-failure-order success-order)))
+         `(%cas-storage ,object ,offset ,old ,new ,success-order ,failure-order))
+        (t
+         whole)))
+
+;; Out-of-line wrapper as the compiler only deals in constant orders.
+(defun %cas-storage (object offset old new success-order failure-order)
+  (let* ((success-order (or success-order :seq-cst))
+         (failure-order (or failure-order (cas-failure-order success-order))))
+    (ecase success-order
+      (:relaxed
+       (ecase failure-order
+         (:relaxed (%cas-storage object offset old new :relaxed :relaxed))
+         (:acquire (%cas-storage object offset old new :relaxed :acquire))
+         (:seq-cst (%cas-storage object offset old new :relaxed :seq-cst))))
+      (:acquire
+       (ecase failure-order
+         (:relaxed (%cas-storage object offset old new :acquire :relaxed))
+         (:acquire (%cas-storage object offset old new :acquire :acquire))
+         (:seq-cst (%cas-storage object offset old new :acquire :seq-cst))))
+      (:release
+       (ecase failure-order
+         (:relaxed (%cas-storage object offset old new :release :relaxed))
+         (:acquire (%cas-storage object offset old new :release :acquire))
+         (:seq-cst (%cas-storage object offset old new :release :seq-cst))))
+      (:acq-rel
+       (ecase failure-order
+         (:relaxed (%cas-storage object offset old new :acq-rel :relaxed))
+         (:acquire (%cas-storage object offset old new :acq-rel :acquire))
+         (:seq-cst (%cas-storage object offset old new :acq-rel :seq-cst))))
+      (:seq-cst
+       (ecase failure-order
+         (:relaxed (%cas-storage object offset old new :seq-cst :relaxed))
+         (:acquire (%cas-storage object offset old new :seq-cst :acquire))
+         (:seq-cst (%cas-storage object offset old new :seq-cst :seq-cst)))))))
+
+(define-compiler-macro %dcas-storage (&whole whole object offset old-1 old-2 new-1 new-2 success-order failure-order)
+  ;; Make the optional orders explicit so the compiler can see them.
+  (cond ((or (null success-order)
+             (and (null failure-order)
+                  (or (null success-order)
+                      (keywordp success-order))))
+         (when (null success-order)
+           (setf success-order :seq-cst))
+         (when (and (null failure-order)
+                    (keywordp success-order))
+           (setf failure-order (cas-failure-order success-order)))
+         `(%dcas-storage ,object ,offset ,old-1 ,old-2 ,new-1 ,new-2 ,success-order ,failure-order))
+        (t
+         whole)))
+
+(defun %dcas-storage (object offset old-1 old-2 new-1 new-2 success-order failure-order)
+  (let* ((success-order (or success-order :seq-cst))
+         (failure-order (or failure-order (cas-failure-order success-order))))
+    (ecase success-order
+      (:relaxed
+       (ecase failure-order
+         (:relaxed (%dcas-storage object offset old-1 old-2 new-1 new-2 :relaxed :relaxed))
+         (:acquire (%dcas-storage object offset old-1 old-2 new-1 new-2 :relaxed :acquire))
+         (:seq-cst (%dcas-storage object offset old-1 old-2 new-1 new-2 :relaxed :seq-cst))))
+      (:acquire
+       (ecase failure-order
+         (:relaxed (%dcas-storage object offset old-1 old-2 new-1 new-2 :acquire :relaxed))
+         (:acquire (%dcas-storage object offset old-1 old-2 new-1 new-2 :acquire :acquire))
+         (:seq-cst (%dcas-storage object offset old-1 old-2 new-1 new-2 :acquire :seq-cst))))
+      (:release
+       (ecase failure-order
+         (:relaxed (%dcas-storage object offset old-1 old-2 new-1 new-2 :release :relaxed))
+         (:acquire (%dcas-storage object offset old-1 old-2 new-1 new-2 :release :acquire))
+         (:seq-cst (%dcas-storage object offset old-1 old-2 new-1 new-2 :release :seq-cst))))
+      (:acq-rel
+       (ecase failure-order
+         (:relaxed (%dcas-storage object offset old-1 old-2 new-1 new-2 :acq-rel :relaxed))
+         (:acquire (%dcas-storage object offset old-1 old-2 new-1 new-2 :acq-rel :acquire))
+         (:seq-cst (%dcas-storage object offset old-1 old-2 new-1 new-2 :acq-rel :seq-cst))))
+      (:seq-cst
+       (ecase failure-order
+         (:relaxed (%dcas-storage object offset old-1 old-2 new-1 new-2 :seq-cst :relaxed))
+         (:acquire (%dcas-storage object offset old-1 old-2 new-1 new-2 :seq-cst :acquire))
+         (:seq-cst (%dcas-storage object offset old-1 old-2 new-1 new-2 :seq-cst :seq-cst)))))))
+
 (defmacro define-atomic-wrapper (name lambda-list)
   `(progn
      (define-compiler-macro ,name (&whole whole ,@lambda-list order)
@@ -534,3 +625,33 @@ thread's stack if this function is called from normal code."
 (define-atomic-wrapper %atomic-fixnum-logior-object (object offset value))
 (define-atomic-wrapper %atomic-fixnum-logxor-object (object offset value))
 (define-atomic-wrapper %xchg-object (object offset new))
+(define-atomic-wrapper %atomic-fixnum-add-storage (object offset delta))
+#+x86-64
+(define-atomic-wrapper %atomic-fixnum-logand-storage (object offset value))
+(define-atomic-wrapper %atomic-fixnum-logior-storage (object offset value))
+(define-atomic-wrapper %atomic-fixnum-logxor-storage (object offset value))
+(define-atomic-wrapper %xchg-storage (object offset new))
+
+(define-compiler-macro %atomic-storage-ref-t (&whole whole object offset order)
+  (cond ((null order)
+         `(%atomic-storage-ref-t ,object ,offset :seq-cst))
+        (t whole)))
+
+(defun %atomic-storage-ref-t (object offset order)
+  (ecase (or order :seq-cst)
+    (:relaxed (%atomic-storage-ref-t object offset :relaxed))
+    (:acquire (%atomic-storage-ref-t object offset :acquire))
+    (:acq-rel (%atomic-storage-ref-t object offset :acq-rel))
+    (:seq-cst (%atomic-storage-ref-t object offset :seq-cst))))
+
+(define-compiler-macro (setf %atomic-storage-ref-t) (&whole whole value object offset order)
+  (cond ((null order)
+         `(funcall #'(setf %atomic-storage-ref-t) ,value ,object ,offset :seq-cst))
+        (t whole)))
+
+(defun (setf %atomic-storage-ref-t) (value object offset order)
+  (ecase (or order :seq-cst)
+    (:relaxed (funcall #'(setf %atomic-storage-ref-t) value object offset :relaxed))
+    (:release (funcall #'(setf %atomic-storage-ref-t) value object offset :release))
+    (:acq-rel (funcall #'(setf %atomic-storage-ref-t) value object offset :acq-rel))
+    (:seq-cst (funcall #'(setf %atomic-storage-ref-t) value object offset :seq-cst))))

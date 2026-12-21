@@ -29,7 +29,9 @@
 (defconstant +tag-fixnum-100+       #b1000)
 (defconstant +tag-object+           #b1001)
 (defconstant +tag-fixnum-101+       #b1010)
-;;#b1011
+;; An internal reference to an instance's physical storage. Unlike an ordinary
+;; instance pointer, the collector must preserve this particular layout.
+(defconstant +tag-instance-storage+ #b1011)
 (defconstant +tag-fixnum-110+       #b1100)
 (defconstant +tag-dx-root-object+   #b1101)
 (defconstant +tag-fixnum-111+       #b1110)
@@ -315,9 +317,11 @@ Internal to sg-vec, should not be used by other code.")
 reserved on the disk, but no specific block has been allocated.")
 (defconstant +block-map-id-not-allocated+ 0)
 
-;; Version 38 requires the x86-64 R15 callee-save ABI, including NLX targets.
-;; Old targets bypass callee epilogues without restoring the caller's R15.
-(defparameter *llf-version* 38)
+;; Version 39 combines the x86-64 R15 callee-save ABI (including NLX targets)
+;; and physical instance-storage references for layout-dependent accesses.
+;; Earlier compiled LLFs (including single-feature version 38 outputs) are
+;; incompatible and must be recompiled.
+(defparameter *llf-version* 39)
 
 (defconstant +llf-arch-x86-64+ 1)
 (defconstant +llf-arch-arm64+ 2)
