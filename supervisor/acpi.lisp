@@ -380,9 +380,15 @@
              (:area :wired))
   address)
 
+(defstruct (acpi-madt-processor-x2apic
+             (:area :wired))
+  x2apic-id
+  flags
+  acpi-processor-uid)
+
 (defun madt-entry-minimum-length (type)
   (case type
-    (0 8) (1 12) (2 10) (3 8) (4 6) (5 12)))
+    (0 8) (1 12) (2 10) (3 8) (4 6) (5 12) (9 16)))
 
 (defun read-acpi-madt-table (address)
   (let ((table (make-acpi-madt-table :address address))
@@ -454,7 +460,13 @@
              (5 ;; Local APIC address override.
               (setf (svref (acpi-madt-table-controllers table) current)
                     (make-acpi-madt-lapic-address-override
-                     :address (physical-memref-unsigned-byte-64 (+ address offset 4))))))
+                     :address (physical-memref-unsigned-byte-64 (+ address offset 4)))))
+             (9 ;; Processor local x2APIC.
+              (setf (svref (acpi-madt-table-controllers table) current)
+                    (make-acpi-madt-processor-x2apic
+                     :x2apic-id (physical-memref-unsigned-byte-32 (+ address offset 4))
+                     :flags (physical-memref-unsigned-byte-32 (+ address offset 8))
+                     :acpi-processor-uid (physical-memref-unsigned-byte-32 (+ address offset 12))))))
            (when (madt-entry-minimum-length type)
              (incf current))
            (incf offset len))))
