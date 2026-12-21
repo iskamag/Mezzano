@@ -667,30 +667,22 @@ This should only fill in the START- slots and ignore the END- slots.")
          (*debug-io* *standard-input*))
     (mezzano.internals::repl)))
 
-(defun debug-serial-repl-start (&rest args)
+(defun debug-serial-repl-start ()
   (debug-serial-repl-stop)
   ;; Platforms with a 16550-compatible UART run INITIALIZE-DEBUG-SERIAL during
   ;; boot; the REPL only has a driver to talk to in that case.
   (when (and (boundp 'mezzano.supervisor::*debug-serial-irq*)
              mezzano.supervisor::*debug-serial-irq*
              (not (zerop mezzano.supervisor::*debug-serial-irq*)))
-    ;; Remove existing interrupt handlers.
-    (setf (mezzano.supervisor::irq-attachments
-           (mezzano.supervisor::platform-irq mezzano.supervisor::*debug-serial-irq*))
-          nil)
-    ;; Make sure the debug pseudostream is set to debug-serial-stream and the
-    ;; port is programmed the way the platform set it up at boot.
-    (mezzano.supervisor::initialize-debug-serial
-     mezzano.supervisor::*debug-serial-io-port*
-     mezzano.supervisor::*debug-serial-io-shift*
-     mezzano.supervisor::*debug-serial-read-fn*
-     mezzano.supervisor::*debug-serial-write-fn*
-     mezzano.supervisor::*debug-serial-irq*
-     mezzano.supervisor::*debug-serial-baud*
-     mezzano.supervisor::*debug-serial-reinit*)
+    ;; Ensure the debug pseudostream uses the serial driver without re-running
+    ;; INITIALIZE-DEBUG-SERIAL (which resets *DEBUG-SERIAL-LOCK* unlocked) or
+    ;; clobbering shared IRQ attachments.
+    (mezzano.supervisor::debug-set-output-pseudostream
+     #'mezzano.supervisor::debug-serial-stream)
     (mezzano.supervisor::initialize-debug-serial-reads)
+    (mezzano.supervisor::debug-serial-clear-input)
     (mezzano.supervisor:make-thread
-     (lambda () (apply #'debug-serial-repl-main args))
+     #'debug-serial-repl-main
      :name "Debug Serial Lisp Listener")))
 
 (defun debug-serial-repl-stop ()

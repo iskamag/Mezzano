@@ -197,7 +197,7 @@
 (defun debug-serial-stream (op &optional arg)
   (ecase op
     (:read-char (debug-serial-read-char))
-    (:clear-input)
+    (:clear-input (debug-serial-clear-input))
     (:write-char (debug-serial-write-char arg))
     (:write-string (debug-serial-write-string arg))
     (:flush-buffer (debug-serial-flush-buffer arg))
@@ -324,17 +324,23 @@
      (values 3 (logand byte #x0F)))
     ((eql (logand byte #xF8) #xF0)
      (values 4 (logand byte #x07)))
-    (t (error "Invalid UTF-8 lead byte ~S." byte))))
+    (t (values nil nil))))
 
 (defun debug-serial-read-char ()
   (multiple-value-bind (length value)
       (utf8-sequence-length (debug-serial-read-byte))
-    ;; Read remaining bytes. They must all be continuation bytes.
-    (dotimes (i (1- length))
-      (let ((byte (debug-serial-read-byte)))
-        (unless (eql (logand byte #xC0) #x80)
-          (error "Invalid UTF-8 continuation byte ~S." byte))
-        (setf value (logior (ash value 6) (logand byte #x3F)))))
-    (let ((result (code-char value)))
+    (let ((result
+            (cond ((null length)
+                   (code-char #xFFFD))
+                  (t
+                   ;; Read remaining bytes. They must all be continuation bytes.
+                   (dotimes (i (1- length)
+                             (or (and (not (<= #xD800 value #xDFFF))
+                                      (code-char value))
+                                 (code-char #xFFFD)))
+                     (let ((byte (debug-serial-read-byte)))
+                       (unless (eql (logand byte #xC0) #x80)
+                         (return (code-char #xFFFD)))
+                       (setf value (logior (ash value 6) (logand byte #x3F)))))))))
       (debug-serial-write-char result)
       result)))
