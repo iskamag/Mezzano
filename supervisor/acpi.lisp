@@ -524,6 +524,7 @@
 
 (defun initialize-acpi ()
   (setf *acpi* nil)
+  (reset-acpi-aml)
   (let ((rsdp-address (acpi-rsdp-address)))
     (when (not rsdp-address)
       (debug-print-line "No ACPI RSDP.")
@@ -546,7 +547,8 @@
             (let ((header (make-acpi-table-header :address (svref table-addresses i))))
               (read-acpi-table-header header)
               (debug-print-line " Table " i " " (svref tables i) " " (acpi-table-header-signature header))))
-          (setf *acpi* tables))))))
+          (setf *acpi* tables)
+          (initialize-acpi-aml))))))
 
 (defun acpi-get-table (predicate)
   (cond

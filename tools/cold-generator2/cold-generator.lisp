@@ -71,6 +71,7 @@
     "supervisor/profiler.lisp"
     "supervisor/support.lisp"
     "supervisor/acpi.lisp"
+    "supervisor/acpi-aml.lisp"
     "supervisor/efi.lisp"
     ("supervisor/x86-64/platform.lisp" :x86-64)
     ("supervisor/arm64/platform.lisp" :arm64)
