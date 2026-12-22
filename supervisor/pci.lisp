@@ -142,7 +142,9 @@
   vendor-id
   device-id
   boot-id
-  claimed)
+  claimed
+  parent-bridge
+  irq)
 
 (defun make-pci-address (bus device function)
   (declare (type (integer 0 255) bus)
@@ -342,7 +344,23 @@ Returns NIL if the BAR has an unknown type."
     address))
 
 (defun pci-intr-line (device)
-  (pci-config/8 device +pci-config-intr-line+))
+  (when (eql (pci-device-boot-id device) (sup:current-boot-id))
+    (or (pci-device-irq device)
+        (setf (pci-device-irq device)
+              (let ((pin (pci-config/8 device +pci-config-intr-pin+)))
+                (or (when (and pin (<= 1 pin 4))
+                      (let ((cur device)
+                            (swizzled (1- pin)))
+                        (loop while cur
+                              do (multiple-value-bind (bus dev fn)
+                                     (pci-device-location cur)
+                                   (declare (ignore fn))
+                                   (let ((irq (sup::platform-route-pci-irq bus dev swizzled)))
+                                     (when irq
+                                       (return irq)))
+                                   (setf swizzled (logand (+ swizzled dev) 3)
+                                         cur (pci-device-parent-bridge cur))))))
+                    (pci-config/8 device +pci-config-intr-line+)))))))
 
 (defun pci-bus-master-enabled (device)
   (logbitp +pci-command-bus-master+
@@ -458,7 +476,7 @@ Returns NIL if the BAR has an unknown type."
                               " " base-class-code ":" sub-class-code ":" programming-interface
                               " rid: " (pci-config/8 device +pci-config-revid+)
                               " hdr: " header-type
-                              " intr: " (pci-intr-line device))))
+                              " intr: " (pci-config/8 device +pci-config-intr-line+))))
     (when (logbitp +pci-status-capabilities-list+
                    (pci-config/16 device +pci-config-status+))
       (loop
@@ -494,7 +512,7 @@ Returns NIL if the BAR has an unknown type."
                 (sup:debug-print-line "    " cap ": Unknown capability " id)))
              (setf cap (pci-config/8 device (+ cap +pci-capability-next+))))))))
 
-(defun pci-scan-bus (bus)
+(defun pci-scan-bus (bus &optional parent-bridge)
   (dotimes (device-nr 32)
     ;; High bit of the header type specifies if a device is multifunction.
     (let ((multifunction (logbitp 7 (pci-config/8
@@ -503,7 +521,9 @@ Returns NIL if the BAR has an unknown type."
                                      +pci-config-hdr-type+))))
       (dotimes (function (if multifunction 8 1))
         (let* ((address (make-pci-address bus device-nr function))
-               (device (make-pci-device :address address :boot-id (sup:current-boot-id)))
+               (device (make-pci-device :address address
+                                        :boot-id (sup:current-boot-id)
+                                        :parent-bridge parent-bridge))
                (vendor-id (pci-config/16 device +pci-config-vendorid+))
                (device-id (pci-config/16 device +pci-config-deviceid+))
                (header-type (ldb (byte 7 0) (pci-config/8 device +pci-config-hdr-type+))))
@@ -533,7 +553,7 @@ Returns NIL if the BAR has an unknown type."
                     (incf bar)))))
             (when (eql header-type +pci-bridge-htype+)
               ;; Bridge device, scan the other side.
-              (pci-scan-bus (pci-config/8 device +pci-bridge-secondary-bus+)))))))))
+              (pci-scan-bus (pci-config/8 device +pci-bridge-secondary-bus+) device))))))))
 
 (defun sup::pci-detect ()
   (setf (sys.int::io-port/32 +pci-config-address+) #x80000000)

@@ -91,6 +91,51 @@
 (defun io-apic-unmask-irq (gsi)
   (io-apic-set-mask gsi nil))
 
+(defun io-apic-configure-gsi (gsi active-low-p level-triggered-p)
+  "Configure polarity and trigger mode for GSI from ACPI _PRT/_CRS."
+  (multiple-value-bind (apic entry)
+      (io-apic-find-entry gsi)
+    (when apic
+      (let ((flags (logior (if active-low-p +io-apic-entry-polarity+ 0)
+                           (if level-triggered-p +io-apic-entry-trigger-mode+ 0))))
+        (safe-without-interrupts (apic entry flags)
+          (with-place-spinlock ((io-apic-lock apic))
+            (let* ((reg (+ +io-apic-redirection+ (* entry 2)))
+                   (low (io-apic-reg apic reg))
+                   (cleared (logand low (lognot (logior +io-apic-entry-polarity+
+                                                        +io-apic-entry-trigger-mode+))))
+                   (new (logior cleared flags)))
+              (when (not (eql new low))
+                (cond ((zerop (logand low +io-apic-entry-mask+))
+                       ;; Mask before changing polarity/trigger on a live entry.
+                       (setf (io-apic-reg apic reg) (logior low +io-apic-entry-mask+))
+                       (setf (io-apic-reg apic reg) (logior new +io-apic-entry-mask+))
+                       (setf (io-apic-reg apic reg) new))
+                      (t
+                       (setf (io-apic-reg apic reg) new))))))))
+      t)))
+
+(defun io-apic-pci-gsi-safe-p (gsi)
+  "Return T if GSI can be returned directly to PLATFORM-IRQ without colliding
+with GSI 0 or an ISA interrupt override."
+  (and (<= 1 gsi +io-apic-max-gsi+)
+       (or (>= gsi 16)
+           (eql (svref *isa-irq-to-gsi* gsi) gsi))
+       (dotimes (i 16 t)
+         (when (and (not (eql i gsi))
+                    (eql (svref *isa-irq-to-gsi* i) gsi))
+           (return nil)))))
+
+(defun platform-route-pci-irq (bus device pin)
+  "Resolve PCI (BUS, DEVICE, PIN) via ACPI _PRT and configure its IO-APIC GSI."
+  (when *io-apic-active-p*
+    (multiple-value-bind (gsi active-low-p level-p)
+        (acpi-resolve-pci-irq bus device pin)
+      (when (and gsi
+                 (io-apic-pci-gsi-safe-p gsi)
+                 (io-apic-configure-gsi gsi active-low-p level-p))
+        gsi))))
+
 (defun initialize-early-io-apics ()
   (setf *io-apic-active-p* nil
         *io-apics* '()

@@ -162,6 +162,10 @@
          (svref *gic-irqs* number))
         (t nil)))
 
+(defun platform-route-pci-irq (bus device pin)
+  (declare (ignore bus device pin))
+  nil)
+
 (defun map-platform-irqs (fn)
   (dotimes (i 1024)
     (let ((irq (svref *gic-irqs* i)))

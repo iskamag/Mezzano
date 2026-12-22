@@ -30,10 +30,13 @@
 (defconstant +aml-name-_si_+  (aml-tag "_SI_"))
 (defconstant +aml-name-_tz_+  (aml-tag "_TZ_"))
 (defconstant +aml-name-_pic+  (aml-tag "_PIC"))
+(defconstant +aml-name-_prt+  (aml-tag "_PRT"))
 (defconstant +aml-name-_hid+  (aml-tag "_HID"))
 (defconstant +aml-name-_cid+  (aml-tag "_CID"))
 (defconstant +aml-name-_bbn+  (aml-tag "_BBN"))
 (defconstant +aml-name-_adr+  (aml-tag "_ADR"))
+(defconstant +aml-name-_crs+  (aml-tag "_CRS"))
+(defconstant +aml-name-_sta+  (aml-tag "_STA"))
 (defconstant +aml-name-_osi+  (aml-tag "_OSI"))
 (defconstant +aml-sig-dsdt+   (aml-tag "DSDT"))
 (defconstant +aml-sig-ssdt+   (aml-tag "SSDT"))
@@ -321,6 +324,46 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
            (setf base (if create-p
                           (aml-ensure-child base seg :scope)
                           (aml-find-child base seg)))))))))
+
+(defun aml-resolve-path-buffer (scope buf)
+  "Resolve an ASCII path string stored in an aml-buffer (e.g. \"\\_SB.LNKA\")."
+  (let* ((bytes (aml-buffer-bytes buf))
+         (len (sys.int::simple-vector-length bytes))
+         (pos 0)
+         (root-p nil)
+         (pcnt 0)
+         (segs '())
+         (n-segs 0))
+    (cond ((and (< pos len) (eql (svref bytes pos) #x5C))
+           (setf root-p t) (incf pos))
+          (t
+           (loop while (and (< pos len) (eql (svref bytes pos) #x5E))
+                 do (incf pcnt) (incf pos))))
+    (loop while (< pos len)
+          do (when (zerop (svref bytes pos)) (return))
+             (when (eql (svref bytes pos) #x2E) (incf pos))
+             (let ((seg 0)
+                   (chars 0))
+               (loop while (and (< pos len)
+                                (not (eql (svref bytes pos) #x2E))
+                                (not (zerop (svref bytes pos))))
+                     do (when (< chars 4)
+                          (setf seg (logior seg (ash (svref bytes pos) (* chars 8))))
+                          (incf chars))
+                        (incf pos))
+               (when (plusp chars)
+                 (loop while (< chars 4)
+                       do (setf seg (logior seg (ash #x5F (* chars 8))))
+                          (incf chars))
+                 (push-wired seg segs)
+                 (incf n-segs))))
+    (cond ((zerop n-segs) nil)
+          ((eql n-segs 1) (aml-resolve-path scope root-p pcnt (car segs)))
+          (t (let ((vec (make-wired-vector n-segs)))
+               (do ((i (1- n-segs) (1- i))
+                    (cur segs (cdr cur)))
+                   ((null cur) (aml-resolve-path scope root-p pcnt vec))
+                 (setf (svref vec i) (car cur))))))))
 
 (defun aml-bind-node (ctx root-p pcnt segs kind value)
   (cond ((and (plusp (aml-ctx-depth ctx)) (not root-p) (zerop pcnt) (integerp segs))
@@ -1202,7 +1245,52 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
          (cur (make-aml-cursor :table table :pos 0 :end length)))
     (aml-load-block cur length *acpi-aml-root*)))
 
-;;; High-level ACPI control methods (_PIC, root-bridge identification).
+;;; ACPI Resource Descriptor decoder & PCI Routing (_PIC, root bridges, _PRT).
+
+(defun acpi-decode-irq-resource (buffer &optional (index 0))
+  "Decode the INDEX-th IRQ from an ACPI _CRS resource template buffer.
+Returns (values gsi active-low-p level-triggered-p) or NIL."
+  (when (or (not (aml-buffer-p buffer)) (< index 0))
+    (return-from acpi-decode-irq-resource nil))
+  (let* ((bytes (aml-buffer-bytes buffer))
+         (len (sys.int::simple-vector-length bytes))
+         (pos 0)
+         (seen 0))
+    (loop while (< pos len)
+          do (let ((tag (svref bytes pos)))
+               (cond
+                 ((aml-bit-set-p 7 tag)
+                  (when (> (+ pos 3) len) (return nil))
+                  (let ((rlen (logior (svref bytes (+ pos 1))
+                                      (ash (svref bytes (+ pos 2)) 8))))
+                    (when (and (eql tag #x89) (>= rlen 6) (<= (+ pos 3 rlen) len))
+                      (let* ((flags (svref bytes (+ pos 3)))
+                             (n (aml-min (svref bytes (+ pos 4)) (ash (- rlen 2) -2))))
+                        (when (< index (+ seen n))
+                          (let* ((off (+ pos 5 (* (- index seen) 4)))
+                                 (gsi (logior (svref bytes off)
+                                              (ash (svref bytes (+ off 1)) 8)
+                                              (ash (svref bytes (+ off 2)) 16)
+                                              (ash (svref bytes (+ off 3)) 24))))
+                            (return-from acpi-decode-irq-resource
+                              (values gsi (aml-bit-set-p 2 flags) (not (aml-bit-set-p 1 flags))))))
+                        (incf seen n)))
+                    (incf pos (+ 3 rlen))))
+                 ((eql (logand tag #xF8) #x78) (return nil))
+                 ((eql (logand tag #xF8) #x20)
+                  (let ((rlen (logand tag 7)))
+                    (when (and (>= rlen 2) (<= (+ pos 1 rlen) len))
+                      (let ((mask (logior (svref bytes (+ pos 1))
+                                          (ash (svref bytes (+ pos 2)) 8)))
+                            (flags (if (>= rlen 3) (svref bytes (+ pos 3)) 1)))
+                        (dotimes (b 16)
+                          (when (aml-bit-set-p b mask)
+                            (when (eql seen index)
+                              (return-from acpi-decode-irq-resource
+                                (values b (aml-bit-set-p 3 flags) (not (aml-bit-set-p 0 flags)))))
+                            (incf seen)))))
+                    (incf pos (+ 1 rlen))))
+                 (t (incf pos (+ 1 (logand tag 7)))))))))
 
 (defun acpi-set-interrupt-model (mode)
   "Call \\_PIC(MODE) if defined (0 = PIC, 1 = APIC)."
@@ -1213,6 +1301,14 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
           (when pic
             (aml-eval-node pic mode t)
             t))))))
+
+(defun acpi-device-present-p (node &optional require-enabled-p (depth 1))
+  (let ((sta-node (aml-find-child node +aml-name-_sta+)))
+    (if sta-node
+        (let ((sta (aml-to-integer (aml-eval-node sta-node nil nil (1+ depth))))
+              (mask (if require-enabled-p #x03 #x01)))
+          (eql (logand sta mask) mask))
+        t)))
 
 (defun acpi-pci-root-bridge-p (node &optional (depth 1))
   (let ((hid-node (aml-find-child node +aml-name-_hid+))
@@ -1233,6 +1329,58 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
                        (dotimes (i (sys.int::simple-vector-length elts) nil)
                          (when (match-one (svref elts i)) (return t))))
                      (match-one cid))))))))
+
+(defun acpi-find-pci-root-bridge (bus)
+  (let ((sb (when *acpi-aml-root* (aml-find-child *acpi-aml-root* +aml-name-_sb_+))))
+    (when sb
+      (dolist (child (aml-node-children sb) nil)
+        (when (and (acpi-pci-root-bridge-p child)
+                   (acpi-device-present-p child))
+          (let* ((bbn-node (aml-find-child child +aml-name-_bbn+))
+                 (bbn (if bbn-node (aml-to-integer (aml-eval-node bbn-node)) 0)))
+            (when (eql bbn bus) (return child))))))))
+
+(defun acpi-resolve-pci-irq (bus device pin)
+  "Resolve PCI (BUS, DEVICE, PIN) where PIN is 0..3 (INTA..INTD) via ACPI _PRT.
+Returns (values gsi active-low-p level-triggered-p) or NIL."
+  (with-snapshot-inhibited ()
+    (when (and *acpi-aml-root* *acpi-aml-lock*)
+      (with-mutex (*acpi-aml-lock*)
+        (let* ((bridge (acpi-find-pci-root-bridge bus))
+               (prt-node (when bridge (aml-find-child bridge +aml-name-_prt+)))
+               (prt (when prt-node (aml-eval-node prt-node))))
+          (when (aml-package-p prt)
+            (let ((elts (aml-package-elements prt)))
+              (dotimes (i (sys.int::simple-vector-length elts) nil)
+                (let ((entry (svref elts i)))
+                  (when (and (aml-package-p entry)
+                             (>= (sys.int::simple-vector-length (aml-package-elements entry)) 4))
+                    (let* ((e (aml-package-elements entry))
+                           (edev (ldb (byte 16 16) (aml-to-integer (svref e 0))))
+                           (epin (aml-to-integer (svref e 1))))
+                      (when (and (eql edev device) (eql epin pin))
+                        (let ((source (svref e 2))
+                              (source-idx (aml-to-integer (svref e 3))))
+                          (cond
+                            ((and (integerp source) (zerop source))
+                             (return-from acpi-resolve-pci-irq (values source-idx t t)))
+                            (t
+                             (let ((link (cond ((aml-name-ref-p source)
+                                                (aml-resolve-path (aml-name-ref-scope source)
+                                                                  (aml-name-ref-root-p source)
+                                                                  (aml-name-ref-parent-count source)
+                                                                  (aml-name-ref-segments source)))
+                                               ((aml-node-p source) source)
+                                               ((aml-buffer-p source) (aml-resolve-path-buffer bridge source))
+                                               (t nil))))
+                               (when (and link (acpi-device-present-p link t))
+                                 (let ((crs-node (aml-find-child link +aml-name-_crs+)))
+                                   (when crs-node
+                                     (multiple-value-bind (gsi low-p level-p)
+                                         (acpi-decode-irq-resource (aml-eval-node crs-node) source-idx)
+                                       (when gsi
+                                         (return-from acpi-resolve-pci-irq
+                                           (values gsi low-p level-p)))))))))))))))))))))))
 
 (defun reset-acpi-aml ()
   (setf *acpi-aml-root* nil
