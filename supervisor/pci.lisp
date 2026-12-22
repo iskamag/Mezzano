@@ -10,6 +10,8 @@
            #:pci-config/8
            #:pci-config/16
            #:pci-config/32
+           #:pci-raw-config-read
+           #:pci-raw-config-write
            #:pci-base-class
            #:pci-sub-class
            #:pci-programming-interface
@@ -129,7 +131,7 @@
 (defconstant +pci-capability-id-msi+ #x05)
 (defconstant +pci-capability-id-vendor+ #x09)
 
-(sys.int::defglobal *pci-config-lock*)
+(sys.int::defglobal *pci-config-lock* :unlocked)
 
 (sys.int::defglobal *pci-devices*)
 (sys.int::defglobal *pci-late-probe-devices*)
@@ -154,6 +156,46 @@
 (defun pci-set-config-address (address register)
   (setf (sys.int::io-port/32 +pci-config-address+)
         (logior address (logand register #b11111100))))
+
+(defun pci-raw-config-read (bus device function register width)
+  (when (and (or (eql width 8) (eql width 16) (eql width 32))
+             (<= 0 bus 255)
+             (<= 0 device 31)
+             (<= 0 function 7)
+             (let ((bytes (ash width -3)))
+               (and (<= 0 register (- 256 bytes))
+                    (zerop (logand register (1- bytes))))))
+    (let ((addr (make-pci-address bus device function)))
+      (sup:safe-without-interrupts (addr register width)
+        (sup:with-symbol-spinlock (*pci-config-lock*)
+          (pci-set-config-address addr register)
+          (case width
+            (8  (sys.int::io-port/8 (+ +pci-config-data+ (logand register #b11))))
+            (16 (sys.int::io-port/16 (+ +pci-config-data+ (logand register #b10))))
+            (32 (sys.int::io-port/32 +pci-config-data+))
+            (t  0)))))))
+
+(defun pci-raw-config-write (bus device function register width value)
+  (when (and (or (eql width 8) (eql width 16) (eql width 32))
+             (<= 0 bus 255)
+             (<= 0 device 31)
+             (<= 0 function 7)
+             (let ((bytes (ash width -3)))
+               (and (<= 0 register (- 256 bytes))
+                    (zerop (logand register (1- bytes))))))
+    (let ((addr (make-pci-address bus device function))
+          (packed (logior (ash width 32) (ldb (byte 32 0) value))))
+      (sup:safe-without-interrupts (addr register packed)
+        (let ((w (ash packed -32))
+              (v (ldb (byte 32 0) packed)))
+          (sup:with-symbol-spinlock (*pci-config-lock*)
+            (pci-set-config-address addr register)
+            (case w
+              (8  (setf (sys.int::io-port/8 (+ +pci-config-data+ (logand register #b11)))
+                        (ldb (byte 8 0) v)))
+              (16 (setf (sys.int::io-port/16 (+ +pci-config-data+ (logand register #b10)))
+                        (ldb (byte 16 0) v)))
+              (32 (setf (sys.int::io-port/32 +pci-config-data+) v)))))))))
 
 (defun pci-device-location (device)
   (let ((address (pci-device-address device)))

@@ -225,7 +225,9 @@
                   (when (eql (ldb (byte 3 8) lint1) 7)
                     (setf (lapic-reg +lapic-reg-lvt-lint1+)
                           (logior lint1 +lapic-lvt-mask+))))
-                (setf *io-apic-active-p* t)))))))))
+                (setf *io-apic-active-p* t)))
+            ;; Inform ACPI firmware we switched to APIC interrupt routing.
+            (acpi-set-interrupt-model 1)))))))
 
 (defun io-apic-interrupt-handler (interrupt-frame info)
   (let* ((gsi (vector->gsi info))

@@ -1,8 +1,8 @@
-;;;; Minimal native Common Lisp ACPI AML namespace loader (DSDT/SSDT)
+;;;; Minimal native Common Lisp ACPI AML interpreter for PCI IRQ routing (_PIC, _PRT, _CRS)
 
 (in-package :mezzano.supervisor)
 
-;;; Compile-time encoder for 4-byte ACPI NameSegs (up to 7 ASCII bytes).
+;;; Compile-time encoders for 4-byte ACPI NameSegs, 7-byte ASCII tags, and EISA IDs.
 ;;; Keeping them as fixnums avoids string allocation in early wired supervisor code.
 
 (defmacro aml-tag (string)
@@ -11,35 +11,118 @@
     (dotimes (i (length string) acc)
       (setf acc (logior acc (ash (char-code (char string i)) (* i 8)))))))
 
+(defmacro aml-eisa-id (string)
+  ;; Encode a 7-char PNP/EISA ID like "PNP0A03" into ACPI's 32-bit integer format.
+  (assert (= (length string) 7))
+  (let* ((vendor (logior (ash (logand (- (char-code (char string 0)) #x40) #x1F) 10)
+                         (ash (logand (- (char-code (char string 1)) #x40) #x1F) 5)
+                         (logand (- (char-code (char string 2)) #x40) #x1F)))
+         (prod (parse-integer string :start 3 :radix 16)))
+    (logior (ldb (byte 8 8) vendor)
+            (ash (ldb (byte 8 0) vendor) 8)
+            (ash (ldb (byte 8 8) prod) 16)
+            (ash (ldb (byte 8 0) prod) 24))))
+
 (defconstant +aml-name-root+  (aml-tag "\\___"))
 (defconstant +aml-name-_sb_+  (aml-tag "_SB_"))
 (defconstant +aml-name-_gpe+  (aml-tag "_GPE"))
 (defconstant +aml-name-_pr_+  (aml-tag "_PR_"))
 (defconstant +aml-name-_si_+  (aml-tag "_SI_"))
 (defconstant +aml-name-_tz_+  (aml-tag "_TZ_"))
+(defconstant +aml-name-_pic+  (aml-tag "_PIC"))
+(defconstant +aml-name-_hid+  (aml-tag "_HID"))
+(defconstant +aml-name-_cid+  (aml-tag "_CID"))
+(defconstant +aml-name-_bbn+  (aml-tag "_BBN"))
+(defconstant +aml-name-_adr+  (aml-tag "_ADR"))
 (defconstant +aml-name-_osi+  (aml-tag "_OSI"))
 (defconstant +aml-sig-dsdt+   (aml-tag "DSDT"))
 (defconstant +aml-sig-ssdt+   (aml-tag "SSDT"))
 
-;; All AML integers are non-negative 60-bit fixnums (most-positive-fixnum is
-;; 2^62 - 1), so wired early-boot operations never allocate bignums or call
-;; paged system/numbers/ functions.
-(defconstant +aml-int-bits+  60)
-(defconstant +aml-int-mask+  #x0FFFFFFFFFFFFFFF)
-(defconstant +aml-ones+      #x0FFFFFFFFFFFFFFF)
-(defconstant +aml-max-alloc+ 65536)
+(defconstant +eisa-pnp0a03+   (aml-eisa-id "PNP0A03"))
+(defconstant +eisa-pnp0a08+   (aml-eisa-id "PNP0A08"))
+(defconstant +aml-str-pnp0a03+ (aml-tag "PNP0A03"))
+(defconstant +aml-str-pnp0a08+ (aml-tag "PNP0A08"))
+(defconstant +aml-str-windows+ (aml-tag "Windows"))
 
-;;; Wired vector & bounds helpers.
+(defconstant +aml-space-system-memory+ 0)
+(defconstant +aml-space-system-io+     1)
+(defconstant +aml-space-pci-config+    2)
+
+;; All AML integers are non-negative 60-bit fixnums (most-positive-fixnum is
+;; 2^62 - 1), so wired early-boot arithmetic never allocates bignums or calls
+;; paged system/numbers/ functions.
+(defconstant +aml-int-bits+        60)
+(defconstant +aml-int-mask+        #x0FFFFFFFFFFFFFFF)
+(defconstant +aml-ones+            #x0FFFFFFFFFFFFFFF)
+(defconstant +aml-max-call-depth+  32)
+(defconstant +aml-max-while-iters+ 10000)
+(defconstant +aml-max-alloc+       65536)
+(defconstant +aml-max-mmio-map+    #x10000)
+
+;;; Wired fixnum-only math & vector helpers.
 
 (defun aml-min (a b) (if (< a b) a b))
 (defun aml-max (a b) (if (> a b) a b))
 (defun aml-clamp-size (n) (aml-min +aml-max-alloc+ (aml-max 0 n)))
+
+;; Non-constant CL:LOGBITP calls paged CL:BYTE.
+(defun aml-bit-set-p (bit value)
+  (and (<= 0 bit (1- +aml-int-bits+))
+       (not (zerop (logand (ash value (- bit)) 1)))))
+
+(defun aml-mask (width)
+  (cond ((<= width 0) 0)
+        ((>= width +aml-int-bits+) +aml-int-mask+)
+        (t (1- (ash 1 width)))))
+
+(defun aml-get-bits (value width pos)
+  (if (or (<= width 0) (< pos 0) (>= pos +aml-int-bits+))
+      0
+      (logand (ash value (- pos))
+              (aml-mask (aml-min width (- +aml-int-bits+ pos))))))
+
+(defun aml-set-bits (base width pos new-val)
+  (if (or (<= width 0) (< pos 0) (>= pos +aml-int-bits+))
+      base
+      (let* ((m (aml-mask (aml-min width (- +aml-int-bits+ pos))))
+             (shifted (ash m pos)))
+        (logior (logand base (lognot shifted))
+                (ash (logand new-val m) pos)))))
+
+(defun aml-add (a b) (logand (+ a b) +aml-int-mask+))
+(defun aml-sub (a b) (logand (- a b) +aml-int-mask+))
+(defun aml-not (a)   (logand (lognot a) +aml-int-mask+))
+
+(defun aml-mul (a b)
+  ;; Exact multiply mod 2^60 via 30-bit halves; intermediates stay < 2^61.
+  (let* ((a0 (logand a #x3FFFFFFF))
+         (a1 (ash a -30))
+         (b0 (logand b #x3FFFFFFF))
+         (b1 (ash b -30))
+         (mid (logand (+ (logand (* a0 b1) #x3FFFFFFF)
+                         (logand (* a1 b0) #x3FFFFFFF))
+                      #x3FFFFFFF)))
+    (logand (+ (* a0 b0) (ash mid 30)) +aml-int-mask+)))
+
+(defun aml-shl (a b)
+  (if (<= 0 b (1- +aml-int-bits+))
+      (ash (logand a (aml-mask (- +aml-int-bits+ b))) b)
+      0))
+
+(defun aml-shr (a b)
+  (if (<= 0 b (1- +aml-int-bits+))
+      (ash a (- b))
+      0))
 
 (defun make-wired-vector (length &optional (initial-element nil))
   ;; Wired simple-vectors start zero-filled (fixnum 0), so initialize explicitly.
   (let ((vec (sys.int::make-simple-vector length :wired)))
     (dotimes (i length vec)
       (setf (svref vec i) initial-element))))
+
+(defun aml-copy-bytes (dst dst-off src src-off count)
+  (dotimes (i count dst)
+    (setf (svref dst (+ dst-off i)) (svref src (+ src-off i)))))
 
 ;;; Wired data structures.
 
@@ -50,12 +133,14 @@
 (defstruct (aml-package (:area :wired))  elements)
 (defstruct (aml-name-ref (:area :wired)) scope (root-p nil) (parent-count 0) segments)
 (defstruct (aml-opregion (:area :wired)) (space 0) (offset 0) (length 0) (mapped-p nil) device-node)
+(defstruct (aml-index-ref (:area :wired)) container (index 0))
+(defstruct (aml-var-ref (:area :wired))  (arg-p nil) (index 0) (ctx nil))
 
 ;; Unified representation for OpRegion Field (:region), IndexField (:index), and BufferField (:buffer).
 (defstruct (aml-field (:area :wired))
   (kind :region)
-  target
-  aux
+  target    ; aml-opregion, index aml-node, or aml-buffer
+  aux       ; data aml-node for :index
   (bit-offset 0)
   (bit-width 0)
   (flags 0))
@@ -68,8 +153,12 @@
   (kind :scope)
   (value nil))
 
+(defstruct (aml-ctx (:area :wired))
+  scope locals args (temp-nodes nil) (return-value 0) (flow nil) (depth 0))
+
 (sys.int::defglobal *acpi-aml-root* nil)
 (sys.int::defglobal *acpi-aml-lock* nil)
+(sys.int::defglobal *aml-var-refs* nil)
 
 ;;; Bytecode cursor helpers.
 
@@ -176,6 +265,10 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
         node)))
 
 (defun aml-init-namespace ()
+  (let ((refs (make-wired-vector 15)))
+    (dotimes (i 8) (setf (svref refs i) (make-aml-var-ref :arg-p nil :index i)))
+    (dotimes (i 7) (setf (svref refs (+ 8 i)) (make-aml-var-ref :arg-p t :index i)))
+    (setf *aml-var-refs* refs))
   (let ((root (make-aml-node :name +aml-name-root+ :kind :scope)))
     (aml-ensure-child root +aml-name-_sb_+ :scope)
     (aml-ensure-child root +aml-name-_gpe+ :scope)
@@ -194,7 +287,7 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
                    hops (1+ hops)))
     cur))
 
-(defun aml-resolve-path (scope root-p parent-count segments &key create-p)
+(defun aml-resolve-path (scope root-p parent-count segments &key create-p ctx)
   (let ((base (if root-p *acpi-aml-root* scope)))
     (dotimes (i parent-count)
       (when (and base (aml-node-parent base))
@@ -202,6 +295,10 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
     (cond
       ((null segments) base)
       ((and (integerp segments) (not root-p) (zerop parent-count) (not create-p))
+       (when ctx
+         (dolist (tmp (aml-ctx-temp-nodes ctx))
+           (when (eql (aml-node-name tmp) segments)
+             (return-from aml-resolve-path (aml-resolve-alias tmp)))))
        (loop while base
              do (let ((hit (aml-find-child base segments)))
                   (when hit
@@ -225,9 +322,452 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
                           (aml-ensure-child base seg :scope)
                           (aml-find-child base seg)))))))))
 
-;;; Static namespace loader (parses definitions & data objects from DSDT/SSDT).
+(defun aml-bind-node (ctx root-p pcnt segs kind value)
+  (cond ((and (plusp (aml-ctx-depth ctx)) (not root-p) (zerop pcnt) (integerp segs))
+         (let ((node (make-aml-node :name segs :parent (aml-ctx-scope ctx)
+                                    :kind kind :value value)))
+           (push-wired node (aml-ctx-temp-nodes ctx))
+           node))
+        (t
+         (let ((node (aml-resolve-path (aml-ctx-scope ctx) root-p pcnt segs :create-p t)))
+           (when node
+             (setf (aml-node-kind node) kind
+                   (aml-node-value node) value))
+           node))))
 
-(defun aml-parse-field-list (cur end flags scope kind target aux)
+;;; Hardware accessors & unified Field/IndexField/BufferField read/write.
+
+(defun aml-ensure-mem-mapped (address size)
+  (let ((pmap-size (- +physical-map-end+ +physical-map-base+)))
+    (when (and (> address 0)
+               (<= 1 size +aml-max-mmio-map+)
+               (< address pmap-size)
+               (<= (+ address size) pmap-size))
+      (let* ((base (align-down address +4k-page-size+))
+             (len (- (align-up (+ address size) +4k-page-size+) base)))
+        (when (<= (+ base len) pmap-size)
+          (if *paging-disk*
+              (map-physical-memory base len "ACPI MMIO")
+              (map-physical-memory-early base len "ACPI MMIO"))
+          t)))))
+
+(defun aml-ensure-region-mapped (region addr nbytes)
+  (let ((base (aml-opregion-offset region))
+        (len (aml-opregion-length region)))
+    (cond ((and (aml-opregion-mapped-p region)
+                (<= base addr)
+                (<= (+ addr nbytes) (+ base len)))
+           t)
+          ((and (not (aml-opregion-mapped-p region))
+                (<= 1 len +aml-max-mmio-map+)
+                (<= base addr)
+                (<= (+ addr nbytes) (+ base len)))
+           (when (aml-ensure-mem-mapped base len)
+             (setf (aml-opregion-mapped-p region) t)))
+          (t
+           (aml-ensure-mem-mapped addr nbytes)))))
+
+#+x86-64
+(defun aml-pci-bus-for-node (node depth)
+  (when (or (null node) (> depth +aml-max-call-depth+))
+    (return-from aml-pci-bus-for-node 0))
+  (let ((bbn-node (aml-find-child node +aml-name-_bbn+)))
+    (when bbn-node
+      (let ((bbn (aml-eval-node bbn-node nil nil (1+ depth))))
+        (when (integerp bbn)
+          (return-from aml-pci-bus-for-node (logand bbn #xFF))))))
+  (let ((parent-bus (aml-pci-bus-for-node (aml-node-parent node) (1+ depth)))
+        (adr-node (aml-find-child node +aml-name-_adr+)))
+    (when (and adr-node (not (acpi-pci-root-bridge-p node (1+ depth))))
+      (let ((adr (aml-eval-node adr-node nil nil (1+ depth))))
+        (when (integerp adr)
+          (let* ((dev (ldb (byte 16 16) adr))
+                 (raw-fn (ldb (byte 16 0) adr))
+                 (fn (if (eql raw-fn #xFFFF) 0 raw-fn))
+                 (hdr (or (mezzano.supervisor.pci:pci-raw-config-read parent-bus dev fn #x0E 8) 0)))
+            (when (eql (logand hdr #x7F) 1)
+              (return-from aml-pci-bus-for-node
+                (or (mezzano.supervisor.pci:pci-raw-config-read parent-bus dev fn #x19 8) 0)))))))
+    parent-bus))
+
+#+x86-64
+(defun aml-node-pci-location (node depth)
+  (let ((cur node))
+    (loop while cur
+          do (let ((adr-node (aml-find-child cur +aml-name-_adr+)))
+               (when adr-node
+                 (let ((adr (aml-eval-node adr-node nil nil (1+ depth))))
+                   (when (integerp adr)
+                     (let* ((dev (ldb (byte 16 16) adr))
+                            (raw-fn (ldb (byte 16 0) adr))
+                            (fn (if (eql raw-fn #xFFFF) 0 raw-fn)))
+                       (return-from aml-node-pci-location
+                         (values (aml-pci-bus-for-node (if (acpi-pci-root-bridge-p cur (1+ depth))
+                                                           cur
+                                                           (aml-node-parent cur))
+                                                       (1+ depth))
+                                 dev fn)))))))
+             (setf cur (aml-node-parent cur))))
+  (values (aml-pci-bus-for-node node (1+ depth)) 0 0))
+
+(defun aml-field-unit-read (field byte-off unit-bits depth)
+  (case (aml-field-kind field)
+    (:buffer
+     (let ((bytes (aml-buffer-bytes (aml-field-target field))))
+       (if (<= 0 byte-off (1- (sys.int::simple-vector-length bytes)))
+           (svref bytes byte-off)
+           0)))
+    (:index
+     (aml-write-node (aml-field-target field) byte-off (1+ depth))
+     (aml-to-integer (aml-read-node (aml-field-aux field) (1+ depth))))
+    (:region
+     (let* ((region (aml-field-target field))
+            (space (aml-opregion-space region))
+            (addr (+ (aml-opregion-offset region) byte-off)))
+       (cond ((eql space +aml-space-system-memory+)
+              (if (aml-ensure-region-mapped region addr (ash unit-bits -3))
+                  (case unit-bits
+                    (8  (physical-memref-unsigned-byte-8 addr))
+                    (16 (physical-memref-unsigned-byte-16 addr))
+                    (32 (physical-memref-unsigned-byte-32 addr))
+                    (t  (physical-memref-unsigned-byte-8 addr)))
+                  0))
+             #+x86-64
+             ((eql space +aml-space-system-io+)
+              (if (<= 0 addr (- #x10000 (ash unit-bits -3)))
+                  (case unit-bits
+                    (8  (sys.int::io-port/8 addr))
+                    (16 (sys.int::io-port/16 addr))
+                    (32 (sys.int::io-port/32 addr))
+                    (t  (sys.int::io-port/8 addr)))
+                  0))
+             #+x86-64
+             ((eql space +aml-space-pci-config+)
+              (multiple-value-bind (bus dev fn)
+                  (aml-node-pci-location (aml-opregion-device-node region) depth)
+                (or (mezzano.supervisor.pci:pci-raw-config-read bus dev fn addr unit-bits) 0)))
+             (t 0))))
+    (t 0)))
+
+(defun aml-field-unit-write (field byte-off unit-bits value depth)
+  (case (aml-field-kind field)
+    (:buffer
+     (let ((bytes (aml-buffer-bytes (aml-field-target field))))
+       (when (<= 0 byte-off (1- (sys.int::simple-vector-length bytes)))
+         (setf (svref bytes byte-off) (ldb (byte 8 0) value)))))
+    (:index
+     (aml-write-node (aml-field-target field) byte-off (1+ depth))
+     (aml-write-node (aml-field-aux field) value (1+ depth)))
+    (:region
+     (let* ((region (aml-field-target field))
+            (space (aml-opregion-space region))
+            (addr (+ (aml-opregion-offset region) byte-off)))
+       (cond ((eql space +aml-space-system-memory+)
+              (when (aml-ensure-region-mapped region addr (ash unit-bits -3))
+                (case unit-bits
+                  (8  (setf (physical-memref-unsigned-byte-8 addr) (ldb (byte 8 0) value)))
+                  (16 (setf (physical-memref-unsigned-byte-16 addr) (ldb (byte 16 0) value)))
+                  (32 (setf (physical-memref-unsigned-byte-32 addr) (ldb (byte 32 0) value)))
+                  (t  (setf (physical-memref-unsigned-byte-8 addr) (ldb (byte 8 0) value))))))
+             #+x86-64
+             ((eql space +aml-space-system-io+)
+              (when (<= 0 addr (- #x10000 (ash unit-bits -3)))
+                (case unit-bits
+                  (8  (setf (sys.int::io-port/8 addr) (ldb (byte 8 0) value)))
+                  (16 (setf (sys.int::io-port/16 addr) (ldb (byte 16 0) value)))
+                  (32 (setf (sys.int::io-port/32 addr) (ldb (byte 32 0) value)))
+                  (t  (setf (sys.int::io-port/8 addr) (ldb (byte 8 0) value))))))
+             #+x86-64
+             ((eql space +aml-space-pci-config+)
+              (multiple-value-bind (bus dev fn)
+                  (aml-node-pci-location (aml-opregion-device-node region) depth)
+                (mezzano.supervisor.pci:pci-raw-config-write bus dev fn addr unit-bits value))))))))
+
+(defun aml-field-unit-shift (field bit-width)
+  ;; Buffer fields step byte-by-byte; region/index fields cap at 32-bit units
+  ;; so masks stay within fixnums, dropping to 8-bit for unaligned region bases.
+  (if (eql (aml-field-kind field) :buffer)
+      3
+      (let ((shift (case (ldb (byte 4 0) (aml-field-flags field))
+                     (1 3)
+                     (2 4)
+                     ((3 4) 5)
+                     (t (cond ((<= bit-width 8) 3)
+                              ((<= bit-width 16) 4)
+                              (t 5))))))
+        (if (and (eql (aml-field-kind field) :region)
+                 (not (zerop (logand (aml-opregion-offset (aml-field-target field))
+                                     (1- (ash 1 (- shift 3)))))))
+            3
+            shift))))
+
+(defun aml-read-field (field depth)
+  (when (> depth +aml-max-call-depth+)
+    (return-from aml-read-field 0))
+  (let* ((bit-off (aml-field-bit-offset field))
+         (bit-width (aml-min +aml-int-bits+ (aml-max 0 (aml-field-bit-width field))))
+         (unit-shift (aml-field-unit-shift field bit-width))
+         (unit-bits (ash 1 unit-shift))
+         (unit-mask (1- unit-bits))
+         (unit-bytes (ash unit-bits -3))
+         (result 0)
+         (written 0))
+    (loop while (< written bit-width)
+          do (let* ((cur-bit (+ bit-off written))
+                    (unit-idx (ash cur-bit (- unit-shift)))
+                    (in-unit (logand cur-bit unit-mask))
+                    (take (aml-min (- bit-width written) (- unit-bits in-unit)))
+                    (raw (aml-field-unit-read field (* unit-idx unit-bytes) unit-bits depth)))
+               (setf result (logior result (aml-shl (aml-get-bits raw take in-unit) written)))
+               (incf written take)))
+    result))
+
+(defun aml-write-field (field value depth)
+  (when (> depth +aml-max-call-depth+)
+    (return-from aml-write-field value))
+  (let* ((bit-off (aml-field-bit-offset field))
+         (bit-width (aml-min +aml-int-bits+ (aml-max 0 (aml-field-bit-width field))))
+         (update-rule (ldb (byte 2 5) (aml-field-flags field)))
+         (unit-shift (aml-field-unit-shift field bit-width))
+         (unit-bits (ash 1 unit-shift))
+         (unit-mask (1- unit-bits))
+         (unit-bytes (ash unit-bits -3))
+         (written 0))
+    (loop while (< written bit-width)
+          do (let* ((cur-bit (+ bit-off written))
+                    (unit-idx (ash cur-bit (- unit-shift)))
+                    (in-unit (logand cur-bit unit-mask))
+                    (take (aml-min (- bit-width written) (- unit-bits in-unit)))
+                    (byte-off (* unit-idx unit-bytes))
+                    (base (cond ((and (zerop in-unit) (eql take unit-bits)) 0)
+                                ((eql update-rule 0) (aml-field-unit-read field byte-off unit-bits depth))
+                                ((eql update-rule 1) (aml-mask unit-bits))
+                                (t 0))))
+               (aml-field-unit-write field byte-off unit-bits
+                                     (aml-set-bits base take in-unit (aml-get-bits value take written))
+                                     depth)
+               (incf written take)))
+    value))
+
+(defun aml-read-node (node &optional (depth 1))
+  (setf node (aml-resolve-alias node))
+  (cond ((null node) 0)
+        ((eql (aml-node-kind node) :object) (aml-node-value node))
+        ((eql (aml-node-kind node) :field) (aml-read-field (aml-node-value node) depth))
+        (t node)))
+
+(defun aml-write-node (node value &optional (depth 1))
+  (setf node (aml-resolve-alias node))
+  (cond ((null node) value)
+        ((eql (aml-node-kind node) :field)
+         (aml-write-field (aml-node-value node) (aml-to-integer value) depth))
+        (t
+         (setf (aml-node-kind node) :object
+               (aml-node-value node) value))))
+
+;;; Type conversions, buffer ops, and target read/store.
+
+(defun aml-capture-var-ref (target ctx)
+  (if (and (aml-var-ref-p target) (null (aml-var-ref-ctx target)))
+      (make-aml-var-ref :arg-p (aml-var-ref-arg-p target)
+                        :index (aml-var-ref-index target)
+                        :ctx ctx)
+      target))
+
+(defun aml-deref (val &optional ctx)
+  (cond ((aml-var-ref-p val)
+         (let ((owner (or (aml-var-ref-ctx val) ctx)))
+           (if owner
+               (let ((idx (aml-var-ref-index val)))
+                 (if (aml-var-ref-arg-p val)
+                     (let ((v (svref (aml-ctx-args owner) idx)))
+                       (cond ((and (or (aml-index-ref-p v) (aml-var-ref-p v))
+                                   (not (and (eq v val) (eq owner ctx))))
+                              (aml-deref v owner))
+                             (t v)))
+                     (svref (aml-ctx-locals owner) idx)))
+               0)))
+        ((aml-index-ref-p val)
+         (let ((c (aml-index-ref-container val))
+               (i (aml-index-ref-index val)))
+           (cond ((aml-buffer-p c)
+                  (let ((b (aml-buffer-bytes c)))
+                    (if (<= 0 i (1- (sys.int::simple-vector-length b))) (svref b i) 0)))
+                 ((aml-package-p c)
+                  (let ((e (aml-package-elements c)))
+                    (if (<= 0 i (1- (sys.int::simple-vector-length e))) (svref e i) 0)))
+                 (t 0))))
+        ((aml-name-ref-p val)
+         (let ((node (aml-resolve-path (aml-name-ref-scope val)
+                                       (aml-name-ref-root-p val)
+                                       (aml-name-ref-parent-count val)
+                                       (aml-name-ref-segments val)
+                                       :ctx ctx)))
+           (if node (aml-read-node node (if ctx (1+ (aml-ctx-depth ctx)) 1)) 0)))
+        ((aml-node-p val)
+         (aml-read-node val (if ctx (1+ (aml-ctx-depth ctx)) 1)))
+        (t val)))
+
+(defun aml-to-integer (val &optional ctx)
+  (cond ((integerp val)
+         (logand val +aml-int-mask+))
+        ((aml-buffer-p val)
+         (let* ((bytes (aml-buffer-bytes val))
+                (n (aml-min 8 (sys.int::simple-vector-length bytes)))
+                (res 0))
+           (dotimes (i n res)
+             (let ((b (if (eql i 7) (logand (svref bytes i) #x0F) (svref bytes i))))
+               (setf res (logior res (ash b (* i 8))))))))
+        ((or (aml-node-p val) (aml-index-ref-p val) (aml-name-ref-p val) (aml-var-ref-p val))
+         (aml-to-integer (aml-deref val ctx) ctx))
+        (t 0)))
+
+(defun aml-to-buffer (val)
+  (cond ((aml-buffer-p val) val)
+        ((integerp val)
+         (let ((bytes (make-wired-vector 8 0)))
+           (dotimes (i 8 (make-aml-buffer :bytes bytes))
+             (setf (svref bytes i) (logand (ash val (* i -8)) #xFF)))))
+        (t (make-aml-buffer :bytes (make-wired-vector 0 0)))))
+
+(defun aml-copy-object (val)
+  (if (aml-buffer-p val)
+      (let* ((src (aml-buffer-bytes val))
+             (len (sys.int::simple-vector-length src)))
+        (make-aml-buffer :bytes (aml-copy-bytes (make-wired-vector len 0) 0 src 0 len)))
+      val))
+
+(defun aml-equal-p (a b ctx)
+  (if (and (aml-buffer-p a) (aml-buffer-p b))
+      (let* ((ba (aml-buffer-bytes a))
+             (bb (aml-buffer-bytes b))
+             (la (sys.int::simple-vector-length ba)))
+        (when (eql la (sys.int::simple-vector-length bb))
+          (dotimes (i la t)
+            (when (not (eql (svref ba i) (svref bb i)))
+              (return nil)))))
+      (eql (aml-to-integer a ctx) (aml-to-integer b ctx))))
+
+(defun aml-concat (a b)
+  (let* ((ba (aml-buffer-bytes (aml-to-buffer a)))
+         (bb (aml-buffer-bytes (aml-to-buffer b)))
+         (la (sys.int::simple-vector-length ba))
+         (lb (sys.int::simple-vector-length bb))
+         (total (aml-clamp-size (+ la lb)))
+         (dst (make-wired-vector total 0)))
+    (aml-copy-bytes dst 0 ba 0 (aml-min la total))
+    (aml-copy-bytes dst la bb 0 (aml-max 0 (- total la)))
+    (make-aml-buffer :bytes dst)))
+
+(defun aml-res-body-length (bytes)
+  (let ((len (sys.int::simple-vector-length bytes))
+        (pos 0))
+    (loop while (< pos len)
+          do (let ((tag (svref bytes pos)))
+               (cond ((aml-bit-set-p 7 tag)
+                      (when (> (+ pos 3) len) (return pos))
+                      (incf pos (+ 3 (logior (svref bytes (+ pos 1))
+                                             (ash (svref bytes (+ pos 2)) 8)))))
+                     ((eql (logand tag #xF8) #x78) (return pos))
+                     (t (incf pos (+ 1 (logand tag 7))))))
+          finally (return len))))
+
+(defun aml-concat-res (a b)
+  (let* ((ba (aml-buffer-bytes (aml-to-buffer a)))
+         (bb (aml-buffer-bytes (aml-to-buffer b)))
+         (la (aml-res-body-length ba))
+         (lb (aml-res-body-length bb))
+         (total (aml-clamp-size (+ la lb 2)))
+         (dst (make-wired-vector total 0))
+         (copy-b (aml-min lb (aml-max 0 (- total la 2)))))
+    (aml-copy-bytes dst 0 ba 0 (aml-min la total))
+    (aml-copy-bytes dst la bb 0 copy-b)
+    (when (<= (+ la copy-b 2) total)
+      (setf (svref dst (+ la copy-b)) #x79
+            (svref dst (+ la copy-b 1)) #x00))
+    (make-aml-buffer :bytes dst)))
+
+(defun aml-mid (src idx count)
+  (let* ((bytes (aml-buffer-bytes (aml-to-buffer src)))
+         (slen (sys.int::simple-vector-length bytes))
+         (start (aml-min slen (aml-max 0 idx)))
+         (out-len (aml-clamp-size (aml-min count (- slen start)))))
+    (make-aml-buffer :bytes (aml-copy-bytes (make-wired-vector out-len 0) 0 bytes start out-len))))
+
+(defun aml-object-type (target ctx)
+  (let ((obj (if (aml-var-ref-p target) (aml-deref target ctx) target)))
+    (cond ((aml-node-p obj)
+           (setf obj (aml-resolve-alias obj))
+           (case (aml-node-kind obj)
+             (:object (aml-object-type (aml-node-value obj) ctx))
+             (:field (if (eql (aml-field-kind (aml-node-value obj)) :buffer) 14 5))
+             (:device 6)
+             (:method 8)
+             (:opregion 10)
+             (t 0)))
+          ((integerp obj) 1)
+          ((aml-buffer-p obj) 3)
+          ((aml-package-p obj) 4)
+          (t 0))))
+
+(defun aml-read-target (cur ctx)
+  (let ((op (aml-peek-u8 cur)))
+    (cond ((eql op #x00) (aml-u8 cur) nil)
+          ((<= #x60 op #x6E) (aml-u8 cur) (svref *aml-var-refs* (- op #x60)))
+          ((or (eql op #x71) (eql op #x88)) (aml-eval-term cur ctx))
+          ((eql op #x83) ; DerefOf as target returns the referenced lvalue
+           (aml-u8 cur)
+           (let ((v (aml-eval-term cur ctx)))
+             (if (aml-name-ref-p v)
+                 (aml-resolve-path (aml-name-ref-scope v)
+                                   (aml-name-ref-root-p v)
+                                   (aml-name-ref-parent-count v)
+                                   (aml-name-ref-segments v)
+                                   :ctx ctx)
+                 v)))
+          ((eql op #x5B)
+           (aml-u8 cur)
+           (aml-u8 cur)
+           nil)
+          ((aml-name-start-p op)
+           (multiple-value-bind (root-p pcnt segs)
+               (aml-read-name-string cur)
+             (aml-resolve-path (aml-ctx-scope ctx) root-p pcnt segs :ctx ctx)))
+          (t (aml-u8 cur) nil))))
+
+(defun aml-store-target (target value ctx)
+  (cond ((null target) value)
+        ((aml-var-ref-p target)
+         (let ((owner (or (aml-var-ref-ctx target) ctx))
+               (idx (aml-var-ref-index target)))
+           (when owner
+             (if (not (aml-var-ref-arg-p target))
+                 (setf (svref (aml-ctx-locals owner) idx) (aml-copy-object value))
+                 (let ((cur (svref (aml-ctx-args owner) idx)))
+                   (if (and (or (aml-node-p cur) (aml-index-ref-p cur) (aml-var-ref-p cur))
+                            (not (and (eq cur target) (eq owner ctx))))
+                       (aml-store-target cur value owner)
+                       (setf (svref (aml-ctx-args owner) idx) (aml-copy-object value)))))))
+         value)
+        ((aml-node-p target)
+         (aml-write-node target value (1+ (aml-ctx-depth ctx))))
+        ((aml-index-ref-p target)
+         (let ((c (aml-index-ref-container target))
+               (i (aml-index-ref-index target)))
+           (cond ((aml-buffer-p c)
+                  (let ((b (aml-buffer-bytes c)))
+                    (when (<= 0 i (1- (sys.int::simple-vector-length b)))
+                      (setf (svref b i) (ldb (byte 8 0) (aml-to-integer value ctx))))))
+                 ((aml-package-p c)
+                  (let ((e (aml-package-elements c)))
+                    (when (<= 0 i (1- (sys.int::simple-vector-length e)))
+                      (setf (svref e i) value))))))
+         value)
+        (t value)))
+
+;;; FieldList & data object parsers.
+
+(defun aml-parse-field-list (cur end flags ctx kind target aux)
   (let ((bit-off 0))
     (loop while (< (aml-cursor-pos cur) end)
           do (let ((b (aml-peek-u8 cur)))
@@ -248,19 +788,19 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
                       (aml-u8 cur) (aml-u8 cur) (aml-u8 cur) (aml-u8 cur))
                      ((aml-lead-name-char-p b)
                       (let* ((name (aml-u32 cur))
-                             (width (aml-read-pkg-length cur))
-                             (node (aml-ensure-child scope name :field)))
-                        (setf (aml-node-kind node) :field
-                              (aml-node-value node) (make-aml-field :kind kind :target target :aux aux
-                                                                    :bit-offset bit-off :bit-width width
-                                                                    :flags flags))
+                             (width (aml-read-pkg-length cur)))
+                        (aml-bind-node ctx nil 0 name :field
+                                       (make-aml-field :kind kind :target target :aux aux
+                                                       :bit-offset bit-off :bit-width width
+                                                       :flags flags))
                         (incf bit-off width)))
                      (t (setf (aml-cursor-pos cur) end)))))))
 
-(defun aml-load-package (cur scope var-p)
+(defun aml-eval-package (cur ctx var-p)
   (let* ((pkg-end (aml-read-pkg-end cur))
-         (raw-count (if var-p (aml-load-term cur scope) (aml-u8 cur)))
-         (count (aml-clamp-size (if (integerp raw-count) raw-count 0)))
+         (count (aml-clamp-size (if var-p
+                                    (aml-to-integer (aml-eval-term cur ctx) ctx)
+                                    (aml-u8 cur))))
          (elts (make-wired-vector count 0))
          (idx 0))
     (loop while (and (< (aml-cursor-pos cur) pkg-end) (< idx count))
@@ -268,17 +808,16 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
                  (multiple-value-bind (root-p pcnt segs)
                      (aml-read-name-string cur)
                    (setf (svref elts idx)
-                         (make-aml-name-ref :scope scope
+                         (make-aml-name-ref :scope (aml-ctx-scope ctx)
                                             :root-p root-p :parent-count pcnt :segments segs)))
-                 (setf (svref elts idx) (aml-load-term cur scope)))
+                 (setf (svref elts idx) (aml-eval-term cur ctx)))
              (incf idx))
     (setf (aml-cursor-pos cur) pkg-end)
     (make-aml-package :elements elts)))
 
-(defun aml-load-buffer (cur scope)
+(defun aml-eval-buffer (cur ctx)
   (let* ((pkg-end (aml-read-pkg-end cur))
-         (raw-size (aml-load-term cur scope))
-         (size (aml-clamp-size (if (integerp raw-size) raw-size 0)))
+         (size (aml-clamp-size (aml-to-integer (aml-eval-term cur ctx) ctx)))
          (avail (aml-max 0 (- pkg-end (aml-cursor-pos cur))))
          (len (aml-clamp-size (aml-max size avail)))
          (bytes (make-wired-vector len 0)))
@@ -287,7 +826,7 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
     (setf (aml-cursor-pos cur) pkg-end)
     (make-aml-buffer :bytes bytes)))
 
-(defun aml-load-string (cur)
+(defun aml-eval-string (cur)
   (let ((start (aml-cursor-pos cur))
         (len 0))
     (loop while (and (not (aml-eof-p cur)) (not (zerop (aml-u8 cur))))
@@ -298,37 +837,69 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
       (dotimes (i clamped (make-aml-buffer :bytes bytes))
         (setf (svref bytes i) (aml-table-u8 table (+ start i)))))))
 
-(defun aml-load-ext-op (cur scope)
+(defun aml-create-buffer-field (cur ctx bit-width byte-indexed-p)
+  (let* ((buf (aml-eval-term cur ctx))
+         (idx (aml-to-integer (aml-eval-term cur ctx) ctx))
+         (width (or bit-width (aml-to-integer (aml-eval-term cur ctx) ctx))))
+    (multiple-value-bind (root-p pcnt segs)
+        (aml-read-name-string cur)
+      (aml-bind-node ctx root-p pcnt segs :field
+                     (make-aml-field :kind :buffer
+                                     :target (if (aml-buffer-p buf) buf (aml-to-buffer buf))
+                                     :bit-offset (if byte-indexed-p (aml-shl idx 3) idx)
+                                     :bit-width width))))
+  0)
+
+;;; Extended opcode & term evaluators.
+
+(defun aml-eval-ext-op (cur ctx load-mode-p)
   (let ((ext (aml-u8 cur)))
     (case ext
       ((#x01 #x02) ; MutexOp / EventOp
        (multiple-value-bind (root-p pcnt segs)
            (aml-read-name-string cur)
          (when (eql ext #x01) (aml-u8 cur))
-         (aml-resolve-path scope root-p pcnt segs :create-p t))
+         (when load-mode-p
+           (aml-resolve-path (aml-ctx-scope ctx) root-p pcnt segs :create-p t)))
        0)
+      (#x12 ; CondRefOfOp
+       (let* ((src (aml-capture-var-ref (aml-read-target cur ctx) ctx))
+              (dst (aml-read-target cur ctx)))
+         (if src (progn (aml-store-target dst src ctx) +aml-ones+) 0)))
+      (#x13 (aml-create-buffer-field cur ctx nil nil))
+      (#x1F (dotimes (i 6) (aml-eval-term cur ctx)) 0) ; LoadTableOp
+      (#x20 (aml-read-name-string cur) (aml-read-target cur ctx) 0) ; LoadOp
+      ((#x21 #x22) (aml-eval-term cur ctx) 0) ; Stall / Sleep
+      (#x23 (aml-read-target cur ctx) (aml-u16 cur) 0) ; Acquire
+      ((#x24 #x26 #x27 #x2A) (aml-read-target cur ctx) 0) ; Signal / Reset / Release / Unload
+      (#x25 (aml-read-target cur ctx) (aml-eval-term cur ctx) 0) ; Wait
+      ((#x28 #x29) ; FromBCD / ToBCD
+       (let* ((v (aml-to-integer (aml-eval-term cur ctx) ctx))
+              (dst (aml-read-target cur ctx)))
+         (aml-store-target dst v ctx)))
+      (#x30 2) ; RevisionOp
+      (#x31 0) ; DebugOp
+      (#x32 (aml-u8 cur) (aml-u32 cur) (aml-eval-term cur ctx) 0) ; FatalOp
       (#x80 ; OpRegionOp
        (multiple-value-bind (root-p pcnt segs)
            (aml-read-name-string cur)
          (let* ((space (aml-u8 cur))
-                (raw-off (aml-load-term cur scope))
-                (raw-len (aml-load-term cur scope))
-                (offset (if (integerp raw-off) (logand raw-off +aml-int-mask+) 0))
-                (length (if (integerp raw-len) (logand raw-len +aml-int-mask+) 0))
-                (node (aml-resolve-path scope root-p pcnt segs :create-p t)))
+                (offset (aml-to-integer (aml-eval-term cur ctx) ctx))
+                (length (aml-to-integer (aml-eval-term cur ctx) ctx))
+                (node (aml-bind-node ctx root-p pcnt segs :opregion nil)))
            (when node
-             (setf (aml-node-kind node) :opregion
-                   (aml-node-value node) (make-aml-opregion :space space :offset offset :length length
-                                                            :device-node (aml-node-parent node))))))
+             (setf (aml-node-value node)
+                   (make-aml-opregion :space space :offset offset :length length
+                                      :device-node (aml-node-parent node))))))
        0)
       (#x81 ; FieldOp
        (let ((pkg-end (aml-read-pkg-end cur)))
          (multiple-value-bind (root-p pcnt segs)
              (aml-read-name-string cur)
            (let* ((flags (aml-u8 cur))
-                  (reg-node (aml-resolve-path scope root-p pcnt segs)))
+                  (reg-node (aml-resolve-path (aml-ctx-scope ctx) root-p pcnt segs :ctx ctx)))
              (when (and reg-node (eql (aml-node-kind reg-node) :opregion))
-               (aml-parse-field-list cur pkg-end flags scope :region (aml-node-value reg-node) nil))))
+               (aml-parse-field-list cur pkg-end flags ctx :region (aml-node-value reg-node) nil))))
          (setf (aml-cursor-pos cur) pkg-end))
        0)
       ((#x82 #x83 #x84 #x85) ; Device / Processor / PowerRes / ThermalZone
@@ -337,7 +908,7 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
              (aml-read-name-string cur)
            (cond ((eql ext #x83) (aml-u8 cur) (aml-u32 cur) (aml-u8 cur))
                  ((eql ext #x84) (aml-u8 cur) (aml-u16 cur)))
-           (let ((node (aml-resolve-path scope root-p pcnt segs :create-p t)))
+           (let ((node (aml-resolve-path (aml-ctx-scope ctx) root-p pcnt segs :create-p t)))
              (when node
                (when (or (eql ext #x82) (eql ext #x83))
                  (setf (aml-node-kind node) :device))
@@ -351,107 +922,278 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
            (multiple-value-bind (r2 p2 s2)
                (aml-read-name-string cur)
              (let ((flags (aml-u8 cur))
-                   (idx (aml-resolve-path scope r1 p1 s1))
-                   (dat (aml-resolve-path scope r2 p2 s2)))
+                   (idx (aml-resolve-path (aml-ctx-scope ctx) r1 p1 s1 :ctx ctx))
+                   (dat (aml-resolve-path (aml-ctx-scope ctx) r2 p2 s2 :ctx ctx)))
                (when (and idx dat)
-                 (aml-parse-field-list cur pkg-end flags scope :index idx dat)))))
+                 (aml-parse-field-list cur pkg-end flags ctx :index idx dat)))))
          (setf (aml-cursor-pos cur) pkg-end))
        0)
-      (#x87 ; BankFieldOp (skip via PkgLength)
-       (setf (aml-cursor-pos cur) (aml-read-pkg-end cur))
-       0)
-      (#x88 ; DataTableRegionOp
-       (aml-read-name-string cur)
-       (dotimes (i 3) (aml-load-term cur scope))
-       0)
+      (#x87 (setf (aml-cursor-pos cur) (aml-read-pkg-end cur)) 0) ; BankFieldOp
+      (#x88 (aml-read-name-string cur) (dotimes (i 3) (aml-eval-term cur ctx)) 0) ; DataTableRegion
       (t 0))))
 
-(defun aml-load-term (cur scope)
-  (when (aml-eof-p cur)
-    (return-from aml-load-term 0))
-  (let ((op (aml-u8 cur)))
-    (case op
-      ;; Constants & data objects
-      (#x00 0)
-      (#x01 1)
-      (#xFF +aml-ones+)
-      (#x0A (aml-u8 cur))
-      (#x0B (aml-u16 cur))
-      (#x0C (aml-u32 cur))
-      (#x0E (aml-u64 cur))
-      (#x0D (aml-load-string cur))
-      (#x11 (aml-load-buffer cur scope))
-      (#x12 (aml-load-package cur scope nil))
-      (#x13 (aml-load-package cur scope t))
+(defun aml-eval-term (cur ctx &optional load-mode-p)
+  (when (or (aml-eof-p cur) (aml-ctx-flow ctx))
+    (return-from aml-eval-term 0))
+  (macrolet ((term () '(aml-eval-term cur ctx))
+             (int () '(aml-to-integer (aml-eval-term cur ctx) ctx))
+             (tgt () '(aml-read-target cur ctx))
+             (store (v) `(let* ((val ,v) (dst (aml-read-target cur ctx)))
+                           (aml-store-target dst val ctx)))
+             (binop (expr) `(let* ((a (int)) (b (int)) (dst (tgt)))
+                              (aml-store-target dst ,expr ctx)))
+             (unop (expr) `(let* ((a (int)) (dst (tgt)))
+                             (aml-store-target dst ,expr ctx))))
+    (let ((op (aml-u8 cur)))
+      (case op
+        ;; Constants
+        (#x00 0)
+        (#x01 1)
+        (#xFF +aml-ones+)
+        (#x0A (aml-u8 cur))
+        (#x0B (aml-u16 cur))
+        (#x0C (aml-u32 cur))
+        (#x0E (aml-u64 cur))
+        (#x0D (aml-eval-string cur))
+        (#x11 (aml-eval-buffer cur ctx))
+        (#x12 (aml-eval-package cur ctx nil))
+        (#x13 (aml-eval-package cur ctx t))
 
-      ;; Namespace definitions
-      (#x06 ; AliasOp
-       (multiple-value-bind (r1 p1 s1)
-           (aml-read-name-string cur)
-         (multiple-value-bind (r2 p2 s2)
+        ;; Namespace definitions
+        (#x06 ; AliasOp
+         (multiple-value-bind (r1 p1 s1)
              (aml-read-name-string cur)
-           (let ((src (aml-resolve-path scope r1 p1 s1))
-                 (dst (aml-resolve-path scope r2 p2 s2 :create-p t)))
-             (when (and src dst)
-               (setf (aml-node-kind dst) :alias
-                     (aml-node-value dst) src)))))
-       0)
-      (#x08 ; NameOp
-       (multiple-value-bind (root-p pcnt segs)
-           (aml-read-name-string cur)
-         (let ((val (aml-load-term cur scope))
-               (node (aml-resolve-path scope root-p pcnt segs :create-p t)))
-           (when node
-             (setf (aml-node-kind node) :object
-                   (aml-node-value node) val))))
-       0)
-      (#x10 ; ScopeOp (search parent scopes first before creating)
-       (let ((pkg-end (aml-read-pkg-end cur)))
+           (multiple-value-bind (r2 p2 s2)
+               (aml-read-name-string cur)
+             (let ((src (aml-resolve-path (aml-ctx-scope ctx) r1 p1 s1 :ctx ctx)))
+               (when src (aml-bind-node ctx r2 p2 s2 :alias src)))))
+         0)
+        (#x08 ; NameOp
          (multiple-value-bind (root-p pcnt segs)
              (aml-read-name-string cur)
-           (let ((sc (or (aml-resolve-path scope root-p pcnt segs)
-                         (aml-resolve-path scope root-p pcnt segs :create-p t))))
-             (when sc (aml-load-block cur pkg-end sc))))
-         (setf (aml-cursor-pos cur) pkg-end))
-       0)
-      (#x14 ; MethodOp
-       (let ((pkg-end (aml-read-pkg-end cur)))
-         (multiple-value-bind (root-p pcnt segs)
-             (aml-read-name-string cur)
-           (let* ((flags (aml-u8 cur))
-                  (node (aml-resolve-path scope root-p pcnt segs :create-p t)))
-             (when node
-               (setf (aml-node-kind node) :method
-                     (aml-node-value node) (make-aml-method :arg-count (ldb (byte 3 0) flags)
-                                                            :table (aml-cursor-table cur)
-                                                            :start (aml-cursor-pos cur)
-                                                            :end pkg-end)))))
-         (setf (aml-cursor-pos cur) pkg-end))
-       0)
-      (#x15 ; ExternalOp
-       (multiple-value-bind (root-p pcnt segs)
-           (aml-read-name-string cur)
-         (let ((obj-type (aml-u8 cur))
-               (arg-count (aml-u8 cur)))
-           (when (and (eql obj-type 8)
-                      (null (aml-resolve-path scope root-p pcnt segs)))
-             (let ((node (aml-resolve-path scope root-p pcnt segs :create-p t)))
+           (aml-bind-node ctx root-p pcnt segs :object (term)))
+         0)
+        (#x10 ; ScopeOp (search parent scopes first before creating)
+         (let ((pkg-end (aml-read-pkg-end cur)))
+           (multiple-value-bind (root-p pcnt segs)
+               (aml-read-name-string cur)
+             (let ((sc (or (aml-resolve-path (aml-ctx-scope ctx) root-p pcnt segs)
+                           (aml-resolve-path (aml-ctx-scope ctx) root-p pcnt segs :create-p t))))
+               (when sc (aml-load-block cur pkg-end sc))))
+           (setf (aml-cursor-pos cur) pkg-end))
+         0)
+        (#x14 ; MethodOp
+         (let ((pkg-end (aml-read-pkg-end cur)))
+           (multiple-value-bind (root-p pcnt segs)
+               (aml-read-name-string cur)
+             (let* ((flags (aml-u8 cur))
+                    (node (aml-resolve-path (aml-ctx-scope ctx) root-p pcnt segs :create-p t)))
                (when node
-                 (setf (aml-node-kind node) :external
-                       (aml-node-value node) (ldb (byte 3 0) arg-count)))))))
-       0)
-      (#x5B (aml-load-ext-op cur scope))
-      ((#xA0 #xA1 #xA2) ; Skip module-level If / Else / While via PkgLength
-       (setf (aml-cursor-pos cur) (aml-read-pkg-end cur))
-       0)
-      (t 0))))
+                 (setf (aml-node-kind node) :method
+                       (aml-node-value node) (make-aml-method :arg-count (ldb (byte 3 0) flags)
+                                                              :table (aml-cursor-table cur)
+                                                              :start (aml-cursor-pos cur)
+                                                              :end pkg-end)))))
+           (setf (aml-cursor-pos cur) pkg-end))
+         0)
+        (#x15 ; ExternalOp
+         (multiple-value-bind (root-p pcnt segs)
+             (aml-read-name-string cur)
+           (let ((obj-type (aml-u8 cur))
+                 (arg-count (aml-u8 cur)))
+             (when (and (eql obj-type 8)
+                        (null (aml-resolve-path (aml-ctx-scope ctx) root-p pcnt segs :ctx ctx)))
+               (let ((node (aml-resolve-path (aml-ctx-scope ctx) root-p pcnt segs :create-p t)))
+                 (when node
+                   (setf (aml-node-kind node) :external
+                         (aml-node-value node) (ldb (byte 3 0) arg-count)))))))
+         0)
+
+        (#x5B (aml-eval-ext-op cur ctx load-mode-p))
+
+        ;; Local0..7 and Arg0..6
+        ((#x60 #x61 #x62 #x63 #x64 #x65 #x66 #x67)
+         (svref (aml-ctx-locals ctx) (- op #x60)))
+        ((#x68 #x69 #x6A #x6B #x6C #x6D #x6E)
+         (let ((val (svref (aml-ctx-args ctx) (- op #x68))))
+           (if (or (aml-index-ref-p val) (aml-var-ref-p val)) (aml-deref val ctx) val)))
+
+        ;; Store / Ref / Deref / Index / SizeOf / Convert / Buffer ops
+        (#x70 (store (term)))
+        (#x71 (aml-capture-var-ref (tgt) ctx))
+        (#x73 (store (aml-concat (term) (term))))
+        (#x83 (aml-deref (term) ctx))
+        (#x84 (store (aml-concat-res (term) (term))))
+        (#x86 (tgt) (term) 0) ; Notify
+        (#x87 (let ((v (term)))
+                (cond ((aml-buffer-p v) (sys.int::simple-vector-length (aml-buffer-bytes v)))
+                      ((aml-package-p v) (sys.int::simple-vector-length (aml-package-elements v)))
+                      (t 0))))
+        (#x88 (let* ((ref (make-aml-index-ref :container (term) :index (int)))
+                     (target (tgt)))
+                (when target (aml-store-target target ref ctx))
+                ref))
+        (#x89 (term) (aml-u8 cur) (term) (aml-u8 cur) (term) (term) +aml-ones+) ; MatchOp
+        (#x8E (aml-object-type (tgt) ctx))
+        (#x96 (store (aml-to-buffer (term))))
+        ((#x97 #x98) (store (aml-to-buffer (term)))) ; ToDecimalString / ToHexString
+        (#x99 (store (int)))
+        (#x9C (let* ((buf (aml-to-buffer (term)))
+                     (len (int)))
+                (store (aml-mid buf 0 len)))) ; ToString
+        (#x9D (let* ((v (term))
+                     (dst (tgt)))
+                (aml-store-target dst (if (aml-var-ref-p dst) v (aml-copy-object v)) ctx)))
+        (#x9E (store (aml-mid (term) (int) (int))))
+
+        ;; Buffer fields
+        (#x8A (aml-create-buffer-field cur ctx 32 t))
+        (#x8B (aml-create-buffer-field cur ctx 16 t))
+        (#x8C (aml-create-buffer-field cur ctx 8  t))
+        (#x8D (aml-create-buffer-field cur ctx 1  nil))
+        (#x8F (aml-create-buffer-field cur ctx 64 t))
+
+        ;; Arithmetic & Bitwise (strictly fixnum-only)
+        (#x72 (binop (aml-add a b)))
+        (#x74 (binop (aml-sub a b)))
+        (#x75 (let ((dst (tgt)))
+                (aml-store-target dst (aml-add (aml-to-integer (aml-deref dst ctx) ctx) 1) ctx)))
+        (#x76 (let ((dst (tgt)))
+                (aml-store-target dst (aml-sub (aml-to-integer (aml-deref dst ctx) ctx) 1) ctx)))
+        (#x77 (binop (aml-mul a b)))
+        (#x78 (let* ((a (int)) (b (int)) (rem-dst (tgt)) (quo-dst (tgt)))
+                (multiple-value-bind (q r)
+                    (if (plusp b) (truncate a b) (values 0 0))
+                  (aml-store-target rem-dst r ctx)
+                  (aml-store-target quo-dst q ctx))))
+        (#x79 (binop (aml-shl a b)))
+        (#x7A (binop (aml-shr a b)))
+        (#x7B (binop (logand a b)))
+        (#x7C (binop (aml-not (logand a b))))
+        (#x7D (binop (logior a b)))
+        (#x7E (binop (aml-not (logior a b))))
+        (#x7F (binop (logxor a b)))
+        (#x80 (unop (aml-not a)))
+        (#x81 (unop (if (zerop a) 0 (integer-length a))))
+        (#x82 (unop (if (zerop a) 0 (do ((bit 0 (1+ bit))) ((aml-bit-set-p bit a) (1+ bit))))))
+        (#x85 (binop (if (plusp b) (rem a b) 0)))
+
+        ;; Logical & Comparison
+        (#x90 (let ((a (int)) (b (int))) (if (and (not (zerop a)) (not (zerop b))) +aml-ones+ 0)))
+        (#x91 (let ((a (int)) (b (int))) (if (or (not (zerop a)) (not (zerop b))) +aml-ones+ 0)))
+        (#x92 (if (zerop (int)) +aml-ones+ 0))
+        (#x93 (if (aml-equal-p (term) (term) ctx) +aml-ones+ 0))
+        (#x94 (if (> (int) (int)) +aml-ones+ 0))
+        (#x95 (if (< (int) (int)) +aml-ones+ 0))
+
+        ;; Control flow
+        (#x9F (setf (aml-ctx-flow ctx) :continue) 0)
+        (#xA3 0)
+        (#xA4 (setf (aml-ctx-return-value ctx) (term))
+              (setf (aml-ctx-flow ctx) :return)
+              (aml-ctx-return-value ctx))
+        (#xA5 (setf (aml-ctx-flow ctx) :break) 0)
+        (#xA0 ; IfOp + optional ElseOp
+         (let* ((if-end (aml-read-pkg-end cur))
+                (taken (not (zerop (int)))))
+           (when taken
+             (if load-mode-p
+                 (aml-load-block cur if-end (aml-ctx-scope ctx))
+                 (aml-eval-block cur if-end ctx)))
+           (setf (aml-cursor-pos cur) if-end)
+           (when (and (not (aml-eof-p cur)) (eql (aml-peek-u8 cur) #xA1))
+             (aml-u8 cur)
+             (let ((else-end (aml-read-pkg-end cur)))
+               (when (not taken)
+                 (if load-mode-p
+                     (aml-load-block cur else-end (aml-ctx-scope ctx))
+                     (aml-eval-block cur else-end ctx)))
+               (setf (aml-cursor-pos cur) else-end))))
+         0)
+        (#xA1 (setf (aml-cursor-pos cur) (aml-read-pkg-end cur)) 0)
+        (#xA2 ; WhileOp
+         (let ((while-end (aml-read-pkg-end cur)))
+           (when (not load-mode-p)
+             (let ((pred-start (aml-cursor-pos cur)))
+               (dotimes (iter +aml-max-while-iters+)
+                 (setf (aml-cursor-pos cur) pred-start)
+                 (when (zerop (int)) (return))
+                 (aml-eval-block cur while-end ctx)
+                 (case (aml-ctx-flow ctx)
+                   (:break (setf (aml-ctx-flow ctx) nil) (return))
+                   (:continue (setf (aml-ctx-flow ctx) nil))
+                   (:return (return))))))
+           (setf (aml-cursor-pos cur) while-end))
+         0)
+
+        ;; NameString (object read or method call)
+        (t
+         (cond ((aml-name-start-p op)
+                (decf (aml-cursor-pos cur))
+                (multiple-value-bind (root-p pcnt segs)
+                    (aml-read-name-string cur)
+                  (let ((node (aml-resolve-path (aml-ctx-scope ctx) root-p pcnt segs :ctx ctx)))
+                    (cond ((null node) 0)
+                          ((eql (aml-node-kind node) :builtin)
+                           (let ((arg (term)))
+                             (if (and (aml-buffer-p arg)
+                                      (>= (sys.int::simple-vector-length (aml-buffer-bytes arg)) 7)
+                                      (eql (logand (aml-to-integer arg) #x00FFFFFFFFFFFFFF)
+                                           +aml-str-windows+))
+                                 +aml-ones+
+                                 0)))
+                          ((eql (aml-node-kind node) :external)
+                           (dotimes (i (aml-node-value node) 0) (term)))
+                          ((eql (aml-node-kind node) :method)
+                           (let* ((m (aml-node-value node))
+                                  (args (make-wired-vector 7 0)))
+                             (dotimes (i (aml-method-arg-count m))
+                               (setf (svref args i) (term)))
+                             (aml-call-method node args (1+ (aml-ctx-depth ctx)))))
+                          (t (aml-read-node node (1+ (aml-ctx-depth ctx))))))))
+               (t 0)))))))
+
+(defun aml-eval-block (cur end ctx)
+  (let ((saved-end (aml-cursor-end cur))
+        (last-val 0))
+    (setf (aml-cursor-end cur) end)
+    (loop while (and (< (aml-cursor-pos cur) end) (null (aml-ctx-flow ctx)))
+          do (setf last-val (aml-eval-term cur ctx nil)))
+    (setf (aml-cursor-end cur) saved-end)
+    last-val))
 
 (defun aml-load-block (cur end scope)
-  (let ((saved-end (aml-cursor-end cur)))
+  (let ((ctx (make-aml-ctx :scope scope
+                           :locals (make-wired-vector 8 0)
+                           :args (make-wired-vector 7 0)
+                           :depth 0))
+        (saved-end (aml-cursor-end cur)))
     (setf (aml-cursor-end cur) end)
     (loop while (< (aml-cursor-pos cur) end)
-          do (aml-load-term cur scope))
+          do (aml-eval-term cur ctx t))
     (setf (aml-cursor-end cur) saved-end)))
+
+(defun aml-call-method (method-node args &optional (depth 1))
+  (when (> depth +aml-max-call-depth+)
+    (return-from aml-call-method 0))
+  (let* ((m (aml-node-value method-node))
+         (ctx (make-aml-ctx :scope (or (aml-node-parent method-node) *acpi-aml-root*)
+                            :locals (make-wired-vector 8 0) :args args :depth depth))
+         (cur (make-aml-cursor :table (aml-method-table m)
+                               :pos (aml-method-start m) :end (aml-method-end m)))
+         (last-val (aml-eval-block cur (aml-method-end m) ctx)))
+    (if (eql (aml-ctx-flow ctx) :return) (aml-ctx-return-value ctx) last-val)))
+
+(defun aml-eval-node (node &optional arg0 has-arg0 (depth 1))
+  (when (> depth +aml-max-call-depth+)
+    (return-from aml-eval-node 0))
+  (setf node (aml-resolve-alias node))
+  (cond ((null node) nil)
+        ((eql (aml-node-kind node) :method)
+         (let ((args (make-wired-vector 7 0)))
+           (when has-arg0 (setf (svref args 0) arg0))
+           (aml-call-method node args depth)))
+        (t (aml-read-node node depth))))
 
 (defun aml-load-table (address length)
   (when (null *acpi-aml-root*)
@@ -459,6 +1201,38 @@ is NIL (empty), a fixnum (1 segment), or a wired simple-vector (2+ segments)."
   (let* ((table (make-aml-table :address address))
          (cur (make-aml-cursor :table table :pos 0 :end length)))
     (aml-load-block cur length *acpi-aml-root*)))
+
+;;; High-level ACPI control methods (_PIC, root-bridge identification).
+
+(defun acpi-set-interrupt-model (mode)
+  "Call \\_PIC(MODE) if defined (0 = PIC, 1 = APIC)."
+  (with-snapshot-inhibited ()
+    (when (and *acpi-aml-root* *acpi-aml-lock*)
+      (with-mutex (*acpi-aml-lock*)
+        (let ((pic (aml-find-child *acpi-aml-root* +aml-name-_pic+)))
+          (when pic
+            (aml-eval-node pic mode t)
+            t))))))
+
+(defun acpi-pci-root-bridge-p (node &optional (depth 1))
+  (let ((hid-node (aml-find-child node +aml-name-_hid+))
+        (cid-node (aml-find-child node +aml-name-_cid+)))
+    (flet ((match-one (v)
+             (or (eql v +eisa-pnp0a03+)
+                 (eql v +eisa-pnp0a08+)
+                 (and (aml-buffer-p v)
+                      (eql (sys.int::simple-vector-length (aml-buffer-bytes v)) 7)
+                      (let ((tag (aml-to-integer v)))
+                        (or (eql tag +aml-str-pnp0a03+)
+                            (eql tag +aml-str-pnp0a08+)))))))
+      (or (and hid-node (match-one (aml-eval-node hid-node nil nil (1+ depth))))
+          (and cid-node
+               (let ((cid (aml-eval-node cid-node nil nil (1+ depth))))
+                 (if (aml-package-p cid)
+                     (let ((elts (aml-package-elements cid)))
+                       (dotimes (i (sys.int::simple-vector-length elts) nil)
+                         (when (match-one (svref elts i)) (return t))))
+                     (match-one cid))))))))
 
 (defun reset-acpi-aml ()
   (setf *acpi-aml-root* nil
