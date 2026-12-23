@@ -25,7 +25,11 @@
            #:pci-io-region/le64
            #:pci-intr-line
            #:pci-bus-master-enabled
+           #:pci-interrupt-disabled
+           #:pci-find-capability
            #:pci-get-vendor-capability
+           #:pci-enable-msi
+           #:pci-disable-msi
            #:map-pci-devices
            #:define-pci-driver
 
@@ -71,7 +75,8 @@
            #:+pci-capability-vendor-type+
 
            #:+pci-capability-id-msi+
-           #:+pci-capability-id-vendor+))
+           #:+pci-capability-id-vendor+
+           #:+pci-capability-id-msix+))
 
 (in-package :mezzano.supervisor.pci)
 
@@ -121,6 +126,7 @@
 (defconstant +pci-status-interrupt-status+ 3)
 (defconstant +pci-status-capabilities-list+ 4)
 
+(defconstant +pci-capability-id+ 0)
 (defconstant +pci-capability-vendor+ 0)
 (defconstant +pci-capability-next+ 1)
 (defconstant +pci-capability-length+ 2)
@@ -128,6 +134,24 @@
 
 (defconstant +pci-capability-id-msi+ #x05)
 (defconstant +pci-capability-id-vendor+ #x09)
+(defconstant +pci-capability-id-msix+ #x11)
+
+;; MSI capability register offsets and control bits.
+(defconstant +pci-msi-control+ 2)
+(defconstant +pci-msi-address-low+ 4)
+(defconstant +pci-msi-address-high+ 8)
+(defconstant +pci-msi-data-32+ 8)
+(defconstant +pci-msi-mask-32+ 12)
+(defconstant +pci-msi-data-64+ 12)
+(defconstant +pci-msi-mask-64+ 16)
+(defconstant +pci-msi-control-enable+ 0)
+(defconstant +pci-msi-control-mme-mask+ #x0070)
+(defconstant +pci-msi-control-64-bit+ 7)
+(defconstant +pci-msi-control-per-vector-mask+ 8)
+
+;; MSI-X capability register offsets and control bits.
+(defconstant +pci-msix-control+ 2)
+(defconstant +pci-msix-control-enable+ 15)
 
 (sys.int::defglobal *pci-config-lock*)
 
@@ -312,6 +336,19 @@ Returns NIL if the BAR has an unknown type."
           (if value
               (logior prev (ash 1 +pci-command-bus-master+))
               (logand prev (lognot (ash 1 +pci-command-bus-master+)))))
+    value))
+
+(defun pci-interrupt-disabled (device)
+  (let ((cmd (pci-config/16 device +pci-config-command+)))
+    (and cmd (logbitp +pci-command-interrupt-disable+ cmd))))
+
+(defun (setf pci-interrupt-disabled) (value device)
+  (let ((prev (pci-config/16 device +pci-config-command+)))
+    (when prev
+      (setf (pci-config/16 device +pci-config-command+)
+            (if value
+                (logior prev (ash 1 +pci-command-interrupt-disable+))
+                (logand prev (lognot (ash 1 +pci-command-interrupt-disable+))))))
     value))
 
 (defun pci-io-region/8 (location offset)
@@ -647,18 +684,96 @@ Returns NIL if the BAR has an unknown type."
   (nth-value 1 (pci-find-device-name (pci-device-vendor-id device)
                                      (pci-device-device-id device))))
 
+(defun pci-find-capability (device cap-id &optional predicate)
+  (sup:with-device-access ((pci-device-boot-id device) nil)
+    (let ((status (pci-config/16 device +pci-config-status+)))
+      (when (and status (logbitp +pci-status-capabilities-list+ status))
+        (loop
+           with cap = (logand (pci-config/8 device +pci-config-capabilities+) (lognot 3))
+           for steps below 48
+           while (<= #x40 cap #xFC)
+           do (when (and (eql (pci-config/8 device (+ cap +pci-capability-id+)) cap-id)
+                         (or (null predicate)
+                             (funcall predicate cap)))
+                (return cap))
+              (setf cap (logand (pci-config/8 device (+ cap +pci-capability-next+)) (lognot 3))))))))
+
 (defun pci-get-vendor-capability (device subid)
-  (when (logbitp +pci-status-capabilities-list+
-                 (pci-config/16 device +pci-config-status+))
-    (loop
-       with cap = (pci-config/8 device +pci-config-capabilities+)
-       do
-         (setf cap (logand cap (lognot 3))) ; Bottom 2 bits must be masked off.
-         (when (zerop cap)
-           (return nil))
-         (when (and (eql (pci-config/8 device (+ cap +pci-capability-vendor+))
-                         +pci-capability-id-vendor+)
-                    (eql (pci-config/8 device (+ cap +pci-capability-vendor-type+))
-                         subid))
-           (return cap))
-         (setf cap (pci-config/8 device (+ cap +pci-capability-next+))))))
+  (pci-find-capability
+   device
+   +pci-capability-id-vendor+
+   (sup::dx-lambda (cap)
+     (eql (pci-config/8 device (+ cap +pci-capability-vendor-type+))
+          subid))))
+
+(defun pci-disable-msi-cap (device)
+  (sup:with-device-access ((pci-device-boot-id device) nil)
+    (let ((cap (pci-find-capability device +pci-capability-id-msi+)))
+      (when cap
+        (let ((ctrl (pci-config/16 device (+ cap +pci-msi-control+))))
+          (when (logbitp +pci-msi-control-enable+ ctrl)
+            (setf (pci-config/16 device (+ cap +pci-msi-control+))
+                  (logand ctrl (lognot (ash 1 +pci-msi-control-enable+))))))))))
+
+(defun pci-disable-msix-cap (device)
+  (sup:with-device-access ((pci-device-boot-id device) nil)
+    (let ((cap (pci-find-capability device +pci-capability-id-msix+)))
+      (when cap
+        (let ((ctrl (pci-config/16 device (+ cap +pci-msix-control+))))
+          (when (logbitp +pci-msix-control-enable+ ctrl)
+            (setf (pci-config/16 device (+ cap +pci-msix-control+))
+                  (logand ctrl (lognot (ash 1 +pci-msix-control-enable+))))))))))
+
+(defun pci-enable-msi (device handler irq-device &key cpu)
+  (sup:with-device-access ((pci-device-boot-id device) nil)
+    (let ((cap (pci-find-capability device +pci-capability-id-msi+)))
+      (when (not cap)
+        (return-from pci-enable-msi nil))
+      (let* ((ctrl (pci-config/16 device (+ cap +pci-msi-control+)))
+             (64-bit-p (logbitp +pci-msi-control-64-bit+ ctrl))
+             (pvm-p (logbitp +pci-msi-control-per-vector-mask+ ctrl))
+             (cap-size (cond ((and 64-bit-p pvm-p) 20)
+                             ((or 64-bit-p pvm-p) 16)
+                             (t 12))))
+        (when (> (+ cap cap-size) #x100)
+          (return-from pci-enable-msi nil))
+        (multiple-value-bind (irq vector msg-addr msg-data)
+            (sup::allocate-msi-vector :cpu cpu)
+          (when (not irq)
+            (return-from pci-enable-msi nil))
+          (when (and (not 64-bit-p)
+                     (not (zerop (ldb (byte 32 32) msg-addr))))
+            (sup::free-msi-vector vector)
+            (return-from pci-enable-msi nil))
+          (let ((attachment (sup:irq-attach irq handler irq-device :exclusive t)))
+            (when (not attachment)
+              (sup::free-msi-vector vector)
+              (return-from pci-enable-msi nil))
+            (pci-disable-msix-cap device)
+            ;; Clear Enable and Multiple Message Enable (1 vector) while programming.
+            (let ((base-ctrl (logand ctrl (lognot (logior (ash 1 +pci-msi-control-enable+)
+                                                          +pci-msi-control-mme-mask+)))))
+              (setf (pci-config/16 device (+ cap +pci-msi-control+)) base-ctrl
+                    (pci-config/32 device (+ cap +pci-msi-address-low+)) (ldb (byte 32 0) msg-addr))
+              (cond (64-bit-p
+                     (setf (pci-config/32 device (+ cap +pci-msi-address-high+)) (ldb (byte 32 32) msg-addr)
+                           (pci-config/16 device (+ cap +pci-msi-data-64+)) msg-data)
+                     (when pvm-p
+                       (setf (pci-config/32 device (+ cap +pci-msi-mask-64+)) 0)))
+                    (t
+                     (setf (pci-config/16 device (+ cap +pci-msi-data-32+)) msg-data)
+                     (when pvm-p
+                       (setf (pci-config/32 device (+ cap +pci-msi-mask-32+)) 0))))
+              (setf (pci-interrupt-disabled device) t
+                    (pci-config/16 device (+ cap +pci-msi-control+))
+                    (logior base-ctrl (ash 1 +pci-msi-control-enable+))))
+            (values attachment irq vector)))))))
+
+(defun pci-disable-msi (device vector &key enable-legacy-interrupt)
+  (sup:with-device-access ((pci-device-boot-id device) nil)
+    (pci-disable-msi-cap device)
+    (when enable-legacy-interrupt
+      (setf (pci-interrupt-disabled device) nil))
+    (when vector
+      (sup::free-msi-vector vector)))
+  (values))

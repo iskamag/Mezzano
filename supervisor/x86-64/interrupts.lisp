@@ -96,6 +96,14 @@
 ;;; Low-level interrupt support.
 
 (sys.int::defglobal *user-interrupt-handlers*)
+(sys.int::defglobal *msi-irqs*)
+(sys.int::defglobal *msi-lock*)
+
+(defconstant +msi-vector-min+    #x30)
+(defconstant +msi-vector-max+    #xFC)
+(defconstant +msi-ipi-gap-start+ #x80)
+(defconstant +msi-ipi-gap-end+   #x90)
+(defconstant +msi-address-base+  #xFEE00000)
 
 (defun initialize-interrupts ()
   "Called when the system is booted to reset all user interrupt handlers."
@@ -104,8 +112,63 @@
   ;; but the reset should be done every boot.
   (when (not (boundp '*user-interrupt-handlers*))
     (setf *user-interrupt-handlers* (sys.int::make-simple-vector 256 :wired)))
+  (when (not (boundp '*msi-irqs*))
+    (setf *msi-irqs* (sys.int::make-simple-vector 256 :wired)))
+  (setf *msi-lock* (place-spinlock-initializer))
   (dotimes (i 256)
-    (setf (svref *user-interrupt-handlers* i) nil)))
+    (setf (svref *user-interrupt-handlers* i) nil
+          (svref *msi-irqs* i) nil)))
+
+(defun msi-supported-p ()
+  (and (boundp '*lapic-address*)
+       (not (null *lapic-address*))))
+
+(defun msi-interrupt-handler (interrupt-frame info)
+  (let ((irq (svref *msi-irqs* info)))
+    (when irq
+      (irq-deliver interrupt-frame irq)))
+  (lapic-eoi)
+  (maybe-preempt-via-interrupt interrupt-frame))
+
+(defun allocate-msi-vector (&key cpu)
+  (when (not (msi-supported-p))
+    (return-from allocate-msi-vector nil))
+  (let* ((target (or cpu *bsp-cpu*))
+         (apic-id (x86-64-cpu-apic-id target)))
+    ;; Target CPU must be online; physical destination #xFF is broadcast
+    ;; and IDs >= #xFF require interrupt remapping.
+    (when (or (not (eql (x86-64-cpu-state target) :online))
+              (not apic-id)
+              (>= apic-id #xFF))
+      (return-from allocate-msi-vector nil))
+    (let* ((irq (make-irq :platform-number nil))
+           (vector (safe-without-interrupts (irq)
+                     (with-symbol-spinlock (*msi-lock*)
+                       (loop for v from +msi-vector-max+ downto +msi-vector-min+
+                             unless (<= +msi-ipi-gap-start+ v (1- +msi-ipi-gap-end+))
+                             when (and (null (svref *msi-irqs* v))
+                                       (let ((handler (svref *user-interrupt-handlers* v)))
+                                         (or (null handler)
+                                             (eql handler 'msi-interrupt-handler))))
+                             do (setf (svref *msi-irqs* v) irq)
+                                (hook-user-interrupt v 'msi-interrupt-handler)
+                                (return v))))))
+      (when vector
+        (values irq
+                vector
+                (logior +msi-address-base+ (ash apic-id 12))
+                vector)))))
+
+(defun free-msi-vector (vector)
+  ;; Keep 'msi-interrupt-handler hooked so any in-flight MSI edge on PCIe
+  ;; or LAPIC IRR simply gets EOI'd instead of triggering unhandled-interrupt.
+  (when (and (integerp vector)
+             (<= +msi-vector-min+ vector +msi-vector-max+))
+    (safe-without-interrupts (vector)
+      (with-symbol-spinlock (*msi-lock*)
+        (when (eql (svref *user-interrupt-handlers* vector) 'msi-interrupt-handler)
+          (setf (svref *msi-irqs* vector) nil)))))
+  (values))
 
 (defun hook-user-interrupt (interrupt handler)
   (check-type handler (or null function symbol))
@@ -345,16 +408,24 @@ If clear, the fault occured in supervisor mode.")
          (svref *i8259-irqs* number))))
 
 (defun all-platform-irqs ()
-  (loop with vector = (if *io-apic-active-p* *io-apic-irqs* *i8259-irqs*)
-        for i below (sys.int::simple-vector-length vector)
-        for irq = (svref vector i)
-        when irq collect irq))
+  (nconc
+   (loop with vector = (if *io-apic-active-p* *io-apic-irqs* *i8259-irqs*)
+         for i below (sys.int::simple-vector-length vector)
+         for irq = (svref vector i)
+         when irq collect irq)
+   (loop for i below 256
+         for irq = (svref *msi-irqs* i)
+         when irq collect irq)))
 
 (defun map-platform-irqs (fn)
   (loop with vector = (if *io-apic-active-p* *io-apic-irqs* *i8259-irqs*)
         for i below (sys.int::simple-vector-length vector)
         for irq = (svref vector i)
-        when irq do (funcall fn irq)))
+        when irq do (funcall fn irq))
+  (dotimes (i 256)
+    (let ((irq (svref *msi-irqs* i)))
+      (when irq
+        (funcall fn irq)))))
 
 (defun platform-mask-irq (vector)
   (cond (*io-apic-active-p*
