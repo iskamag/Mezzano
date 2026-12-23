@@ -870,26 +870,40 @@
   (let ((state (ahci-port-register ahci port +ahci-register-PxIS+)))
     (when (not (zerop state))
       #+(or)(sup:debug-print-line "AHCI IRQ for port " port ": " state)
+      ;; PxIS.UFS is read-only and cleared via PxSERR.DIAG.F (AHCI 1.3.1 3.3.5).
+      (when (logbitp +ahci-PxIS-UFS+ state)
+        (setf (ahci-port-register ahci port +ahci-register-PxSERR+)
+              (ash 1 +ahci-PxSERR-DIAG-F+)))
       ;; Ack interrupts.
       (setf (ahci-port-register ahci port +ahci-register-PxIS+) state)
       ;; Need to do something with error interrupts here as well.
       (ahci-push-irq-state (ahci-port ahci port) state)
       ;; Wake sleepers.
-      (setf (sup:event-state (ahci-port-irq-latch (ahci-port ahci port))) t))))
+      (setf (sup:event-state (ahci-port-irq-latch (ahci-port ahci port))) t)
+      t)))
 
 (defun ahci-irq-handler (ahci)
-  (let ((pending (ahci-global-register ahci +ahci-register-IS+))
+  (let ((handled nil)
         (ports (ahci-ports ahci)))
-    #+(or)(sup:debug-print-line "AHCI IRQ " pending)
-    (when (zerop pending)
-      (return-from ahci-irq-handler nil))
-    (dotimes (i 32)
-      (when (and (svref ports i)
-                 (logbitp i pending))
-        (ahci-port-irq-handler ahci i)))
-    ;; And clear any pending interrupts that were handled.
-    (setf (ahci-global-register ahci +ahci-register-IS+) pending)
-    t))
+    (dotimes (iter 32)
+      (let ((pending (ahci-global-register ahci +ahci-register-IS+))
+            (serviced 0))
+        #+(or)(sup:debug-print-line "AHCI IRQ " pending)
+        (when (zerop pending)
+          (return-from ahci-irq-handler handled))
+        (dotimes (i 32)
+          (when (and (svref ports i)
+                     (logbitp i pending)
+                     (ahci-port-irq-handler ahci i))
+            (setf serviced (logior serviced (ash 1 i)))))
+        (when (zerop serviced)
+          (return-from ahci-irq-handler handled))
+        (setf handled t)
+        ;; Clear only owned ports whose interrupts were actually serviced.
+        (setf (ahci-global-register ahci +ahci-register-IS+) serviced)))
+    ;; Flush final posted IS write if we exited on the iteration bound.
+    (ahci-global-register ahci +ahci-register-IS+)
+    handled))
 
 (defun pci::ahci-pci-register (location)
   ;; Wired allocation required for the IRQ handler closure.
@@ -909,15 +923,29 @@
         (return-from pci::ahci-pci-register)))
     ;; Clear IE and set AE in GHC.
     (setf (ahci-global-register ahci +ahci-register-GHC+) (ash 1 +ahci-GHC-AE+))
-    ;; Attach interrupt handler.
-    (sup:debug-print-line "Handler: " (ahci-irq-handler ahci))
-    (sup:irq-attach (sup:platform-irq (pci:pci-intr-line location))
-                    (lambda (interrupt-frame irq)
-                      (declare (ignore interrupt-frame irq))
-                      (if (ahci-irq-handler ahci)
-                          :completed
-                          :rejected))
-                    ahci)
+    ;; Attach interrupt handler (prefer MSI over shared legacy IRQ).
+    (let ((msi-handler (lambda (interrupt-frame irq)
+                         (declare (ignore interrupt-frame irq))
+                         (ahci-irq-handler ahci)
+                         ;; Exclusive MSI vector: back-to-back completion races can
+                         ;; drain IS on the previous edge, so always return :completed.
+                         :completed)))
+      (multiple-value-bind (attachment irq vector)
+          (pci:pci-enable-msi location msi-handler ahci)
+        (declare (ignore irq))
+        (cond (attachment
+               (sup:debug-print-line "AHCI using MSI vector " vector))
+              (t
+               (pci::pci-disable-msi-cap location)
+               (pci::pci-disable-msix-cap location)
+               (setf (pci:pci-interrupt-disabled location) nil)
+               (sup:irq-attach (sup:platform-irq (pci:pci-intr-line location))
+                               (lambda (interrupt-frame irq)
+                                 (declare (ignore interrupt-frame irq))
+                                 (if (ahci-irq-handler ahci)
+                                     :completed
+                                     :rejected))
+                               ahci)))))
     ;; Make sure to enable PCI bus mastering for this device.
     (sup:debug-print-line "Config register: " (pci:pci-config/16 location pci:+pci-config-command+))
     (setf (pci:pci-bus-master-enabled location) t)
