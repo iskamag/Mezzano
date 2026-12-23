@@ -18,8 +18,9 @@
 (defconstant +arm64-tte-attr-index+         (byte 3 2))
 
 ;; The first 3 entries of MAIR are configured by the bootloader.
-(defconstant +arm64-mair-normal-memory+     0)
-(defconstant +arm64-mair-device-memory+     2)
+(defconstant +arm64-mair-normal-memory+        0)
+(defconstant +arm64-mair-normal-write-through+ 1)
+(defconstant +arm64-mair-device-memory+        2)
 
 (defconstant +arm64-tte-copy-on-write+ #x0080000000000000)
 (defconstant +arm64-tte-writable+      #x0100000000000000)
@@ -113,9 +114,13 @@
           (if copy-on-write
               +arm64-tte-copy-on-write+
               0)
-          (dpb (if (eql cache-mode :normal)
-                   +arm64-mair-normal-memory+
-                   +arm64-mair-device-memory+)
+          (dpb (ecase cache-mode
+                 ((:normal :write-back)
+                  +arm64-mair-normal-memory+)
+                 (:write-through
+                  +arm64-mair-normal-write-through+)
+                 ((:write-combining :uncached)
+                  +arm64-mair-device-memory+))
                +arm64-tte-attr-index+
                0)))
 

@@ -1,6 +1,7 @@
 (in-package :mezzano.supervisor)
 
 (defconstant +msr-ia32-apic-base+ #x0000001B)
+(defconstant +msr-ia32-pat+       #x00000277)
 (defconstant +msr-ia32-efer+      #xC0000080)
 (defconstant +msr-ia32-fs-base+   #xC0000100)
 (defconstant +msr-ia32-gs-base+   #xC0000101)
@@ -12,6 +13,7 @@
 
 (sys.int::defglobal *lapic-address*)
 (sys.int::defglobal *lapic-x2apic-mode*)
+(sys.int::defglobal *pat-supported-p*)
 
 (defconstant +lapic-reg-id+ #x02)
 (defconstant +lapic-reg-version+ #x03)
@@ -55,8 +57,10 @@
 (defconstant +ipi-type-init+ 5)
 (defconstant +ipi-type-sipi+ 6)
 
-;; x2APIC constants.
+;; x2APIC & PAT constants.
+(defconstant +cpuid-feature-pat+ 16)
 (defconstant +cpuid-feature-x2apic+ 21)
+(defconstant +ia32-pat-default-with-wc+ #x0007040100070406)
 (defconstant +msr-ia32-apic-base-x2apic-enable+ #x400)
 (defconstant +msr-ia32-apic-base-enable+ #x800)
 (defconstant +x2apic-msr-base+ #x800)
@@ -529,11 +533,19 @@ TLB shootdown must be protected by the VM lock."
   (setf (x86-64-cpu-wired-stack-pointer cpu) wired-stack-pointer)
   (setf (x86-64-cpu-idle-thread cpu) idle-thread))
 
+(defun initialize-pat ()
+  (when *pat-supported-p*
+    ;; Keep PAT0..3 at reset defaults (WB, WT, UC-, UC) and set PAT4 = WC.
+    (setf (sys.int::msr +msr-ia32-pat+) +ia32-pat-default-with-wc+)
+    (flush-tlb)))
+
 (defun initialize-boot-cpu ()
   "Generate GDT, IDT and TSS for the boot CPU."
   (when (not (boundp '*cpus*))
     ;; For panics early in the first boot.
     (setf *cpus* '()))
+  (setf *pat-supported-p* (logbitp +cpuid-feature-pat+
+                                   (nth-value 3 (sys.int::%cpuid 1 0))))
   (setf (sys.int::atomic *debug-magic-button-hold-variable*) nil)
   (setf (sys.int::atomic *tlb-shootdown-in-progress*) nil)
   (populate-cpu-info *bsp-cpu*
@@ -546,7 +558,8 @@ TLB shootdown must be protected by the VM lock."
   ;; Load various bits.
   (setf (sys.int::msr +msr-ia32-fs-base+)
         (sys.int::lisp-object-address *bsp-cpu*))
-  (load-cpu-bits *bsp-cpu*))
+  (load-cpu-bits *bsp-cpu*)
+  (initialize-pat))
 
 (sys.int::defglobal *initial-pml4*)
 
@@ -733,6 +746,7 @@ TLB shootdown must be protected by the VM lock."
 (defun %%ap-entry-point ()
   ;; CPU vector has been configured for us, just load the required bits.
   (load-cpu-bits (local-cpu))
+  (initialize-pat)
   ;; Enable x2APIC on APs if the BSP enabled it.
   (when *lapic-x2apic-mode*
     (enable-x2apic))
@@ -995,7 +1009,8 @@ This is a one-shot timer and must be reset after firing."
     (setf *lapic-address* lapic-address))
   (lapic-setup)
   (lapic-dump)
-  (map-physical-memory-early +ap-trampoline-physical-address+ #x1000 "AP Bootstrap")
+  (map-physical-memory-early +ap-trampoline-physical-address+ #x1000 "AP Bootstrap"
+                             :cache-mode :normal)
   (setf *initial-pml4* (generate-initial-pml4))
   (copy-ap-trampoline #'%%ap-bootstrap '%%ap-entry-point +ap-trampoline-physical-address+ *initial-pml4*)
   (setf (x86-64-cpu-page-fault-hook *bsp-cpu*) nil)

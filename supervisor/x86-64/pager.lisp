@@ -8,6 +8,7 @@
 (defconstant +x86-64-pte-accessed+       #x020)
 (defconstant +x86-64-pte-dirty+          #x040)
 (defconstant +x86-64-pte-page-size+      #x080)
+(defconstant +x86-64-pte-pat+            #x080)
 (defconstant +x86-64-pte-global+         #x100)
 (defconstant +x86-64-pte-copy-on-write+  #x400)
 (defconstant +x86-64-pte-address-mask+   #x000FFFFFFFFFF000)
@@ -113,7 +114,7 @@
     (eql (sys.int::cas (page-table-entry pte) pte-value current-entry) pte-value)))
 
 (defun make-pte (frame &key writable (present t) wired dirty copy-on-write (cache-mode :normal))
-  (declare (ignore wired cache-mode))
+  (declare (ignore wired))
   (logior (ash frame 12)
           (if present
               +x86-64-pte-present+
@@ -127,7 +128,18 @@
               0)
           (if copy-on-write
               +x86-64-pte-copy-on-write+
-              0)))
+              0)
+          (ecase cache-mode
+            ((:normal :write-back) 0)
+            (:write-through +x86-64-pte-write-through+)
+            (:write-combining
+             (if *pat-supported-p*
+                 +x86-64-pte-pat+
+                 (logior +x86-64-pte-cache-disabled+
+                         +x86-64-pte-write-through+)))
+            (:uncached
+             (logior +x86-64-pte-cache-disabled+
+                     +x86-64-pte-write-through+)))))
 
 (defun map-ptes-pml2 (pml2 pml2e start end fn)
   (let ((entry (page-table-entry pml2 pml2e)))

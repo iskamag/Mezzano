@@ -1053,32 +1053,38 @@ It will put the thread to sleep, while it waits for the page."
     (restore-page-fault-ist ist-state)
     (%reschedule-via-interrupt interrupt-frame)))
 
-(defun map-physical-memory-in-pager (base size name)
-  (declare (ignore name))
+(defun map-physical-memory-in-pager (base size cache-mode)
   ;; Page alignment required.
   (ensure (page-aligned-p base))
   (ensure (page-aligned-p size))
   (with-rw-lock-write (*vm-lock*)
     (dotimes (i (truncate size #x1000))
       (let ((pte (get-pte-for-address (convert-to-pmap-address (+ base (* i #x1000))))))
+        ;; Already-present pmap entries keep their existing cache mode.
         (when (not (page-present-p pte 0))
           (setf (page-table-entry pte 0) (make-pte (+ (truncate base #x1000) i)
                                                    :writable t
                                                    :wired t
-                                                   :cache-mode :uncached)))))))
+                                                   :cache-mode cache-mode)))))))
 
-(defun map-physical-memory-early (base size name)
+(defun map-physical-memory-early (base size name &key (cache-mode :uncached))
+  (declare (ignore name))
   ;; TODO: Check that this really is being called early.
   ;; Page alignment required.
   (assert (page-aligned-p base))
   (assert (page-aligned-p size))
-  (map-physical-memory-in-pager base size name))
+  (assert (member cache-mode '(:normal :write-back :write-through :write-combining :uncached)))
+  (map-physical-memory-in-pager base size cache-mode))
 
-(defun map-physical-memory (base size name)
+(defun map-physical-memory (base size name &key (cache-mode :uncached))
+  "Map physical memory [BASE, BASE+SIZE) into the physical map.
+Already-present physical map pages retain their existing cache mode."
+  (declare (ignore name))
   ;; Page alignment required.
   (assert (page-aligned-p base))
   (assert (page-aligned-p size))
-  (pager-rpc 'map-physical-memory-in-pager base size name))
+  (assert (member cache-mode '(:normal :write-back :write-through :write-combining :uncached)))
+  (pager-rpc 'map-physical-memory-in-pager base size cache-mode))
 
 (defun pager-invoke (function arg _arg3)
   (declare (ignore _arg3))

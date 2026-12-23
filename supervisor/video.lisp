@@ -44,7 +44,8 @@ Can be :TOP to position them at the top of the screen, :BOTTOM to position them 
                   (5 :r8g8b8))))
     (map-physical-memory-early (logand phys (lognot #xFFF))
                                (logand (+ (* height pitch) (logand phys #xFFF) #xFFF) (lognot #xFFF))
-                               "System Framebuffer")
+                               "System Framebuffer"
+                               :cache-mode :write-combining)
     (video-set-framebuffer phys width height pitch layout)))
 
 (defun framebuffer-dummy-damage (x y w h in-unsafe-context-p)
