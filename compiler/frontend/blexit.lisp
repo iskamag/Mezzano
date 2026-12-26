@@ -95,8 +95,8 @@
          ;; Target block is in tail position, eliminate this return-from.
          (blexit-1 (value form) live-block-list))
         (t
-         (setf (value form) (blexit-1 (value form) live-block-list)
-               (info form) (blexit-1 (info form) live-block-list))
+         (setf (value form) (blexit-1 (value form) '())
+               (info form) (blexit-1 (info form) '()))
          form)))
 
 (defmethod blexit-1 ((form ast-setq) live-block-list)
