@@ -557,7 +557,7 @@ Returns NIL if the function captures no variables."
                          (debug-info-precise-variable-data
                           (function-debug-info function)))))
            (entry (first debug-info))
-           (layout (cdr (getf (cdr entry) :layout)))
+           (layout (getf (cdr entry) :layout))
            (frame (list nil fp)))
       (loop for pair in regs
             for location = (assoc (car pair) layout)
