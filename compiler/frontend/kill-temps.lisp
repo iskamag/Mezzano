@@ -227,11 +227,11 @@
     (values form did-replace)))
 
 (defmethod kt-form ((form ast-unwind-protect) &optional target-variable replacement-form)
-  (multiple-value-bind (new-form did-replace)
-      (kt-form (protected-form form) target-variable replacement-form)
-    (setf (protected-form form) new-form)
-    (setf (cleanup-function form) (kt-form (cleanup-function form)))
-    (values form did-replace)))
+  (declare (ignore target-variable replacement-form))
+  ;; Don't move anything into the protected form
+  (setf (protected-form form) (kt-form (protected-form form)))
+  (setf (cleanup-function form) (kt-form (cleanup-function form)))
+  form)
 
 (defmethod kt-form ((form ast-jump-table) &optional target-variable replacement-form)
   (multiple-value-bind (new-form did-replace)
