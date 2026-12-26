@@ -83,7 +83,7 @@
 (defun eval-one-setq (var val env)
   (check-type var symbol)
   (multiple-value-bind (expansion expandedp)
-      (macroexpand-1 var)
+      (macroexpand-1 var env)
     (declare (ignore expansion))
     (cond (expandedp
            (eval-in-lexenv `(setf ,var ,val) env))
