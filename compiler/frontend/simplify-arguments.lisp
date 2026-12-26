@@ -123,7 +123,8 @@ Must be run after keywords have been lowered."
                for (arg init-form suppliedp) in (lambda-information-optional-args form)
                collect (let* ((new-suppliedp (etypecase suppliedp
                                                (null
-                                                (new-var (format nil "~S-suppliedp" arg)))
+                                                (new-var (format nil "~A-SUPPLIEDP"
+                                                                 (name arg))))
                                                (special-variable
                                                 (new-var (string (name suppliedp))))
                                                (lexical-variable
