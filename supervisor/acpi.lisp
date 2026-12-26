@@ -241,6 +241,8 @@
                        +acpi-header-length-offset+)
                     0))
            (end (+ address length)))
+      (when (< length +acpi-header-length+)
+        (panic "ACPI table at " address " is shorter than its header (len " length ")"))
       (map-physical-memory-early (align-down address +4k-page-size+)
                                  (- (align-up end +4k-page-size+)
                                     (align-down address +4k-page-size+))
