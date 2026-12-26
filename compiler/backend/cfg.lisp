@@ -147,12 +147,9 @@ does not visit unreachable blocks."
   ;; Before:
   ;;   jump foo(val)
   ;;  foo(phi): [where phi is only used by the branch]
-  ;;   branch phi target
+  ;;   branch phi true false
   ;; After:
-  ;;   branch val target
-  ;;  tmp():
-  ;;   jump foo2()
-  ;;  foo2():
+  ;;   branch val true false
   (let ((total 0))
     (do-instructions (inst backend-function)
       (when (and (typep inst 'jump-instruction)
@@ -167,20 +164,12 @@ does not visit unreachable blocks."
                  ;; And that phi is only used by the branch.
                  (equal (gethash (first (label-phis (jump-target inst))) uses)
                         (list (next-instruction backend-function (jump-target inst)))))
-        (let* ((target-branch (next-instruction backend-function (jump-target inst)))
-               (branch-value (first (jump-values inst)))
-               (new-label (next-instruction backend-function target-branch))
-               (new-branch (insert-before backend-function inst
-                                          (make-instance 'branch-instruction
-                                                         :value branch-value
-                                                         :true-target (branch-true-target target-branch)
-                                                         :false-target (branch-false-target target-branch)))))
-          (insert-before backend-function inst (make-instance 'label))
-          (setf (jump-target inst) new-label)
-          (setf (jump-values inst) '())
-          ;; Update the use map.
-          (push new-branch (gethash branch-value uses))
-          (setf (gethash branch-value uses) (remove inst (gethash branch-value uses)))
+        (let ((target-branch (next-instruction backend-function (jump-target inst))))
+          (change-class inst
+                        'branch-instruction
+                        :value (first (jump-values inst))
+                        :true-target (branch-true-target target-branch)
+                        :false-target (branch-false-target target-branch))
           (incf total))))
     total))
 
