@@ -490,16 +490,27 @@ This is required to make the GC interrupt safe."
                                      5)))
         (return-from scavenge-interrupt-stack-frame
           (scavenge-interrupt-stack-frame interrupt-stack-pointer cycle-kind)))
+      #+arm64
+      (ecase extra-registers
+        ((nil))
+        ((:rax)
+         ;; x9 (rax) contains an interior pointer into :x1 (r9)
+         (let ((offset (- (memref-signed-byte-64 interrupt-stack-pointer 13) ; x9
+                          (memref-signed-byte-64 interrupt-stack-pointer 6)))) ; x1
+           (scavengef (memref-t interrupt-stack-pointer 6) cycle-kind)
+           (setf (memref-signed-byte-64 interrupt-stack-pointer 13)
+                 (+ (memref-signed-byte-64 interrupt-stack-pointer 6)
+                    offset)))))
       ;; Unconditionally scavenge the saved data registers.
-      (scavengef (memref-signed-byte-64 interrupt-stack-pointer 7) cycle-kind) ; r8
-      (scavengef (memref-signed-byte-64 interrupt-stack-pointer 6) cycle-kind) ; r9
-      (scavengef (memref-signed-byte-64 interrupt-stack-pointer 5) cycle-kind) ; r10
-      (scavengef (memref-signed-byte-64 interrupt-stack-pointer 4) cycle-kind) ; r11
-      (scavengef (memref-signed-byte-64 interrupt-stack-pointer 3) cycle-kind) ; r12
-      (scavengef (memref-signed-byte-64 interrupt-stack-pointer 2) cycle-kind) ; r13
-      (scavengef (memref-signed-byte-64 interrupt-stack-pointer 1) cycle-kind) ; r14
-      (scavengef (memref-signed-byte-64 interrupt-stack-pointer 0) cycle-kind) ; r15
-      (scavengef (memref-signed-byte-64 interrupt-stack-pointer 10) cycle-kind) ; rbx
+      (scavengef (memref-t interrupt-stack-pointer 7) cycle-kind) ; r8
+      (scavengef (memref-t interrupt-stack-pointer 6) cycle-kind) ; r9
+      (scavengef (memref-t interrupt-stack-pointer 5) cycle-kind) ; r10
+      (scavengef (memref-t interrupt-stack-pointer 4) cycle-kind) ; r11
+      (scavengef (memref-t interrupt-stack-pointer 3) cycle-kind) ; r12
+      (scavengef (memref-t interrupt-stack-pointer 2) cycle-kind) ; r13
+      (scavengef (memref-t interrupt-stack-pointer 1) cycle-kind) ; r14
+      (scavengef (memref-t interrupt-stack-pointer 0) cycle-kind) ; r15
+      (scavengef (memref-t interrupt-stack-pointer 10) cycle-kind) ; rbx
       #+x86-64
       (ecase extra-registers
         ((nil))
@@ -512,17 +523,6 @@ This is required to make the GC interrupt safe."
          (scavengef (memref-t interrupt-stack-pointer 13) cycle-kind) ; rax
          (scavengef (memref-t interrupt-stack-pointer 12) cycle-kind) ; rcx
          (scavengef (memref-t interrupt-stack-pointer 11) cycle-kind))) ; rdx
-      #+arm64
-      (ecase extra-registers
-        ((nil))
-        ((:rax)
-         ;; x9 (rax) contains an interior pointer into :x1 (r9)
-         (let ((offset (- (memref-signed-byte-64 interrupt-stack-pointer 13) ; x9
-                          (memref-signed-byte-64 interrupt-stack-pointer 6)))) ; x1
-           (scavengef (memref-signed-byte-64 interrupt-stack-pointer 6) cycle-kind)
-           (setf (memref-signed-byte-64 interrupt-stack-pointer 13)
-                 (+ (memref-signed-byte-64 interrupt-stack-pointer 6)
-                    offset)))))
       (when block-or-tagbody-thunk
         ;; Active NLX thunk, true stack/frame pointers stored in the NLX info
         ;; pointed to by RAX.
@@ -550,7 +550,8 @@ This is required to make the GC interrupt safe."
          cycle-kind))
       (when restart
         ;; rip
-        (setf (memref-t interrupt-stack-pointer 15) (+ fn-address entry-offset)))
+        (setf (memref-unsigned-byte-64 interrupt-stack-pointer 15)
+              (+ fn-address entry-offset)))
       (scavenge-regular-stack-frame frame-pointer stack-pointer framep
                                     layout-address layout-length
                                     incoming-arguments
@@ -570,7 +571,7 @@ This is required to make the GC interrupt safe."
               ;; Frame pointer should be unchanged.
               frame-pointer
               ;; Return address in x30.
-              (memref-t interrupt-frame-pointer 16)
+              (memref-unsigned-byte-64 interrupt-frame-pointer 16)
               cycle-kind))
             ((not framep)
              ;; No frame, carefully pick out the new values.
@@ -788,21 +789,29 @@ This is required to make the GC interrupt safe."
         ;; See %%PARTIAL-SAVE-RETURN-THUNK.
         (cond (framep
                ;; MV, FPU & GPR state not restored. Copy to save area.
-               (sys.int::%copy-words (mezzano.runtime::%object-slot-address thread mezzano.supervisor::+thread-interrupt-save-area+)
-                                     stack-pointer
-                                     20)
-               (sys.int::%copy-words (mezzano.runtime::%object-slot-address thread mezzano.supervisor::+thread-fxsave-area+)
-                                     (+ stack-pointer (* 20 8))
-                                     (truncate 512 8))
-               (sys.int::%copy-words (mezzano.runtime::%object-slot-address thread mezzano.supervisor::+thread-mv-slots+)
-                                     (+ stack-pointer (* 20 8) 512)
-                                     mezzano.supervisor::+thread-mv-slots-size+))
+               (sys.int::%copy-words
+                (mezzano.runtime::%object-slot-address
+                 thread mezzano.supervisor::+thread-interrupt-save-area+)
+                stack-pointer
+                20)
+               (sys.int::%copy-words
+                (mezzano.runtime::%object-slot-address
+                 thread mezzano.supervisor::+thread-fxsave-area+)
+                (+ stack-pointer (* 20 8))
+                (truncate 512 8))
+               (sys.int::%copy-words
+                (mezzano.runtime::%object-slot-address
+                 thread mezzano.supervisor::+thread-mv-slots+)
+                (+ stack-pointer (* 20 8) 512)
+                mezzano.supervisor::+thread-mv-slots-size+))
               (t
                ;; Only the iret frame remains on the stack.
-               (sys.int::%copy-words (+ (mezzano.supervisor::%object-slot-address thread mezzano.supervisor::+thread-interrupt-save-area+)
-                                        (* 15 8))
-                                     stack-pointer
-                                     5)))
+               (sys.int::%copy-words
+                (+ (mezzano.runtime::%object-slot-address
+                    thread mezzano.supervisor::+thread-interrupt-save-area+)
+                   (* 15 8))
+                stack-pointer
+                5)))
         (return-from scavenge-full-save-thread
           (scavenge-full-save-thread thread cycle-kind)))
       ;; Must check before scavenging the data registers,
