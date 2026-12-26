@@ -118,9 +118,15 @@
            (values new-body
                    did-replace)))
         (t ;; Try to push the active replacement into the first binding.
-         (multiple-value-bind (new-form did-replace)
-             (kt-form (second (first (bindings form))) target-variable replacement-form)
-           (setf (second (first (bindings form))) new-form)
+         (let* ((first-binding (first (bindings form)))
+                (change-count *change-count*)
+                (did-replace
+                  (multiple-value-bind (new-form did-replace)
+                      (kt-form (second first-binding) target-variable replacement-form)
+                    (setf (second first-binding) new-form)
+                    did-replace))
+                (first-visit-unchanged (and change-count
+                                            (eql change-count *change-count*))))
            ;; Try to push bindings down into the next binding.
            (do ((prev nil)
                 (b (bindings form) (cdr b)))
@@ -139,14 +145,17 @@
                           (setf prev b))))
                  ;; Not a temp, preserve.
                  (setf prev b)))
-           ;; Descend into binding init-forms.
-           (dolist (b (bindings form))
+           ;; The first binding may have disappeared. If it stayed and the
+           ;; first visit made no change, its initializer needs no second visit.
+           (dolist (b (if (and first-visit-unchanged
+                               (eql first-binding (first (bindings form))))
+                          (rest (bindings form))
+                          (bindings form)))
              (setf (second b) (kt-form (second b))))
            ;; Now push the last binding into the body.
            (multiple-value-bind (new-form replaced-last-binding)
                (let ((last-binding (car (last (bindings form)))))
-                 (if (temporary-p (first last-binding) (body form)
-                                  )
+                 (if (temporary-p (first last-binding) (body form))
                      (kt-form (body form)
                               (first last-binding)
                               (second last-binding))
