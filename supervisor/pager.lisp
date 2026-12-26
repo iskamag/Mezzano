@@ -1292,7 +1292,7 @@ It will put the thread to sleep, while it waits for the page."
         (return-from handle-fault-in-pager)))
     ;; Try to pass through to the support function.
     (when (and (boundp '*panic-on-unhandled-paging-requests*)
-               *panic-on-unhandled-paging-requests*
+               (not *panic-on-unhandled-paging-requests*)
                (pager-invoke-function-on-thread thread #'%raise-memory-fault faulting-address))
       (debug-print-line "Pager invoked memory fault handler on address " faulting-address)
       ;; Return and let the thread redo the fault.
