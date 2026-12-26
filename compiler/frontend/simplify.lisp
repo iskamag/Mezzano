@@ -428,37 +428,33 @@ Returns NIL if there is no THE form.")
          (value-form form))
         (t form)))
 
-(defun simp-progn-body (x)
-  ;; Merge nested progns, remove unused quote/function/lambda/variable forms
-  ;; and eliminate code after return-from/go.
-  (do* ((i x (rest i))
-        (result (cons nil nil))
-        (tail result))
-       ((endp i)
-        (cdr result))
-    (let ((form (simp-form (first i))))
-      (cond ((and (typep form 'ast-progn)
-                  (forms form))
-             ;; Non-empty PROGN.
-             (change-made)
-             ;; Rewrite ((progn v1 ... vn) . xn) to (v1 .... vn . xn).
-             (setf (cdr tail) (simp-progn-body (forms form))
-                   tail (last tail)))
-            ((and (typep form 'ast-progn)
-                  (not (forms form)))
-             ;; Empty progn. Replace with 'NIL if at end.
-             (change-made)
-             (when (rest i)
-               (setf (cdr tail) (cons (ast `(quote nil)) nil)
-                     tail (cdr tail))))
-            ((and (rest i) ; not at end.
-                  (pure-p form))
-             ;; This is a constantish value not at the end.
-             ;; Remove it.
-             (change-made))
-            (t
-             (setf (cdr tail) (cons form nil)
-                   tail (cdr tail)))))))
+(defun simp-progn-body (forms)
+  ;; Merge nested progns and remove pure forms.
+  (let ((result '()))
+    (labels ((simplify-forms (forms value-needed)
+               (loop
+                 for remaining on forms
+                 for form = (first remaining)
+                 for last-value-needed = (and value-needed
+                                              (endp (rest remaining)))
+                 do
+                    ;; Flatten existing PROGNs before simplifying their children.
+                    ;; Other simplifications can also produce a PROGN to splice.
+                    (unless (typep form 'ast-progn)
+                      (setf form (simp-form form)))
+                    (cond ((typep form 'ast-progn)
+                           (change-made)
+                           (cond ((forms form)
+                                  (simplify-forms (forms form) last-value-needed))
+                                 (last-value-needed
+                                  (push (ast `(quote nil) form) result))))
+                          ((or last-value-needed
+                               (not (pure-p form)))
+                           (push form result))
+                          (t
+                           (change-made))))))
+      (simplify-forms forms t))
+    (nreverse result)))
 
 (defmethod simp-form ((form ast-progn))
   (let ((new-forms (simp-progn-body (forms form))))
