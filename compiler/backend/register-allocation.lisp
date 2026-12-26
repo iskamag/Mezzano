@@ -513,57 +513,60 @@
                                        (ir::instruction-outputs inst)))))
          (spilled-vregs (remove-if-not (lambda (vreg)
                                          (spilledp allocator vreg instruction-index))
-                                       vregs))
-         (used-pregs (gethash inst (allocator-instruction-clobbers allocator)))
-         ;; Allocations only matter for the specific instruction.
-         ;; Don't update the normal free-registers list.
-         (available-regs (set-difference (remove-if (lambda (preg)
-                                                      (member preg used-pregs))
-                                                    (allocator-free-registers allocator))
-                                         avoid-registers)))
-    (unless ir::*shut-up*
-      (format t "Instants ~:S ~:S ~:S ~:S~%"
-              (remove-if-not (lambda (r)
-                               (typep r 'ir:virtual-register))
-                             (ir::instruction-inputs inst))
-              (remove-if-not (lambda (r)
-                               (typep r 'ir:virtual-register))
-                             (ir::instruction-outputs inst))
-              spilled-vregs available-regs))
-    (dolist (vreg spilled-vregs)
-      (let* ((valid-pregs (valid-physical-registers-for-kind (ir:virtual-register-kind vreg)
-                                                             (allocator-architecture allocator)))
-             (truely-available-regs (intersection available-regs valid-pregs)))
-        (cond ((allow-memory-operand-p inst vreg (allocator-architecture allocator))
-               ;; Do nothing.
-               (setf (gethash (cons instruction-index vreg) (allocator-instantaneous-allocations allocator)) :memory))
-              ((endp truely-available-regs)
-               ;; Look for some register to spill.
-               ;; Select the longest-lived non-conflicting range to spill.
-               (let ((spill (first (last (remove-if (lambda (spill-interval)
-                                                      (or
-                                                       ;; Don't spill any vregs used by this instruction.
-                                                       (member (live-range-vreg spill-interval) vregs)
-                                                       ;; Or any pregs.
-                                                       (member (gethash spill-interval (allocator-range-allocations allocator))
-                                                               used-pregs)
-                                                       ;; Or anything that's not valid for this kind.
-                                                       (not (member (gethash spill-interval (allocator-range-allocations allocator))
-                                                                    valid-pregs))))
-                                                    (allocator-active-ranges allocator))))))
-                 (assert spill ()
-                         "Internal error: Ran out of registers when allocating instant ~S for instruction ~S."
-                         vreg inst)
-                 (let ((reg (gethash spill (allocator-range-allocations allocator))))
-                   (setf (gethash (cons instruction-index vreg) (allocator-instantaneous-allocations allocator)) reg)
-                   (push reg (allocator-free-registers allocator))
-                   (mark-interval-spilled allocator spill))))
-              (t
-               (let ((reg (pop truely-available-regs)))
-                 (setf (gethash (cons instruction-index vreg) (allocator-instantaneous-allocations allocator)) reg)
-                 (setf available-regs (remove reg available-regs))))))
+                                       vregs)))
+    (when (endp spilled-vregs)
+      ;; Don't do further work if there weren't spills.
+      (return-from allocate-instants))
+    (let* ((used-pregs (gethash inst (allocator-instruction-clobbers allocator)))
+           ;; Allocations only matter for the specific instruction.
+           ;; Don't update the normal free-registers list.
+           (available-regs (set-difference (remove-if (lambda (preg)
+                                                        (member preg used-pregs))
+                                                      (allocator-free-registers allocator))
+                                           avoid-registers)))
       (unless ir::*shut-up*
-        (format t "Pick ~S for ~S~%" (gethash (cons instruction-index vreg) (allocator-instantaneous-allocations allocator)) vreg)))))
+        (format t "Instants ~:S ~:S ~:S ~:S~%"
+                (remove-if-not (lambda (r)
+                                 (typep r 'ir:virtual-register))
+                               (ir::instruction-inputs inst))
+                (remove-if-not (lambda (r)
+                                 (typep r 'ir:virtual-register))
+                               (ir::instruction-outputs inst))
+                spilled-vregs available-regs))
+      (dolist (vreg spilled-vregs)
+        (let* ((valid-pregs (valid-physical-registers-for-kind (ir:virtual-register-kind vreg)
+                                                               (allocator-architecture allocator)))
+               (truely-available-regs (intersection available-regs valid-pregs)))
+          (cond ((allow-memory-operand-p inst vreg (allocator-architecture allocator))
+                 ;; Do nothing.
+                 (setf (gethash (cons instruction-index vreg) (allocator-instantaneous-allocations allocator)) :memory))
+                ((endp truely-available-regs)
+                 ;; Look for some register to spill.
+                 ;; Select the longest-lived non-conflicting range to spill.
+                 (let ((spill (first (last (remove-if (lambda (spill-interval)
+                                                        (or
+                                                         ;; Don't spill any vregs used by this instruction.
+                                                         (member (live-range-vreg spill-interval) vregs)
+                                                         ;; Or any pregs.
+                                                         (member (gethash spill-interval (allocator-range-allocations allocator))
+                                                                 used-pregs)
+                                                         ;; Or anything that's not valid for this kind.
+                                                         (not (member (gethash spill-interval (allocator-range-allocations allocator))
+                                                                      valid-pregs))))
+                                                      (allocator-active-ranges allocator))))))
+                   (assert spill ()
+                           "Internal error: Ran out of registers when allocating instant ~S for instruction ~S."
+                           vreg inst)
+                   (let ((reg (gethash spill (allocator-range-allocations allocator))))
+                     (setf (gethash (cons instruction-index vreg) (allocator-instantaneous-allocations allocator)) reg)
+                     (push reg (allocator-free-registers allocator))
+                     (mark-interval-spilled allocator spill))))
+                (t
+                 (let ((reg (pop truely-available-regs)))
+                   (setf (gethash (cons instruction-index vreg) (allocator-instantaneous-allocations allocator)) reg)
+                   (setf available-regs (remove reg available-regs))))))
+        (unless ir::*shut-up*
+          (format t "Pick ~S for ~S~%" (gethash (cons instruction-index vreg) (allocator-instantaneous-allocations allocator)) vreg))))))
 
 (defun deactivate-interval (allocator interval)
   (setf (allocator-active-ranges allocator) (remove interval
