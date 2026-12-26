@@ -1,6 +1,6 @@
 ;;;; AST objects.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defclass ast-node ()
   ((%optimize-qualities :initarg :optimize :accessor ast-optimize)
@@ -16,8 +16,8 @@
                      (getf (ast-optimize instance) quality 0))))
     (setf (ast-inline-declarations instance) (ast-inline-declarations inherit)))
   (when environment
-    (setf (ast-optimize instance) (optimize-qualities-in-environment environment))
-    (setf (ast-inline-declarations instance) (inline-qualities-in-environment environment))))
+    (setf (ast-optimize instance) (c::optimize-qualities-in-environment environment))
+    (setf (ast-inline-declarations instance) (c::inline-qualities-in-environment environment))))
 
 (defclass lambda-information (ast-node)
   ((%name :initarg :name :accessor lambda-information-name)

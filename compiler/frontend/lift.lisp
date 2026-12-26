@@ -2,7 +2,7 @@
 ;;;;
 ;;;; Conversion of calls to known lambdas to LET AST nodes.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defun lambda-lift (lambda architecture)
   (declare (ignore architecture))
@@ -319,7 +319,7 @@
 
 (defmethod ll-form ((form ast-call))
   (ll-implicit-progn (arguments form))
-  (if *should-inline-functions*
+  (if c::*should-inline-functions*
       (or (and (eql (name form) 'mezzano.runtime::%funcall)
                (lambda-information-p (first (arguments form)))
                (lift-lambda (first (arguments form)) (rest (arguments form))))

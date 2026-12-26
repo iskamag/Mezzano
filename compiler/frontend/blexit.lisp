@@ -4,7 +4,7 @@
 ;;;; When a return-from is reached whose target is active, it can be
 ;;;; reduced down to just the value.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defgeneric blexit-1 (form live-block-list))
 

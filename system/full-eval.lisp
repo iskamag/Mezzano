@@ -3,6 +3,7 @@
 (defpackage :mezzano.full-eval
   (:export #:eval-in-lexenv)
   (:local-nicknames (:c :mezzano.compiler)
+                    (:fe :mezzano.compiler.frontend)
                     (:sys.int :mezzano.internals))
   (:use :cl))
 
@@ -253,8 +254,8 @@
 
 (defun make-variable (name declares)
   (if (or (sys.int::variable-information name)
-          (c::declared-as-p 'special name declares))
-      (make-instance 'c::special-variable :name name)
+          (fe::declared-as-p 'special name declares))
+      (make-instance 'fe:special-variable :name name)
       (make-instance 'lexical-variable
                      :name name)))
 
@@ -276,7 +277,7 @@
            (special-values '()))
       (loop for (name var init-value) in names-and-values do
            (etypecase var
-             (c::special-variable
+             (fe:special-variable
               (push name special-variables)
               (push init-value special-values))
              (lexical-variable
@@ -294,10 +295,14 @@
                      (let ((value (eval-in-lexenv init-form env)))
                        (ecase (sys.int::symbol-mode name)
                          ((nil :symbol-macro)
-                          (cond ((c::declared-as-p 'special name declares)
+                          (cond ((fe::declared-as-p 'special name declares)
                                  (progv (list name) (list value)
                                    (bind-one (rest bindings)
-                                             (c::extend-environment env :variables (list (list name (make-instance 'c::special-variable :name name)))))))
+                                             (c::extend-environment
+                                              env
+                                              :variables (list (list name (make-instance
+                                                                           'fe:special-variable
+                                                                           :name name)))))))
                                 (t
                                  (let ((var (make-instance 'lexical-variable :name name :value value)))
                                    (bind-one (rest bindings)
@@ -305,7 +310,11 @@
                          (:special
                           (progv (list name) (list value)
                             (bind-one (rest bindings)
-                                      (c::extend-environment env :variables (list (list name (make-instance 'c::special-variable :name name)))))))
+                                      (c::extend-environment
+                                       env
+                                       :variables (list (list name (make-instance
+                                                                    'fe:special-variable
+                                                                    :name name)))))))
                          (:constant (error "Cannot bind over constant ~S." name)))))
                    (eval-progn-body body (c::extend-environment env :declarations declares)))))
       (bind-one bindings env))))
@@ -333,7 +342,7 @@
     (flet ((set-one (symbol value)
              (let ((var (find-variable symbol env)))
                (etypecase var
-                 (c::special-variable
+                 (fe:special-variable
                   (setf (symbol-value symbol) (eval-in-lexenv value env)))
                  (c::symbol-macro
                   (eval-in-lexenv `(setf ,symbol ,value) env))
@@ -427,7 +436,7 @@
   "3.1.2.1.1  Symbols as forms"
   (let ((var (find-variable form env)))
     (etypecase var
-      (c::special-variable
+      (fe:special-variable
        (restart-case (symbol-value form)
          (use-value (v)
            :interactive (lambda ()

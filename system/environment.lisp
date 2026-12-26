@@ -574,15 +574,15 @@ second element."
                                  ,(mezzano.compiler.backend.arm64::builtin-lambda-list builtin)
                                ,(mezzano.compiler.backend.arm64::builtin-result-list builtin))
                             (mezzano.compiler.backend.arm64::builtin-generator builtin))))
-               (let ((xforms (gethash name mezzano.compiler::*transforms*)))
+               (let ((xforms (gethash name mezzano.compiler.frontend::*transforms*)))
                  (when xforms
                    (dolist (xform xforms)
-                     (frob-fn `(mezzano.compiler::define-transform ,name
+                     (frob-fn `(mezzano.compiler.frontend::define-transform ,name
                                    ,(mapcar #'list
-                                            (mezzano.compiler::transform-lambda-list xform)
-                                            (mezzano.compiler::transform-argument-types xform))
-                                   ,(mezzano.compiler::transform-result-type xform))
-                              (mezzano.compiler::transform-body xform)))))))
+                                            (mezzano.compiler.frontend::transform-lambda-list xform)
+                                            (mezzano.compiler.frontend::transform-argument-types xform))
+                                   ,(mezzano.compiler.frontend::transform-result-type xform))
+                              (mezzano.compiler.frontend::transform-body xform)))))))
       (frob-name name)
       (frob-name `(setf ,name))
       (frob-name `(cas ,name)))

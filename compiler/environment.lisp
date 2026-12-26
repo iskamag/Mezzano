@@ -67,7 +67,9 @@
                                                   for (what . names) in declarations
                                                   when (eql what 'special)
                                                   append (mapcar (lambda (x)
-                                                                   (list x (make-instance 'special-variable :name x)))
+                                                                   (list x (make-instance
+                                                                            'mezzano.compiler.frontend:special-variable
+                                                                            :name x)))
                                                                  (remove-if (lambda (x) (member x variables :key #'first))
                                                                             names)))
                                                (slot-value environment '%variables)))
@@ -104,15 +106,15 @@
                       (actual-var (or (and new-var (second new-var))
                                       (lookup-variable-in-environment name environment)))
                       (real-type (etypecase actual-var
-                                   ((or lexical-variable
+                                   ((or mezzano.compiler.frontend:lexical-variable
                                         symbol-macro)
                                     (if new-var
                                         type
-                                        (merge-the-types
+                                        (mezzano.compiler.frontend::merge-the-types
                                          (lookup-variable-declared-type-in-environment name environment)
                                          type)))
-                                   (special-variable
-                                    (merge-the-types
+                                   (mezzano.compiler.frontend:special-variable
+                                    (mezzano.compiler.frontend::merge-the-types
                                      (mezzano.runtime::symbol-type name)
                                      type)))))
                  (let ((existing (assoc name new-decls :key #'name)))
@@ -121,9 +123,9 @@
                            :format-control "Multiple type declarations at same scope for ~S."
                            :format-arguments (list name))
                      ;; Merge the two types together.
-                     (unless (compiler-type-equal-p real-type (second existing))
+                     (unless (mezzano.compiler.frontend::compiler-type-equal-p real-type (second existing))
                        (setf (second existing)
-                             (merge-the-types (second existing) real-type)))))
+                             (mezzano.compiler.frontend::merge-the-types (second existing) real-type)))))
                  (push (list actual-var real-type) new-decls))))
         (loop
            for (what type . names) in declarations
@@ -131,11 +133,11 @@
            do (loop for name in names do (add-decl name type)))
         (loop
            for (what . names) in declarations
-           when (non-type-type-declaration-p what)
+           when (mezzano.compiler.frontend::non-type-type-declaration-p what)
            do (loop for name in names do (add-decl name what)))
         (loop
            for (name var) in variables
-           when (and (typep var 'lexical-variable)
+           when (and (typep var 'mezzano.compiler.frontend:lexical-variable)
                      (not (assoc var new-decls)))
            do (push (list var 't) new-decls))
         (loop

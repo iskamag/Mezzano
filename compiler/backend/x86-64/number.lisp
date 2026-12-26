@@ -467,7 +467,7 @@
                                        :outputs '(:rdx)))
                   (emit (make-instance 'x86-instruction
                                        :opcode 'lap:and64
-                                       :operands `(:rdx ,(c::fixnum-to-raw -1))
+                                       :operands `(:rdx ,(ir::fixnum-to-raw -1))
                                        :inputs '(:rdx)
                                        :outputs '(:rdx)))
                   (emit (make-instance 'ir:move-instruction
@@ -489,7 +489,7 @@
                                          :opcode 'lap:and64
                                          :result temp2
                                          :lhs temp1
-                                         :rhs (c::fixnum-to-raw -1)))
+                                         :rhs (ir::fixnum-to-raw -1)))
                   (emit (make-instance 'ir:move-instruction
                                        :destination result
                                        :source temp2)))))))
@@ -510,7 +510,7 @@
            ;; x86 masks the shift count to 6 bits, test if all the bits were shifted out.
            (emit (make-instance 'x86-instruction
                                 :opcode 'lap:cmp64
-                                :operands (list count (c::fixnum-to-raw 64))
+                                :operands (list count (ir::fixnum-to-raw 64))
                                 :inputs (list count)
                                 :outputs (list)))
            (emit (make-instance 'x86-branch-instruction
@@ -535,7 +535,7 @@
                                 :opcode 'lap:and64
                                 :result temp2
                                 :lhs temp1
-                                :rhs (c::fixnum-to-raw -1)))
+                                :rhs (ir::fixnum-to-raw -1)))
            ;; Done
            (emit (make-instance 'ir:jump-instruction
                                 :target done
@@ -551,7 +551,7 @@
                                 :outputs '(:rdx)))
            (emit (make-instance 'x86-instruction
                                 :opcode 'lap:and64
-                                :operands `(:rdx ,(c::fixnum-to-raw -1))
+                                :operands `(:rdx ,(ir::fixnum-to-raw -1))
                                 :inputs '(:rdx)
                                 :outputs '(:rdx)))
            (emit (make-instance 'ir:move-instruction

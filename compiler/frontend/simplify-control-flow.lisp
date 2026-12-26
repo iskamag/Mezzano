@@ -1,6 +1,6 @@
 ;;;; Simplify complicated control flow in TAGBODY forms.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defvar *tagbody-statement-stack* '())
 

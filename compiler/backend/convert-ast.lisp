@@ -12,7 +12,7 @@
     (append-instruction *backend-function* i)))
 
 (defun convert (lambda)
-  (mezzano.compiler::detect-uses lambda)
+  (mezzano.compiler.frontend::detect-uses lambda)
   (codegen-lambda lambda))
 
 (defun codegen-lambda (lambda)
@@ -95,7 +95,7 @@
       (let ((env-arg (lambda-information-environment-arg lambda)))
         (when env-arg
           (let ((env-reg closure-reg))
-            (when (not (getf (lambda-information-plist lambda) 'mezzano.compiler::unwind-protect-cleanup))
+            (when (not (getf (lambda-information-plist lambda) 'mezzano.compiler.frontend::unwind-protect-cleanup))
               ;; Read environment pointer from closure object.
               (let* ((real-env-reg (make-instance 'virtual-register :name :environment))
                      (index (make-instance 'virtual-register)))

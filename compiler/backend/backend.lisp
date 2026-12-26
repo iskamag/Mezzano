@@ -224,7 +224,7 @@
     (print-function backend-function))
   (deconstruct-ssa backend-function)
   (lower-local-variables backend-function)
-  (when (= (mezzano.compiler::optimize-quality (ast backend-function) 'debug) 0)
+  (when (= (mezzano.compiler.frontend::optimize-quality (ast backend-function) 'debug) 0)
     (remove-debug-variable-instructions backend-function))
   (perform-target-lowering-post-ssa backend-function target)
   (mezzano.compiler.backend.register-allocator::canonicalize-call-operands backend-function target)
@@ -279,3 +279,17 @@
   (multiple-value-bind (debug-map spill-locations stack-layout)
       (mezzano.compiler.backend.register-allocator::allocate-registers backend-function target)
     (compile-backend-function-2 backend-function debug-map spill-locations stack-layout target)))
+
+(defun fixnum-to-raw (integer)
+  (check-type integer (signed-byte 63))
+  (ash integer sys.int::+n-fixnum-bits+))
+
+(defun character-to-raw (character)
+  (check-type character character)
+  (logior (ash (char-int character)
+               (+ (byte-position sys.int::+immediate-tag+)
+                  (byte-size sys.int::+immediate-tag+)))
+          (dpb sys.int::+immediate-tag-character+
+               sys.int::+immediate-tag+
+               0)
+          sys.int::+tag-immediate+))

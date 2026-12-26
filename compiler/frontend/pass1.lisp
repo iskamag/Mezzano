@@ -1,12 +1,12 @@
 ;;;; Conversion of Common Lisp forms to AST nodes.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defun parse-lambda (lambda)
   "Parse a lambda expression, extracting the body, lambda-list, declare expressions, any name declared with lambda-name and a docstring."
   (when (or (not (eq (first lambda) 'lambda))
             (not (rest lambda)))
-    (error-program-error "Lambda expression does not begin with LAMBDA."))
+    (c::error-program-error "Lambda expression does not begin with LAMBDA."))
   (do ((lambda-list (second lambda))
        (declares '())
        (name nil)
@@ -61,7 +61,7 @@
     (when (not (and (symbolp (first decl))
                     (or (sys.int::known-declaration-p (first decl))
                         (member (first decl) '(dynamic-extent sys.int::lambda-name
-                                               ignore ignorable closure-allocation
+                                               ignore ignorable c::closure-allocation
                                                sys.int::suppress-ssp-checking)))))
       (warn 'sys.int::simple-style-warning
             :format-control "Unknown declaration ~S."
@@ -96,7 +96,7 @@
     (check-known-declarations declares)
     (multiple-value-bind (required optional rest enable-keys keys allow-other-keys aux closure-arg count-arg)
         (sys.int::parse-ordinary-lambda-list lambda-list)
-      (let* ((optimize-env (extend-environment env :declarations declares))
+      (let* ((optimize-env (c::extend-environment env :declarations declares))
              (info (make-instance 'lambda-information
                                   :name (or name
                                             `(lambda :in ,(or (and (boundp '*current-lambda*)
@@ -116,7 +116,7 @@
         (labels ((add-var (name)
                    (let ((var (make-variable name declares)))
                      (check-variable-bindable var)
-                     (setf env (extend-environment env :variables (list (list name var))))
+                     (setf env (c::extend-environment env :variables (list (list name var))))
                      var)))
           (setf (lambda-information-required-args info) (mapcar #'add-var required))
           (setf (lambda-information-optional-args info)
@@ -149,11 +149,11 @@
           (when count-arg
             (setf (lambda-information-count-arg info) (add-var count-arg))))
         ;; Add declarations to the environment.
-        (let* ((env (extend-environment env
-                                        :variables (mapcar (lambda (x)
-                                                             (list x (make-instance 'special-variable :name x)))
-                                                           (pick-variables 'special declares))
-                                        :declarations declares))
+        (let* ((env (c::extend-environment env
+                                           :variables (mapcar (lambda (x)
+                                                                (list x (make-instance 'special-variable :name x)))
+                                                              (pick-variables 'special declares))
+                                           :declarations declares))
                ;; Process lambda body.
                (body-ast (pass1-wrap-body-with-type-declarations
                           (pass1-form `(progn ,@body) env)
@@ -190,11 +190,11 @@
 
 (defun find-variable (symbol env &optional allow-symbol-macros)
   "Find SYMBOL in ENV, returning a SPECIAL-VARIABLE if it's special or if it's not found."
-  (let ((var (lookup-variable-in-environment symbol env)))
-    (cond ((typep var 'symbol-macro)
+  (let ((var (c::lookup-variable-in-environment symbol env)))
+    (cond ((typep var 'c::symbol-macro)
            (when (not allow-symbol-macros)
-             (error-program-error "Symbol-macro not allowed here."))
-           (list symbol (symbol-macro-expansion var)))
+             (c::error-program-error "Symbol-macro not allowed here."))
+           (list symbol (c::symbol-macro-expansion var)))
           (t
            (when (and (typep var 'special-variable)
                       (special-variable-implicitly-declared var))
@@ -205,8 +205,8 @@
 
 (defun find-function (name env)
   "Find the function named by NAME in ENV, returning NAME if not found."
-  (let ((result (lookup-function-in-environment name env)))
-    (cond ((typep result 'top-level-function)
+  (let ((result (c::lookup-function-in-environment name env)))
+    (cond ((typep result 'c::top-level-function)
            name)
           (t
            result))))
@@ -229,7 +229,7 @@
                             (member (first name) '(setf sys.int::cas))))
                (compiler-macro-function name env))))
     (when (and fn
-               (not (eql (inline-info-in-environment name env) 'notinline)))
+               (not (eql (c::inline-info-in-environment name env) 'notinline)))
       (let ((expansion (handler-case (funcall *macroexpand-hook* fn form env)
                          (error (c)
                            (warn "Caught error ~A during compiler-macro expansion of ~S" c form)
@@ -262,7 +262,7 @@
 
 (defun pass1-variable (form env)
   (let* ((converted (pass1-variable-inner form env))
-         (declared-type (lookup-variable-declared-type-in-environment form env)))
+         (declared-type (c::lookup-variable-declared-type-in-environment form env)))
     (if (eql declared-type 't)
         converted
         (make-instance 'ast-the
@@ -277,7 +277,7 @@
      (multiple-value-bind (expansion expandedp)
          (macroexpand-1 form env)
        (if expandedp
-           (pass1-form (let ((declared-type (lookup-variable-declared-type-in-environment form env)))
+           (pass1-form (let ((declared-type (c::lookup-variable-declared-type-in-environment form env)))
                          (if (eql declared-type 't)
                              expansion
                              `(the ,declared-type ,expansion)))
@@ -363,8 +363,8 @@
                                :environment env
                                :name name
                                :definition-point *current-lambda*))
-           (env (extend-environment env
-                                    :blocks (list (list name var)))))
+           (env (c::extend-environment env
+                                       :blocks (list (list name var)))))
       (make-instance 'ast-block
                      :environment env
                      :info var
@@ -428,10 +428,10 @@
         (sys.int::parse-declares forms)
       (check-known-declarations declares)
       (let ((bindings '())
-            (env (extend-environment env
-                                     :declarations (remove-if-not (lambda (x) (eql x 'optimize))
-                                                                  declares
-                                                                  :key #'first))))
+            (env (c::extend-environment env
+                                        :declarations (remove-if-not (lambda (x) (eql x 'optimize))
+                                                                     declares
+                                                                     :key #'first))))
         (make-instance 'ast-let
                        :environment env
                        :bindings (mapcar (lambda (x)
@@ -445,9 +445,9 @@
                                                  (setf (getf (lambda-information-plist lambda) 'notinline) t))
                                                (list var lambda))))
                                          functions)
-                       :body (let ((env (extend-environment env
-                                                            :functions bindings
-                                                            :declarations declares)))
+                       :body (let ((env (c::extend-environment env
+                                                               :functions bindings
+                                                               :declarations declares)))
                                (pass1-wrap-body-with-type-declarations
                                 (pass1-form `(progn ,@body) env)
                                 env declares '())))))))
@@ -471,8 +471,8 @@
 (defun pass1-go (form env)
   (destructuring-bind (tag-name) (cdr form)
     (check-type tag-name (or symbol integer))
-    (let ((tag (or (lookup-go-tag-in-environment tag-name env)
-                   (error-program-error "GO refers to unknown tag ~S." tag-name))))
+    (let ((tag (or (c::lookup-go-tag-in-environment tag-name env)
+                   (c::error-program-error "GO refers to unknown tag ~S." tag-name))))
       (incf (go-tag-use-count tag))
       (pushnew *current-lambda* (go-tag-used-in tag))
       (make-instance 'ast-go
@@ -497,13 +497,13 @@
       (let* ((raw-bindings (mapcar (lambda (x)
                                      (multiple-value-list (frob-flet-function x)))
                                    functions))
-             (env (extend-environment env
-                                      :functions (mapcar (lambda (x)
-                                                           (list (first x) (second x)))
-                                                         raw-bindings)
-                                      :declarations (remove-if-not (lambda (x) (eql x 'optimize))
-                                                                   declares
-                                                                   :key #'first))))
+             (env (c::extend-environment env
+                                         :functions (mapcar (lambda (x)
+                                                              (list (first x) (second x)))
+                                                            raw-bindings)
+                                         :declarations (remove-if-not (lambda (x) (eql x 'optimize))
+                                                                      declares
+                                                                      :key #'first))))
          (make-instance 'ast-let
                         :environment env
                         :bindings (mapcar (lambda (x)
@@ -514,7 +514,7 @@
                                                 (setf (getf (lambda-information-plist lambda) 'notinline) t))
                                               (list (second x) lambda)))
                                           raw-bindings)
-                        :body (let ((env (extend-environment env :declarations declares)))
+                        :body (let ((env (c::extend-environment env :declarations declares)))
                                 (pass1-wrap-body-with-type-declarations
                                  (pass1-form `(progn ,@body) env)
                                  env declares '())))))))
@@ -523,7 +523,7 @@
   (when (and (typep var 'special-variable)
              (not (member (sys.int::symbol-mode (name var))
                           '(nil :special))))
-    (error-program-error "Attemting to bind ~S variable ~S." (sys.int::symbol-mode (name var)) (name var))))
+    (c::error-program-error "Attemting to bind ~S variable ~S." (sys.int::symbol-mode (name var)) (name var))))
 
 (defun filter-let-type-declarations (declares names)
   (let ((result '()))
@@ -541,12 +541,12 @@
         (sys.int::parse-declares forms)
       (check-known-declarations declares)
       (let* ((names (loop for binding in bindings collect (parse-let-binding binding)))
-             (env (extend-environment env
-                                      :declarations (append
-                                                     (remove-if-not (lambda (x) (eql x 'optimize))
-                                                                    declares
-                                                                    :key #'first)
-                                                     (filter-let-type-declarations declares names))))
+             (env (c::extend-environment env
+                                         :declarations (append
+                                                        (remove-if-not (lambda (x) (eql x 'optimize))
+                                                                       declares
+                                                                       :key #'first)
+                                                        (filter-let-type-declarations declares names))))
              (variables (mapcar (lambda (binding)
                                   (multiple-value-bind (name init-form)
                                       (parse-let-binding binding)
@@ -562,11 +562,11 @@
                                                       (wrap-type-check (third b)
                                                                        (pass1-form (wrap-initform-with-the (second b) (third b) declares) env))))
                                               variables)
-                            :body (let ((env (extend-environment env
-                                                                 :variables (mapcar (lambda (b)
-                                                                                      (list (first b) (third b)))
-                                                                                    variables)
-                                                                 :declarations declares)))
+                            :body (let ((env (c::extend-environment env
+                                                                    :variables (mapcar (lambda (b)
+                                                                                         (list (first b) (third b)))
+                                                                                       variables)
+                                                                    :declarations declares)))
                                     (pass1-wrap-body-with-type-declarations
                                      (pass1-form `(progn ,@body) env)
                                      env declares names)))
@@ -613,10 +613,10 @@
     (multiple-value-bind (body declares)
         (sys.int::parse-declares forms)
       (check-known-declarations declares)
-      (let* ((env (extend-environment env
-                                      :declarations (remove-if-not (lambda (x) (eql x 'optimize))
-                                                                   declares
-                                                                   :key #'first)))
+      (let* ((env (c::extend-environment env
+                                         :declarations (remove-if-not (lambda (x) (eql x 'optimize))
+                                                                      declares
+                                                                      :key #'first)))
              (result (make-instance 'ast-let
                                     :environment env
                                     :bindings '()
@@ -637,11 +637,11 @@
                                                 :bindings (list (list var (wrap-type-check var (pass1-form (wrap-initform-with-the init-form var declares) env))))
                                                 :body (make-instance 'ast-quote :value 'nil))
                     inner (body inner)
-                    env (extend-environment env
-                                            :variables (list (list name var))
-                                            :declarations (fake-type-declarations-for declares name)))
+                    env (c::extend-environment env
+                                               :variables (list (list name var))
+                                               :declarations (fake-type-declarations-for declares name)))
               (push var vars))))
-        (setf (body inner) (let ((env (extend-environment env :declarations declares)))
+        (setf (body inner) (let ((env (c::extend-environment env :declarations declares)))
                              (pass1-wrap-body-with-type-declarations
                               (pass1-form `(progn ,@body) env)
                               env declares var-names)))
@@ -653,7 +653,7 @@
 (defun pass1-load-time-value (form env)
   (declare (ignore env))
   (destructuring-bind (form &optional read-only-p) (cdr form)
-    (pass1-form (funcall *load-time-value-hook* form read-only-p) '())))
+    (pass1-form (funcall c::*load-time-value-hook* form read-only-p) '())))
 
 ;; As soon as a scope with a type declaration is entered, it is as though
 ;; ```(the typespec var)``` is executed. So do that.
@@ -686,7 +686,7 @@
   (multiple-value-bind (body declares)
       (sys.int::parse-declares forms)
     (check-known-declarations declares)
-    (let ((env (extend-environment env :declarations declares)))
+    (let ((env (c::extend-environment env :declarations declares)))
       (pass1-wrap-body-with-type-declarations
        (pass1-form `(progn ,@body) env)
        env
@@ -715,14 +715,14 @@
                     (destructuring-bind ,lambda-list (cdr ,whole)
                       (declare ,@declares)
                       (block ,name ,@body)))
-                 (environment-macro-definitions-only lexenv))))))))
+                 (c::environment-macro-definitions-only lexenv))))))))
 
 (defun pass1-macrolet (form env)
   (destructuring-bind (definitions &body body) (cdr form)
     (let* ((macro-functions (loop
                                for def in definitions
                                collect (hack-macrolet-definition def env)))
-           (env (extend-environment env :functions macro-functions)))
+           (env (c::extend-environment env :functions macro-functions)))
       (pass1-locally-body body env))))
 
 (defun pass1-multiple-value-call (form env)
@@ -777,8 +777,8 @@
 (defun pass1-return-from (form env)
   (destructuring-bind (name &optional result) (cdr form)
     (check-type name symbol)
-    (let ((tag (or (lookup-block-in-environment name env)
-                   (error-program-error "RETURN-FROM refers to unknown block ~S." name))))
+    (let ((tag (or (c::lookup-block-in-environment name env)
+                   (c::error-program-error "RETURN-FROM refers to unknown block ~S." name))))
       (incf (lexical-variable-use-count tag))
       (pushnew *current-lambda* (lexical-variable-used-in tag))
       (make-instance 'ast-return-from
@@ -805,10 +805,10 @@
                                :environment env
                                :forms (nreverse forms)))))
     (when (null (cdr i))
-      (error-program-error "Odd number of arguments to SETQ."))
+      (c::error-program-error "Odd number of arguments to SETQ."))
     (let* ((var (find-variable (first i) env t))
            (val (second i))
-           (declared-type (lookup-variable-declared-type-in-environment (first i) env))
+           (declared-type (c::lookup-variable-declared-type-in-environment (first i) env))
            (wrapped-value (if (eql declared-type 't)
                               val
                               `(the ,declared-type ,val))))
@@ -850,18 +850,18 @@
                       for (name expansion) in definitions
                       do
                         (when (declared-as-p 'special name declares)
-                          (error-program-error "Symbol macro ~S declared special." name))
+                          (c::error-program-error "Symbol macro ~S declared special." name))
                         (when (eql (sys.int::variable-information name) :special)
-                          (error-program-error "Attempt to bind special variable ~S as a symbol-macro." name))
+                          (c::error-program-error "Attempt to bind special variable ~S as a symbol-macro." name))
                         (when (eql (sys.int::variable-information name) :constant)
-                          (error-program-error "Attempt to bind constant ~S as a symbol-macro." name))
+                          (c::error-program-error "Attempt to bind constant ~S as a symbol-macro." name))
                       collect (list name
-                                    (make-instance 'symbol-macro
+                                    (make-instance 'c::symbol-macro
                                                    :name name
                                                    :expansion expansion))))
-             (env (extend-environment env
-                                      :variables defs
-                                      :declarations declares)))
+             (env (c::extend-environment env
+                                         :variables defs
+                                         :declarations declares)))
         (pass1-wrap-body-with-type-declarations
          (pass1-form `(progn ,@body) env)
          env declares (mapcar #'first definitions))))))
@@ -906,11 +906,11 @@
                                                        :tagbody tb)))
                                (push tag (tagbody-information-go-tags tb))
                                tag)))
-         (env (extend-environment env
-                                  :go-tags (loop
-                                              for (name form) in parsed-body
-                                              for go-tag in go-tags
-                                              collect (list name go-tag)))))
+         (env (c::extend-environment env
+                                     :go-tags (loop
+                                                 for (name form) in parsed-body
+                                                 for go-tag in go-tags
+                                                 collect (list name go-tag)))))
     (make-instance 'ast-tagbody
                    :environment env
                    :info tb

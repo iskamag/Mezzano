@@ -1,6 +1,6 @@
 ;;;; Function inlining.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defun inline-functions (lambda architecture)
   (il-form lambda architecture))
@@ -91,13 +91,13 @@
 
 (defun expand-inline-function (form name arg-list architecture)
   (multiple-value-bind (inlinep expansion inline-cache-p)
-      (function-inline-info name)
+      (c::function-inline-info name)
     (or (when (and (or inlinep
                        (eql (second (assoc name (ast-inline-declarations form) :test #'equal)) 'inline))
                    (not (eql (second (assoc name (ast-inline-declarations form) :test #'equal)) 'notinline))
                    (not (match-transform form 't architecture)))
           (flet ((make-inline-environment ()
-                   (extend-environment
+                   (c::extend-environment
                     nil
                     :declarations `((optimize ,@(loop for (quality value) on (ast-optimize form) by #'cddr
                                                       collect (list quality value)))

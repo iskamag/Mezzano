@@ -2,7 +2,7 @@
 ;;;; Either no value (for effect, not 0 values), one value or
 ;;;; mulitple (including 0) values.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defvar *rename-list*)
 

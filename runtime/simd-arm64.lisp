@@ -151,20 +151,20 @@
     (declare (ignorable result-names))
     `(progn
        ,@(loop for permuted-value-types in (generate-permutation-list value-types)
-               collect `(c::define-transform ,name (,@(loop for (ty) in permuted-value-types
-                                                            for name in value-names
-                                                            collect `(,name ,(immediate-actual-type ty shiftp))))
+               collect `(fe::define-transform ,name (,@(loop for (ty) in permuted-value-types
+                                                             for name in value-names
+                                                             collect `(,name ,(immediate-actual-type ty shiftp))))
                             ((:optimize (= safety 0) (= speed 3)))
                           `(the ,',(if (rest result-types)
                                        `(values ,@result-types)
                                        (first result-types))
-                                (c::call ,',internal-name
-                                         ,,@(loop for name in value-names
-                                                  for (nil promotor vector-type) in permuted-value-types
-                                                  collect (if promotor
-                                                              ``(the ,',vector-type
-                                                                     (c::call ,',promotor ,,name))
-                                                              name))))))))
+                                (fe::call ,',internal-name
+                                          ,,@(loop for name in value-names
+                                                   for (nil promotor vector-type) in permuted-value-types
+                                                   collect (if promotor
+                                                               ``(the ,',vector-type
+                                                                      (fe::call ,',promotor ,,name))
+                                                               name))))))))
   (defun immediatep (type)
     (member type '(imm1 imm2 imm3 imm4 imm5 imm6 imm7 imm8)))
   (defun immediate-max (type)
@@ -224,8 +224,8 @@
            result-types value-types
            result-names value-names
            shiftp)
-         (c::mark-as-constant-foldable ',name)
-         (c::mark-as-constant-foldable ',internal-name)
+         (fe::mark-as-constant-foldable ',name)
+         (fe::mark-as-constant-foldable ',internal-name)
          (c.a64::define-builtin ,internal-name (,(loop for boxed-name in boxed-values
                                                        for name in value-names
                                                        for ty in value-types
@@ -289,22 +289,22 @@
        (eval-when (:compile-toplevel :load-toplevel :execute)
          ,@(loop for permute in (generate-permutation-list (loop repeat count collect vector-type))
                collect
-                 `(c::define-transform ,row-major-aref (,@(loop for value in values
-                                                                for (ty) in permute
-                                                                collect `(,value ,ty))
-                                                        (vector (simple-array ,scalar-type (*)) array-type)
-                                                        (index fixnum index-type))
+                 `(fe::define-transform ,row-major-aref (,@(loop for value in values
+                                                                 for (ty) in permute
+                                                                 collect `(,value ,ty))
+                                                         (vector (simple-array ,scalar-type (*)) array-type)
+                                                         (index fixnum index-type))
                       ((:optimize (= safety 0) (= speed 3)))
                     `(the ,',(if (eql count 1)
                                  vector-type
                                  `(values ,@(loop repeat count collect vector-type)))
                           (progn
-                            ,(c::insert-bounds-check vector array-type index index-type :adjust ,(1- (* n-lanes count)))
-                            (c::call ,',%row-major-aref
-                                     ,,@(loop for (ty broadcast) in permute
-                                              for value in values
-                                              collect (if broadcast ``(c::call ,',broadcast ,,value) value))
-                                     ,vector ,index))))))
+                            ,(fe::insert-bounds-check vector array-type index index-type :adjust ,(1- (* n-lanes count)))
+                            (fe::call ,',%row-major-aref
+                                      ,,@(loop for (ty broadcast) in permute
+                                               for value in values
+                                               collect (if broadcast ``(fe::call ,',broadcast ,,value) value))
+                                      ,vector ,index))))))
        (defun ,aref (,@values array &rest subscripts)
          ;; FIXME: Since we're loading N elements out of the array, we should check bounds
          ;; on the last subscript.
@@ -369,7 +369,7 @@
                              :source value
                              :destination result))))
 
-         (c::define-aref-transform ,aref ,row-major-aref ,scalar-type))
+         (fe::define-aref-transform ,aref ,row-major-aref ,scalar-type))
 
        (defun ,%row-major-aref (array index)
          (,%row-major-aref array index))
@@ -487,7 +487,7 @@
                                               :source ,v
                                               :destination ,r)))))
 
-         (c::define-aref-transform ,name ,row-major-name ,scalar-type
+         (fe::define-aref-transform ,name ,row-major-name ,scalar-type
            :value-count ,count
            :setter-name ,setter-name
            :row-major-setter-name ,row-major-setter-name))
@@ -514,14 +514,14 @@
   `(progn
      (eval-when (:compile-toplevel :load-toplevel :execute)
        (export ',name)
-       (c::define-transform ,name ((value ,scalar-type))
+       (fe::define-transform ,name ((value ,scalar-type))
            ((:optimize (= safety 0) (= speed 3)))
          `(the ,',vector-type
-               (c::call ,',broadcast-scalar ,value)))
-       (c::define-transform ,name ((value ,vector-type))
+               (fe::call ,',broadcast-scalar ,value)))
+       (fe::define-transform ,name ((value ,vector-type))
            ((:optimize (= safety 0) (= speed 3)))
          `(the ,',vector-type ,value))
-       (c::mark-as-constant-foldable ',name))
+       (fe::mark-as-constant-foldable ',name))
      (defun ,name (value)
        (etypecase value
          (,scalar-type (,broadcast-scalar value))
@@ -535,17 +535,17 @@
     `(progn
        (eval-when (:compile-toplevel :load-toplevel :execute)
          (export ',name)
-         (c::define-transform ,name ((value ,scalar-type))
+         (fe::define-transform ,name ((value ,scalar-type))
              ((:optimize (= safety 0) (= speed 3)))
            `(the ,',vector-type
-                 (c::call ,',internal-scalar-name ,value)))
-         (c::define-transform ,name ((value advsimd-pack))
+                 (fe::call ,',internal-scalar-name ,value)))
+         (fe::define-transform ,name ((value advsimd-pack))
              ((:optimize (= safety 0) (= speed 3)))
            `(the ,',vector-type
-                 (c::call ,',internal-vector-name ,value)))
-         (c::mark-as-constant-foldable ',name)
-         (c::mark-as-constant-foldable ',internal-scalar-name)
-         (c::mark-as-constant-foldable ',internal-vector-name)
+                 (fe::call ,',internal-vector-name ,value)))
+         (fe::mark-as-constant-foldable ',name)
+         (fe::mark-as-constant-foldable ',internal-scalar-name)
+         (fe::mark-as-constant-foldable ',internal-vector-name)
          (c.a64::define-builtin ,internal-scalar-name ((boxed-value) boxed-result
                                                        :has-wrapper nil)
            (let ((value (make-instance
@@ -589,10 +589,10 @@
   `(progn
      (eval-when (:compile-toplevel :load-toplevel :execute)
        (export ',name)
-       (c::define-transform ,name ((value ,name))
+       (fe::define-transform ,name ((value ,name))
            ((:optimize (= safety 0) (= speed 3)))
          `(the ,',name ,value))
-       (c::mark-as-constant-foldable ',name))
+       (fe::mark-as-constant-foldable ',name))
      (defun ,name (value)
        (check-type value ,name)
        value)))

@@ -1,6 +1,6 @@
 ;;;; DSL for creating AST objects.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defun ast (form &optional (inherit *current-lambda*))
   "Produce AST nodes from a programmer-friendly representation.
@@ -225,10 +225,10 @@ Inherit source locations/etc from INHERIT."
 (defun convert-ast-source-fragment (inherit new-variables form)
   (declare (ignore inherit))
   (pass1-form form
-              (extend-environment nil
-                                  :variables (mapcar (lambda (x)
-                                                       (list (car x) (cdr x)))
-                                                     new-variables))))
+              (c::extend-environment nil
+                                     :variables (mapcar (lambda (x)
+                                                          (list (car x) (cdr x)))
+                                                        new-variables))))
 
 (defun convert-ast-notinline-call (inherit new-variables name &rest arguments)
   (let ((ast (make-instance 'ast-call

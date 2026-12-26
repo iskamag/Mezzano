@@ -156,7 +156,7 @@
   ;; Doom & Quake
   ;; It's assumed that prboom.lisp and sdlquake.lisp have already been built
   (let ((*default-pathname-defaults* (merge-pathnames "Iota/" (user-homedir-pathname)))
-        (mezzano.compiler::*max-optimizer-iterations* 200))
+        (mezzano.compiler.frontend::*max-optimizer-iterations* 200))
     (asdf:load-system :iota)
     (defpackage :prboom
       (:use :cl :llvm-runtime)

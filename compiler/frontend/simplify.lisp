@@ -2,7 +2,7 @@
 ;;;;
 ;;;; This has become a grab-bag of random optimizations.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defvar *prohibit-tagbody-fusion* nil)
 
@@ -12,6 +12,38 @@
   (simp-form lambda))
 
 (defgeneric simp-form (form))
+
+;; A wrapper around SUBTYPEP that can be traced safely.
+(defun compiler-subtypep (type-1 type-2 &optional environment)
+  (subtypep type-1 type-2 environment))
+
+(defun compiler-valid-subtypep (type-1 type-2 &optional environment)
+  (multiple-value-bind (successp validp)
+      (subtypep type-1 type-2 environment)
+    (and successp validp)))
+
+(defun compiler-valid-not-subtypep (type-1 type-2 &optional environment)
+  (multiple-value-bind (successp validp)
+      (subtypep type-1 type-2 environment)
+    (and (not successp) validp)))
+
+(defun compiler-type-equal-p (type-1 type-2 &optional environment)
+  (multiple-value-bind (success-1-p valid-1-p)
+      (compiler-subtypep type-1 type-2 environment)
+    (multiple-value-bind (success-2-p valid-2-p)
+        (compiler-subtypep type-2 type-1 environment)
+      (values (and success-1-p success-2-p)
+              (and valid-1-p valid-2-p)))))
+
+(defun compiler-valid-type-equal-p (type-1 type-2 &optional environment)
+  (multiple-value-bind (successp validp)
+      (compiler-type-equal-p type-1 type-2 environment)
+    (and successp validp)))
+
+(defun compiler-valid-not-type-equal-p (type-1 type-2 &optional environment)
+  (multiple-value-bind (successp validp)
+      (compiler-type-equal-p type-1 type-2 environment)
+    (and (not successp) validp)))
 
 (defgeneric fetch-inner-the-type (form)
   (:documentation "Descend FORM as fetch the type of the outermost THE form type.
@@ -843,7 +875,7 @@ Returns NIL if there is no THE form.")
     sys.int::binary-logior sys.int::binary-logxor sys.int::binary-logand
     mezzano.runtime::left-shift
     mezzano.runtime::%fixnum-left-shift
-    %fast-ub32-left-shift))
+    c::%fast-ub32-left-shift))
 
 (defun unwrap-progn (form)
   (loop
@@ -935,7 +967,7 @@ Returns NIL if there is no THE form.")
                 (match-optimize-settings form '((= safety 0) (= speed 3))))
            (change-made)
            (ast `(the (unsigned-byte 64)
-                      (call %ub64-left-shift-in-limits
+                      (call c::%ub64-left-shift-in-limits
                             ,(first (arguments value))
                             ,(second (arguments value))))
                 value))
@@ -969,7 +1001,7 @@ Returns NIL if there is no THE form.")
                 (match-transform-argument '(signed-byte 64) (second (arguments value))))
            (change-made)
            (ast `(the (unsigned-byte 64)
-                      (call %zero-extend-64
+                      (call c::%zero-extend-64
                        (the (signed-byte 64)
                             (call mezzano.runtime::%fast-sb64-truncate
                                   ,(first (arguments value))
@@ -1870,24 +1902,24 @@ least one value."
           (match-optimize-settings form '((= safety 0) (= speed 3))))
      (simp-array-dimension form))
     ((and (member (name form) '(sys.int::binary-logand
-                                %fast-fixnum-logand
+                                c::%fast-fixnum-logand
                                 mezzano.runtime::%fast-ub64-logand))
           (eql (length (arguments form)) 2)
           (match-optimize-settings form '((= safety 0) (= speed 3))))
      (simp-logand form))
-    ((and (eql (name form) '%zero-extend-64)
+    ((and (eql (name form) 'c::%zero-extend-64)
           (eql (length (arguments form)) 1)
           (match-optimize-settings form '((= safety 0) (= speed 3))))
      (simp-zero-extend form 64))
-    ((and (eql (name form) '%zero-extend-32)
+    ((and (eql (name form) 'c::%zero-extend-32)
           (eql (length (arguments form)) 1)
           (match-optimize-settings form '((= safety 0) (= speed 3))))
      (simp-zero-extend form 32))
-    ((and (eql (name form) '%zero-extend-16)
+    ((and (eql (name form) 'c::%zero-extend-16)
           (eql (length (arguments form)) 1)
           (match-optimize-settings form '((= safety 0) (= speed 3))))
      (simp-zero-extend form 16))
-    ((and (eql (name form) '%zero-extend-8)
+    ((and (eql (name form) 'c::%zero-extend-8)
           (eql (length (arguments form)) 1)
           (match-optimize-settings form '((= safety 0) (= speed 3))))
      (simp-zero-extend form 8))

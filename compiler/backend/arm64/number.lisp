@@ -384,7 +384,7 @@
            ;; A64 masks the shift count to 6 bits, test if all the bits were shifted out.
            (emit (make-instance 'arm64-instruction
                                 :opcode 'lap:subs
-                                :operands (list :xzr count (c::fixnum-to-raw 64))
+                                :operands (list :xzr count (ir::fixnum-to-raw 64))
                                 :inputs (list count)
                                 :outputs (list)))
            (emit (make-instance 'arm64-branch-instruction

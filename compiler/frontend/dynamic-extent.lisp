@@ -3,7 +3,7 @@
 ;;;; Convert variables bindings that have been declared dynamic-extent and have
 ;;;; supported initializers to calls to their appropriate internal functions.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defun convert-dynamic-extent (lambda architecture)
   (declare (ignore architecture))
@@ -39,7 +39,7 @@
                 initform))
           ((eql (ast-name initform) 'vector)
            (change-made)
-           (ast `(let ((vec (call make-dx-simple-vector ',(length (ast-arguments initform)))))
+           (ast `(let ((vec (call c::make-dx-simple-vector ',(length (ast-arguments initform)))))
                    (progn
                      ,@(loop
                           for i from 0
@@ -86,7 +86,7 @@
                (ast `(the (simple-array ,(sys.int::specialized-array-definition-type
                                           (ast-value (third (ast-arguments initform))))
                                         (,(ast-value (first (ast-arguments initform)))))
-                          (call make-dx-typed-vector
+                          (call c::make-dx-typed-vector
                                 ',(ast-value (first (ast-arguments initform)))
                                 ',(ast-value (third (ast-arguments initform)))
                                 't))
@@ -95,7 +95,7 @@
                (ast `(let ((vec (the (simple-array ,(sys.int::specialized-array-definition-type
                                                      (ast-value (third (ast-arguments initform))))
                                                    (,(ast-value (first (ast-arguments initform)))))
-                                     (call make-dx-typed-vector
+                                     (call c::make-dx-typed-vector
                                            ',(ast-value (first (ast-arguments initform)))
                                            ',(ast-value (third (ast-arguments initform)))
                                            'nil)))
@@ -295,7 +295,7 @@
              (cond ((null elements)
                     (or tail '(quote nil)))
                    (t
-                    `(let ((c (call make-dx-cons)))
+                    `(let ((c (call c::make-dx-cons)))
                        (progn
                          (call (setf mezzano.runtime::%car) ,(first elements) c)
                          (call (setf mezzano.runtime::%cdr) ,(build (rest elements) tail) c)

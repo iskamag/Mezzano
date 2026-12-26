@@ -35,7 +35,7 @@
            ;; but need a compiler extension (casq).
            (when (not (typep (mezzano.compiler::lookup-variable-in-environment
                               expansion environment)
-                             'mezzano.compiler::special-variable))
+                             'mezzano.compiler.frontend:special-variable))
              (error "CAS on lexical variable ~S not implemented." expansion))
            (ecase (symbol-mode expansion)
              (:constant

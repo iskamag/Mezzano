@@ -2,7 +2,7 @@
 ;;;;
 ;;;; Generally used for unboxed arithmetic and fast array accesses.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defvar *propagated-type-definitions*)
 
@@ -457,18 +457,18 @@
        (:optimize (= safety 0) (= speed 3)))
      `(the fixnum (call ,',fast-fn ,lhs ,rhs))))
 
-(define-fast-fixnum-transform-arith-two-arg sys.int::binary-+ %fast-fixnum-+)
-(define-fast-fixnum-transform-arith-two-arg mezzano.runtime::%fixnum-+ %fast-fixnum-+)
-(define-fast-fixnum-transform-arith-two-arg sys.int::binary-- %fast-fixnum--)
-(define-fast-fixnum-transform-arith-two-arg mezzano.runtime::%fixnum-- %fast-fixnum--)
-(define-fast-fixnum-transform-arith-two-arg sys.int::binary-* %fast-fixnum-*)
-(define-fast-fixnum-transform-arith-two-arg mezzano.runtime::%fixnum-* %fast-fixnum-*)
+(define-fast-fixnum-transform-arith-two-arg sys.int::binary-+ c::%fast-fixnum-+)
+(define-fast-fixnum-transform-arith-two-arg mezzano.runtime::%fixnum-+ c::%fast-fixnum-+)
+(define-fast-fixnum-transform-arith-two-arg sys.int::binary-- c::%fast-fixnum--)
+(define-fast-fixnum-transform-arith-two-arg mezzano.runtime::%fixnum-- c::%fast-fixnum--)
+(define-fast-fixnum-transform-arith-two-arg sys.int::binary-* c::%fast-fixnum-*)
+(define-fast-fixnum-transform-arith-two-arg mezzano.runtime::%fixnum-* c::%fast-fixnum-*)
 (define-fast-fixnum-transform-arith-two-arg sys.int::%truncate mezzano.runtime::%fixnum-truncate)
-(define-fast-fixnum-transform-arith-two-arg sys.int::binary-logior %fast-fixnum-logior :result t)
-(define-fast-fixnum-transform-arith-two-arg sys.int::binary-logxor %fast-fixnum-logxor :result t)
-(define-fast-fixnum-transform-arith-two-arg sys.int::binary-logand %fast-fixnum-logand :result t)
-(define-fast-fixnum-transform-arith-two-arg mezzano.runtime::%fixnum-left-shift %fast-fixnum-left-shift)
-(define-fast-fixnum-transform-arith-two-arg mezzano.runtime::left-shift %fast-fixnum-left-shift)
+(define-fast-fixnum-transform-arith-two-arg sys.int::binary-logior c::%fast-fixnum-logior :result t)
+(define-fast-fixnum-transform-arith-two-arg sys.int::binary-logxor c::%fast-fixnum-logxor :result t)
+(define-fast-fixnum-transform-arith-two-arg sys.int::binary-logand c::%fast-fixnum-logand :result t)
+(define-fast-fixnum-transform-arith-two-arg mezzano.runtime::%fixnum-left-shift c::%fast-fixnum-left-shift)
+(define-fast-fixnum-transform-arith-two-arg mezzano.runtime::left-shift c::%fast-fixnum-left-shift)
 (define-fast-fixnum-transform-arith-two-arg mezzano.runtime::right-shift mezzano.runtime::%fixnum-right-shift :result t)
 
 (define-transform mezzano.runtime::%fixnum-right-shift (lhs (rhs (eql 0)))
@@ -912,9 +912,9 @@
                             for index in (rest indices)
                             do
                               (setf current ``(the fixnum
-                                                   (call %fast-fixnum-+
+                                                   (call c::%fast-fixnum-+
                                                          (the fixnum
-                                                              (call %fast-fixnum-*
+                                                              (call c::%fast-fixnum-*
                                                                     ,,current
                                                                     (call array-dimension ,array ',',dim)))
                                                          ,,index)))
@@ -946,9 +946,9 @@
                                 for index in (rest indices)
                                 do
                                   (setf current ``(the fixnum
-                                                       (call %fast-fixnum-+
+                                                       (call c::%fast-fixnum-+
                                                              (the fixnum
-                                                                  (call %fast-fixnum-*
+                                                                  (call c::%fast-fixnum-*
                                                                         ,,current
                                                                         (let ((dim (call-optimize array-dimension (speed 3 safety 0) ,array ',',dim)))
                                                                           (progn
@@ -977,9 +977,9 @@
                                 for index in (rest indices)
                                 do
                                   (setf current ``(the fixnum
-                                                       (call %fast-fixnum-+
+                                                       (call c::%fast-fixnum-+
                                                              (the fixnum
-                                                                  (call %fast-fixnum-*
+                                                                  (call c::%fast-fixnum-*
                                                                         ,,current
                                                                         (let ((dim (call-optimize array-dimension (speed 3 safety 0) ,array ',',dim)))
                                                                           (progn
@@ -1007,7 +1007,7 @@
                           for dim from 1 below n
                           do
                             (setf current ``(the fixnum
-                                                 (call %fast-fixnum-*
+                                                 (call c::%fast-fixnum-*
                                                        ,,current
                                                        (call array-dimension ,array ',',dim))))
                           finally
@@ -1025,7 +1025,7 @@
                               for dim from 1 below n
                               do
                                 (setf current ``(the fixnum
-                                                     (call %fast-fixnum-*
+                                                     (call c::%fast-fixnum-*
                                                            ,,current
                                                            (call-optimize array-dimension (speed 3 safety 0) ,array ',',dim))))
                               finally
@@ -1043,7 +1043,7 @@
                               for dim from 1 below n
                               do
                                 (setf current ``(the fixnum
-                                                     (call %fast-fixnum-*
+                                                     (call c::%fast-fixnum-*
                                                            ,,current
                                                            (call-optimize array-dimension (speed 3 safety 0) ,array ',',dim))))
                               finally
@@ -1103,44 +1103,44 @@
 (define-transform mezzano.runtime::left-shift ((value (unsigned-byte 32))
                                                (shift (unsigned-byte 32)))
     ((:result-type (unsigned-byte 64)))
-  `(call mezzano.compiler::%fast-ub32-left-shift ,value ,shift))
+  `(call c::%fast-ub32-left-shift ,value ,shift))
 
 (define-transform mezzano.extensions:sign-extend (value (width (eql 64)))
     ((:optimize (= safety 0) (= speed 3)))
   `(the (signed-byte 64)
-        (call %sign-extend-64 ,value)))
+        (call c::%sign-extend-64 ,value)))
 
 (define-transform mezzano.extensions:sign-extend (value (width (eql 32)))
     ((:optimize (= safety 0) (= speed 3)))
   `(the (signed-byte 32)
-        (call %sign-extend-32 ,value)))
+        (call c::%sign-extend-32 ,value)))
 
 (define-transform mezzano.extensions:sign-extend (value (width (eql 16)))
     ((:optimize (= safety 0) (= speed 3)))
   `(the (signed-byte 16)
-        (call %sign-extend-16 ,value)))
+        (call c::%sign-extend-16 ,value)))
 
 (define-transform mezzano.extensions:sign-extend (value (width (eql 8)))
     ((:optimize (= safety 0) (= speed 3)))
   `(the (signed-byte 8)
-        (call %sign-extend-8 ,value)))
+        (call c::%sign-extend-8 ,value)))
 
 (define-transform sys.int::binary-logand (lhs (rhs (eql #xFFFFFFFFFFFFFFFF)))
     ((:optimize (= safety 0) (= speed 3)))
   `(the (unsigned-byte 64)
-        (call %zero-extend-64 ,lhs)))
+        (call c::%zero-extend-64 ,lhs)))
 
 (define-transform sys.int::binary-logand (lhs (rhs (eql #xFFFFFFFF)))
     ((:optimize (= safety 0) (= speed 3)))
   `(the (unsigned-byte 32)
-        (call %zero-extend-32 ,lhs)))
+        (call c::%zero-extend-32 ,lhs)))
 
 (define-transform sys.int::binary-logand (lhs (rhs (eql #xFFFF)))
     ((:optimize (= safety 0) (= speed 3)))
   `(the (unsigned-byte 16)
-        (call %zero-extend-16 ,lhs)))
+        (call c::%zero-extend-16 ,lhs)))
 
 (define-transform sys.int::binary-logand (lhs (rhs (eql #xFF)))
     ((:optimize (= safety 0) (= speed 3)))
   `(the (unsigned-byte 8)
-        (call %zero-extend-8 ,lhs)))
+        (call c::%zero-extend-8 ,lhs)))

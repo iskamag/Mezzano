@@ -1,6 +1,6 @@
 ;;;; Simplify complicated arguments.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defun lower-arguments (form)
   "Simplify lambda lists so that no lambda argument is special and

@@ -254,7 +254,7 @@
                            :cfg-preds bb-preds
                            :instruction-clobbers clobbers
                            :debug-variable-value-map debug-map
-                           :max-debug-p (= (mezzano.compiler::optimize-quality (ir::ast backend-function) 'debug) 3)
+                           :max-debug-p (= (mezzano.compiler.frontend::optimize-quality (ir::ast backend-function) 'debug) 3)
                            :vreg-to-id vreg-to-id
                            :id-to-vreg id-to-vreg)))))))
 
@@ -1134,7 +1134,7 @@ Returns the interference graph and the set of spilled virtual registers."
             (build-interference-graph allocator)
           (assign-stack-slots allocator interference-graph spilled-vregs))
       (rewrite-after-allocation allocator)
-      (cond ((= (mezzano.compiler::optimize-quality (ir::ast backend-function) 'debug) 0)
+      (cond ((= (mezzano.compiler.frontend::optimize-quality (ir::ast backend-function) 'debug) 0)
              (setf (allocator-debug-variable-value-map allocator) (make-hash-table)))
             (t
              (rebuild-debug-map allocator)))

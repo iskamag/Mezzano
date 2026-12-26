@@ -7,7 +7,7 @@
 ;;;; rewrites the code.
 ;;;; Vectors are created at LAMBDA and TAGBODY nodes.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defvar *environment-chain*)
 (defvar *environment-layout*)
@@ -158,7 +158,7 @@ of statements opens a new contour."
   ;; Inner environments must be DX, and every variable (including the parent
   ;; backlink) in this environment must only be accessed by DX lambdas.
   (when (and *allow-dx-environment*
-             (not *perform-tce*)
+             (not c::*perform-tce*)
              (every (lambda (var)
                       (every (lambda (l)
                                (or (eql (lexical-variable-definition-point var) l)
@@ -535,7 +535,7 @@ Keyword arguments, non-constant init-forms and special variables are disallowed.
         (local-env (gethash lambda *environment-layout*))
         (*current-lambda* lambda)
         (*environment-allocation-mode* (let* ((declares (getf (lambda-information-plist lambda) :declares))
-                                              (mode (assoc 'closure-allocation declares)))
+                                              (mode (assoc 'c::closure-allocation declares)))
                                          (if (and mode (cdr mode))
                                              (second mode)
                                              *environment-allocation-mode*))))
@@ -604,8 +604,8 @@ Keyword arguments, non-constant init-forms and special variables are disallowed.
          (let ((*environment* '()))
            (lower-env-lambda form)))
         ((and (getf (lambda-information-plist form) 'declared-dynamic-extent)
-              (not *perform-tce*))
-         (ast `(call make-dx-closure
+              (not c::*perform-tce*))
+         (ast `(call c::make-dx-closure
                      ,(lower-env-lambda form)
                      ,(second (first *environment-chain*)))
               form))
@@ -638,7 +638,7 @@ Keyword arguments, non-constant init-forms and special variables are disallowed.
 (defun generate-make-environment (lambda size)
   (ast (cond ((gethash lambda *environment-layout-dx*)
               ;; DX allocation.
-              `(call make-dx-simple-vector (quote ,size)))
+              `(call c::make-dx-simple-vector (quote ,size)))
              (*environment-allocation-mode*
               ;; Allocation in an explicit area.
               `(call sys.int::make-simple-vector (quote ,size) (quote ,*environment-allocation-mode*)))

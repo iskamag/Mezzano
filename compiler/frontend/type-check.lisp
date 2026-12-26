@@ -1,6 +1,6 @@
 ;;;; A pass to insert type checks around THE forms.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defgeneric insert-type-checks-1 (form value-context))
 

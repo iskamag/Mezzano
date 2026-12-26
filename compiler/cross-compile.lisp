@@ -350,7 +350,7 @@
       (gethash symbol cross-support::*system-symbol-macros*)
     (if expandedp
         (make-instance 'symbol-macro :name symbol :expansion expansion)
-        (make-instance 'special-variable
+        (make-instance 'mezzano.compiler.frontend:special-variable
                        :name symbol
                        :implicitly-declared (not (sys.int::variable-information symbol))))))
 

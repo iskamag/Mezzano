@@ -36,14 +36,14 @@
 (defun emit-debug-info (info spill-locations)
   (emit `(:debug ,(loop
                      for (variable location repr) in info
-                     collect (list* (c:lexical-variable-name variable)
+                     collect (list* (fe:lexical-variable-name variable)
                                     (if (typep location 'ir:virtual-register)
                                         (or (gethash location spill-locations)
                                             (error "Missing stack slot for spilled virtual ~S" location))
                                         location)
                                     repr
-                                    (if (getf (c:lexical-variable-plist variable)
-                                              'c::hide-from-debug-info)
+                                    (if (getf (fe:lexical-variable-plist variable)
+                                              'fe::hide-from-debug-info)
                                         (list :hidden t)
                                         ()))))))
 
@@ -69,10 +69,10 @@
       (setf (aref tmp 0) :raw)
       (setf stack-layout tmp)))
   (let ((environment-slot nil))
-    (when (c:lambda-information-environment-layout
+    (when (fe:lambda-information-environment-layout
            (ir::ast backend-function))
-      (setf environment-slot (c:lexical-variable-name
-                              (first (c:lambda-information-environment-layout
+      (setf environment-slot (fe:lexical-variable-name
+                              (first (fe:lambda-information-environment-layout
                                       (ir::ast backend-function))))))
     (values stack-layout
             spill-locations
@@ -177,14 +177,14 @@
 
 (defmethod emit-lap (backend-function (instruction ir:argument-setup-instruction) uses defs)
   ;; Check the argument count.
-  (unless (zerop (getf (mezzano.compiler::ast-optimize (mezzano.compiler.backend::ast backend-function)) 'safety 3))
+  (unless (zerop (getf (fe::ast-optimize (ir::ast backend-function)) 'safety 3))
     (let ((args-ok (mezzano.lap:make-label :args-ok)))
       (flet ((emit-arg-error ()
                ;; If this is a closure, then it must have been invoked using
                ;; the closure calling convention and the closure object will
                ;; still be in RBX. For non-closures, reconstruct the function
                ;; object and put that in RBX.
-               (when (not (c:lambda-information-environment-arg (ir::ast backend-function)))
+               (when (not (fe:lambda-information-environment-arg (ir::ast backend-function)))
                  (emit `(lap:lea64 :rbx (:rip (+ (- entry-point 16) ,sys.int::+tag-object+)))))
                ;; Tail call through to RAISE-INVALID-ARGUMENT-ERROR, leaving
                ;; the arguments in place.
@@ -197,25 +197,25 @@
                ;; If there are no required parameters, then don't generate a lower-bound check.
                (when (ir:argument-setup-required instruction)
                  ;; Minimum number of arguments.
-                 (emit `(lap:cmp32 :ecx ,(c::fixnum-to-raw (length (ir:argument-setup-required instruction))))
+                 (emit `(lap:cmp32 :ecx ,(ir::fixnum-to-raw (length (ir:argument-setup-required instruction))))
                        `(lap:jnl ,args-ok))
                  (emit-arg-error)))
               ((and (ir:argument-setup-required instruction)
                     (ir:argument-setup-optional instruction))
                ;; A range.
                (emit `(lap:mov32 :eax :ecx)
-                     `(lap:sub32 :eax ,(c::fixnum-to-raw (length (ir:argument-setup-required instruction))))
-                     `(lap:cmp32 :eax ,(c::fixnum-to-raw (length (ir:argument-setup-optional instruction))))
+                     `(lap:sub32 :eax ,(ir::fixnum-to-raw (length (ir:argument-setup-required instruction))))
+                     `(lap:cmp32 :eax ,(ir::fixnum-to-raw (length (ir:argument-setup-optional instruction))))
                      `(lap:jna ,args-ok))
                (emit-arg-error))
               ((ir:argument-setup-optional instruction)
                ;; Maximum number of arguments.
-               (emit `(lap:cmp32 :ecx ,(c::fixnum-to-raw (length (ir:argument-setup-optional instruction))))
+               (emit `(lap:cmp32 :ecx ,(ir::fixnum-to-raw (length (ir:argument-setup-optional instruction))))
                      `(lap:jna ,args-ok))
                (emit-arg-error))
               ((ir:argument-setup-required instruction)
                ;; Exact number of arguments.
-               (emit `(lap:cmp32 :ecx ,(c::fixnum-to-raw (length (ir:argument-setup-required instruction))))
+               (emit `(lap:cmp32 :ecx ,(ir::fixnum-to-raw (length (ir:argument-setup-required instruction))))
                      `(lap:je ,args-ok))
                (emit-arg-error))
               ;; No arguments
@@ -296,20 +296,20 @@
            (emit `(lap:test64 :rcx :rcx))
            (emit `(lap:jz ,rest-list-done)))
           (t
-           (emit `(lap:sub64 :rcx ,(c::fixnum-to-raw regular-argument-count)))
+           (emit `(lap:sub64 :rcx ,(ir::fixnum-to-raw regular-argument-count)))
            (emit `(lap:jle ,rest-list-done))))
     ;; Save the length.
     (emit `(lap:mov64 :rdx :rcx))
     ;; Double it, each cons takes two words.
     (emit `(lap:shl64 :rdx 1))
     ;; Add a header word and word of padding so it can be treated like a simple-vector.
-    (emit `(lap:add64 :rdx ,(c::fixnum-to-raw 2)))
+    (emit `(lap:add64 :rdx ,(ir::fixnum-to-raw 2)))
     ;; Fixnum to raw integer * 8.
     (emit `(lap:shl64 :rdx ,(- 3 sys.int::+n-fixnum-bits+)))
     ;; Allocate on the stack.
     (emit `(lap:sub64 :rsp :rdx))
     ;; Generate the simple-vector header. simple-vector tag is zero, doesn't need to be set here.
-    (emit `(lap:lea64 :rdx ((:rcx 2) ,(c::fixnum-to-raw 1)))) ; *2 as conses are 2 words and +1 for padding word at the start.
+    (emit `(lap:lea64 :rdx ((:rcx 2) ,(ir::fixnum-to-raw 1)))) ; *2 as conses are 2 words and +1 for padding word at the start.
     (emit `(lap:shl64 :rdx ,(- sys.int::+object-data-shift+ sys.int::+n-fixnum-bits+)))
     (emit `(lap:mov64 (:rsp) :rdx))
     ;; Clear the padding slot.
@@ -322,7 +322,7 @@
     (emit `(lap:lea64 :rax (:rdi ,(+ 16 sys.int::+tag-cons+))))
     (emit `(lap:mov64 (:rdi 8) :rax)) ; cdr
     (emit `(lap:add64 :rdi 16))
-    (emit `(lap:sub64 :rdx ,(c::fixnum-to-raw 1)))
+    (emit `(lap:sub64 :rdx ,(ir::fixnum-to-raw 1)))
     (emit `(lap:ja ,rest-clear-loop-head))
     ;; Set the cdr of the final cons to NIL.
     (emit `(lap:mov64 (:rdi -8) :r14))
@@ -336,7 +336,7 @@
        for reg in (nthcdr regular-argument-count '(:r8 :r9 :r10 :r11 :r12))
        do (emit `(lap:mov64 (:rdi) ,reg)
                 `(lap:add64 :rdi 16)
-                `(lap:sub64 :rcx ,(c::fixnum-to-raw 1))
+                `(lap:sub64 :rcx ,(ir::fixnum-to-raw 1))
                 `(lap:jz ,rest-loop-end)))
     ;; Now add the stack arguments.
     ;; Skip past required/optional arguments on the stack, the saved frame pointer and the return address.
@@ -350,7 +350,7 @@
     (emit `(lap:add64 :rsi 8))
     (emit `(lap:add64 :rdi 16))
     ;; Stop when no more arguments.
-    (emit `(lap:sub64 :rcx ,(c::fixnum-to-raw 1)))
+    (emit `(lap:sub64 :rcx ,(ir::fixnum-to-raw 1)))
     (emit `(lap:jnz ,rest-loop-head))
     (emit rest-loop-end)
     ;; There were &REST arguments, create the cons.
@@ -619,14 +619,14 @@
             ((member value '(nil t))
              (emit `(lap:mov32 ,(lap::convert-width dest 32) ,value)))
             ((c::fixnump value)
-             (load-int (c::fixnum-to-raw value)))
+             (load-int (ir::fixnum-to-raw value)))
             ((characterp value)
-             (load-int (c::character-to-raw value)))
+             (load-int (ir::character-to-raw value)))
             (t
              (emit `(lap:mov64 ,dest (:constant ,value))))))))
 
 (defmethod emit-lap (backend-function (instruction ir:return-instruction) uses defs)
-  (emit `(lap:mov32 :ecx ,(c::fixnum-to-raw 1))
+  (emit `(lap:mov32 :ecx ,(ir::fixnum-to-raw 1))
         `(lap:leave)
         ;; Don't use emit-gc-info, using a custom layout.
         `(:gc :no-frame :layout #*0)
@@ -683,9 +683,9 @@
       ((eql 0)
        (emit `(lap:xor32 :ecx :ecx)))
       ((unsigned-byte 30)
-       (emit `(lap:mov32 :ecx ,(c::fixnum-to-raw (length call-arguments)))))
+       (emit `(lap:mov32 :ecx ,(ir::fixnum-to-raw (length call-arguments)))))
       (t
-       (emit `(lap:mov64 :rcx ,(c::fixnum-to-raw (length call-arguments))))))))
+       (emit `(lap:mov64 :rcx ,(ir::fixnum-to-raw (length call-arguments))))))))
 
 (defun call-argument-teardown (call-arguments)
   (let* ((stack-args (nthcdr 5 call-arguments))
@@ -926,7 +926,7 @@
     ;; Save RSP, this gets unconditionally restored to simplify other paths.
     (emit `(lap:mov64 (:stack ,saved-stack-pointer) :rsp))
     ;; Try a fast register-only save first.
-    (emit `(lap:cmp64 :rcx ,(c::fixnum-to-raw 5)))
+    (emit `(lap:cmp64 :rcx ,(ir::fixnum-to-raw 5)))
     (emit `(lap:ja ,full-save))
     (emit `(lap:mov64 (:stack ,(+ register-only-area 0)) :rcx))
     (emit `(lap:mov64 (:stack ,(+ register-only-area 1)) :r8))
@@ -940,8 +940,8 @@
     (emit `(lap:mov64 (:stack ,(+ register-only-area 0)) :r14))
     ;; Allocate an appropriately sized DX simple vector.
     ;; Add one for the header, then round the count up to an even number.
-    (emit `(lap:lea64 :rax (:rcx ,(c::fixnum-to-raw 2))))
-    (emit `(lap:and64 :rax ,(c::fixnum-to-raw (lognot 1))))
+    (emit `(lap:lea64 :rax (:rcx ,(ir::fixnum-to-raw 2))))
+    (emit `(lap:and64 :rax ,(ir::fixnum-to-raw (lognot 1))))
     ;; Adjust RSP. rax to raw * 8.
     (emit `(lap:shl64 :rax ,(- 3 sys.int::+n-fixnum-bits+)))
     (emit `(lap:sub64 :rsp :rax))
@@ -959,7 +959,7 @@
       (emit `(lap:xor32 :eax :eax))
       (emit clear-loop-head)
       (emit `(lap:stos64))
-      (emit `(lap:sub64 :rdx ,(c::fixnum-to-raw 1)))
+      (emit `(lap:sub64 :rdx ,(ir::fixnum-to-raw 1)))
       (emit `(lap:jnz ,clear-loop-head))
       (emit clear-loop-end))
     ;; Create & save the DX root value.
@@ -970,14 +970,14 @@
        for reg in '(:r8 :r9 :r10 :r11 :r12)
        for offset from 0
        do
-         (emit `(lap:cmp64 :rcx ,(c::fixnum-to-raw offset)))
+         (emit `(lap:cmp64 :rcx ,(ir::fixnum-to-raw offset)))
          (emit `(lap:jle ,save-done))
        ;; 1+ to skip header.
          (emit `(lap:mov64 (:rsp ,(* (1+ offset) 8)) ,reg)))
     ;; Save values in the MV area.
     ;; Number of values remaining.
     (emit `(lap:mov64 :rax :rcx))
-    (emit `(lap:sub64 :rax ,(c::fixnum-to-raw 5)))
+    (emit `(lap:sub64 :rax ,(ir::fixnum-to-raw 5)))
     (emit `(lap:jle ,save-done))
     ;; Save into the simple-vector.
     (emit `(lap:lea64 :rdi (:rsp ,(* 6 8)))) ; skip header and registers.
@@ -990,7 +990,7 @@
     (emit `(lap:mov64 (:rdi) :rbx))
     (emit `(lap:add64 :rsi 1))
     (emit `(lap:add64 :rdi 8))
-    (emit `(lap:sub64 :rax ,(c::fixnum-to-raw 1)))
+    (emit `(lap:sub64 :rax ,(ir::fixnum-to-raw 1)))
     (emit `(lap:jnz ,save-loop-head))
     ;; Finished saving values.
     (emit save-done)))
@@ -1018,7 +1018,7 @@
     (emit `(lap:lea64 :r8 (:rax ,(- sys.int::+tag-object+
                                             sys.int::+tag-dx-root-object+))))
     ;; Call helper.
-    (emit `(lap:mov32 :ecx ,(c::fixnum-to-raw 1)))
+    (emit `(lap:mov32 :ecx ,(ir::fixnum-to-raw 1)))
     (emit `(lap:call (:named-call sys.int::values-simple-vector)))
     (emit-gc-info :multiple-values 0)
     (emit restore-done)
@@ -1047,11 +1047,11 @@
      do
        (cond (regs
               (let ((reg (pop regs)))
-                (emit `(lap:cmp64 :rcx ,(c::fixnum-to-raw i))
+                (emit `(lap:cmp64 :rcx ,(ir::fixnum-to-raw i))
                       `(lap:cmov64le ,reg :r14))))
              (t
               (emit `(lap:mov64 :r13 :r14)
-                    `(lap:cmp64 :rcx ,(c::fixnum-to-raw i))
+                    `(lap:cmp64 :rcx ,(ir::fixnum-to-raw i))
                     `(lap:gs)
                     `(lap:cmov64nle :r13 (,(+ (- 8 sys.int::+tag-object+)
                                              (* (+ mezzano.supervisor::+thread-mv-slots+
@@ -1064,7 +1064,7 @@
          (emit `(lap:mov64 :r8 :r14)
                `(lap:xor32 :ecx :ecx)))
         (t
-         (emit `(lap:mov32 :ecx ,(c::fixnum-to-raw (min 5 (length (ir:values-values instruction))))))
+         (emit `(lap:mov32 :ecx ,(ir::fixnum-to-raw (min 5 (length (ir:values-values instruction))))))
          (loop
             for value in (nthcdr 5 (ir:values-values instruction))
             for i from 0
@@ -1076,7 +1076,7 @@
                                      (* i 8)))
                                 :r13))
               (emit-gc-info :multiple-values 1)
-              (emit `(lap:add64 :rcx ,(c::fixnum-to-raw 1)))
+              (emit `(lap:add64 :rcx ,(ir::fixnum-to-raw 1)))
               (emit-gc-info :multiple-values 0)))))
 
 (defmethod lap-prepass (backend-function (instruction ir:push-special-stack-instruction) uses defs)

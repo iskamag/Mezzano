@@ -806,7 +806,7 @@ NOTE: Non-compound forms (after macro-expansion) are ignored."
            ;; the time that parallel compilation can be done.
            (not *compiling-make-load-form*))
       (let ((fn (make-instance 'deferred-function
-                               :ast (mezzano.compiler::pass1-lambda lambda env)
+                               :ast (mezzano.compiler.frontend::pass1-lambda lambda env)
                                :tlf-number *top-level-form-number*)))
         (push fn *deferred-functions*)
         fn)

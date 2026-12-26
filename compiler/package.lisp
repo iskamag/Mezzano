@@ -6,6 +6,7 @@
 
 (defpackage :mezzano.compiler
   (:local-nicknames (:sys.int :mezzano.internals))
+  (:intern #:name)
   (:export #:compile
            #:compiler-macro-function
            #:*macroexpand-hook*
@@ -17,9 +18,14 @@
 
            #:target
            #:x86-64-target
-           #:arm64-target
+           #:arm64-target)
+  (:use :cl))
 
-           #:quoted-form-p
+(defpackage :mezzano.compiler.frontend
+  (:local-nicknames (:c :mezzano.compiler)
+                    (:sys.int :mezzano.internals))
+  (:import-from :mezzano.compiler #:name #:fixnump)
+  (:export #:quoted-form-p
            #:lambda-information
            #:lambda-information-p
            #:lambda-information-name
@@ -719,6 +725,7 @@
   (:use :cl)
   (:local-nicknames (:lap :mezzano.lap.x86)
                     (:c :mezzano.compiler)
+                    (:fe :mezzano.compiler.frontend)
                     (:sys.int :mezzano.internals))
   (:export #:make-mmx-vector
            #:mmx-vector-value
@@ -746,7 +753,7 @@
            #:sse-vector-p))
 
 (defpackage :mezzano.compiler.backend
-  (:use :cl :mezzano.compiler)
+  (:use :cl :mezzano.compiler :mezzano.compiler.frontend)
   (:local-nicknames (:sys.int :mezzano.internals))
   (:export #:virtual-register
            #:virtual-register-kind
@@ -974,7 +981,7 @@
            #:dominance-frontier))
 
 (defpackage :mezzano.compiler.backend.ast-convert
-  (:use :cl :mezzano.compiler :mezzano.compiler.backend)
+  (:use :cl :mezzano.compiler :mezzano.compiler.frontend :mezzano.compiler.backend)
   (:local-nicknames (:sys.int :mezzano.internals))
   (:export #:convert))
 
@@ -999,6 +1006,7 @@
                     (:ir :mezzano.compiler.backend)
                     (:ra :mezzano.compiler.backend.register-allocator)
                     (:c :mezzano.compiler)
+                    (:fe :mezzano.compiler.frontend)
                     (:sys.int :mezzano.internals)
                     (:simd :mezzano.simd.x86-64))
   (:import-from :mezzano.extensions
@@ -1010,6 +1018,7 @@
                     (:ir :mezzano.compiler.backend)
                     (:ra :mezzano.compiler.backend.register-allocator)
                     (:c :mezzano.compiler)
+                    (:fe :mezzano.compiler.frontend)
                     (:sys.int :mezzano.internals))
   (:import-from :mezzano.extensions
                 #:atomic-order))
@@ -1020,6 +1029,7 @@
                     (:simd :mezzano.simd)
                     (:a64 :mezzano.lap.arm64)
                     (:c :mezzano.compiler)
+                    (:fe :mezzano.compiler.frontend)
                     (:c.a64 :mezzano.compiler.backend.arm64))
   (:export
    #:f32 #:f32.4

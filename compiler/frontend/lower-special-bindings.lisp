@@ -1,6 +1,6 @@
 ;;;; Lower anything that modifies the special stack to explicit compiler builtins.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defvar *special-bindings*)
 (defvar *verify-special-stack* nil)

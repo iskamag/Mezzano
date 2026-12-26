@@ -1,6 +1,6 @@
 ;;;; Lowering pass implementing &KEY parameters.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 (defun variable-name (var)
   (etypecase var
@@ -13,7 +13,7 @@
   ;; Test even number of keyword arguments.
   (let ((n-ordinary-arguments (+ (length (lambda-information-required-args form))
                                  (length (lambda-information-optional-args form)))))
-    `(if (call eq (call %fast-fixnum-logand
+    `(if (call eq (call c::%fast-fixnum-logand
                         ,(etypecase count
                            (special-variable
                             `(call symbol-value (quote ,(name count))))

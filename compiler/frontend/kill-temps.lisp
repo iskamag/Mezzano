@@ -1,6 +1,6 @@
 ;;;; Removal of unnecessary temporary variables.
 
-(in-package :mezzano.compiler)
+(in-package :mezzano.compiler.frontend)
 
 ;;; Attempt to eliminate temporary variables (bound, never assigned, used once).
 ;;; Bound forms are pushed forward through the IR until their one use point
