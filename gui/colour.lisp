@@ -380,7 +380,7 @@ otherwise they will be treated as straight alpha and converted to premultiplied 
                (mezzano.simd.arm64:f32.4* mac1 (mezzano.simd.arm64:f32.4-dup b-column 1)))   ; b * R1, f * R1, j * R1, n * R1
               (mezzano.simd.arm64:f32.4+
                (mezzano.simd.arm64:f32.4* mac2 (mezzano.simd.arm64:f32.4-dup b-column 2))    ; c * R2, g * R2, k * R2, o * R2
-               (mezzano.simd.arm64:f32.4* mac3 (mezzano.simd.arm64:f32.4-dup b-column 2)))))); d * R3, h * R3, l * R3, p * R3
+               (mezzano.simd.arm64:f32.4* mac3 (mezzano.simd.arm64:f32.4-dup b-column 3)))))); d * R3, h * R3, l * R3, p * R3
       (declare (inline frob))
       (setf (matrix4-column result 0) (frob mbc0)
             (matrix4-column result 1) (frob mbc1)
