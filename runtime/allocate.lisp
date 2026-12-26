@@ -469,16 +469,18 @@
   (when (or (zerop sys.int::*general-area-young-gen-bump*)
             (> words sys.int::+tlab-object-size-limit+))
     (return-from %get-new-tlab nil))
-  (let ((result (%do-get-new-tlab)))
-    (when result
-      (let ((thread (mezzano.supervisor::current-thread))
-            (limit (+ result (* sys.int::+tlab-size+ 8))))
-        (setf (mezzano.supervisor::thread-tlab-bump thread) result
-              (mezzano.supervisor::thread-tlab-limit thread) limit)
-        t))))
+  (mezzano.supervisor:without-footholds
+    (mezzano.supervisor:with-pseudo-atomic
+      (let ((result (%do-get-new-tlab)))
+        (when result
+          (let ((thread (mezzano.supervisor::current-thread))
+                (limit (+ result (* sys.int::+tlab-size+ 8))))
+            (setf (mezzano.supervisor::thread-tlab-bump thread) result
+                  (mezzano.supervisor::thread-tlab-limit thread) limit)
+            t))))))
 
 (defun %slow-allocate-from-general-area (tag data words)
-    ;; TLAB ran out. Try getting a new one.
+  ;; TLAB ran out. Try getting a new one.
   (when (%get-new-tlab words)
     (return-from %slow-allocate-from-general-area
       (%allocate-from-general-area tag data words)))
