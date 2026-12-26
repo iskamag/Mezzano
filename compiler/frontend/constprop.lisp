@@ -262,10 +262,16 @@
   (let ((val (assoc (ast-value form) *known-variables*)))
     (cond ((and val
                 (typep (second val) 'ast-the)
-                (or (compiler-valid-type-equal-p (the-type (second val)) (the-type form))
-                    (compiler-valid-subtypep (the-type form) (the-type (second val))))
                 (eql (ast-value (second val)) (ast-value form))
-                (typep (ast-value form) 'lexical-variable))
+                (lexical-variable-p (ast-value form))
+                (let ((type (the-type form))
+                      (known (the-type (second val))))
+                  (or (equal type known)
+                      (and (consp type)
+                           (eql (first type) 'and)
+                           (find known (rest type) :test 'equal))
+                      (compiler-valid-type-equal-p known type)
+                      (compiler-valid-subtypep type known))))
            ;; Don't do anything. This would replace this form with an identical nested THE.
            form)
           (t
