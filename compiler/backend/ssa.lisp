@@ -296,7 +296,7 @@ Virtual registers must be defined exactly once."
              (push frontier def-sites)))))
     phi-sites))
 
-(defun ssa-convert-one-local-insert-phi-nodes (backend-function candidate bb-preds bb-terminators debugp phi-sites)
+(defun ssa-convert-one-local-insert-phi-nodes (backend-function candidate bb-preds bb-terminators phi-sites)
   ;; Insert phi nodes.
   (dolist (bb phi-sites)
     (let ((phi (make-instance 'virtual-register :name `(:phi ,candidate))))
@@ -314,13 +314,7 @@ Virtual registers must be defined exactly once."
       (insert-after backend-function bb
                     (make-instance 'store-local-instruction
                                    :local candidate
-                                   :value phi))
-      (when debugp
-        ;; Debug updates too.
-        (insert-after backend-function bb
-                      (make-instance 'debug-update-variable-instruction
-                                     :variable (bind-local-ast candidate)
-                                     :value phi))))))
+                                   :value phi)))))
 
 (defun ssa-convert-locals-rename-values (backend-function converted-set n-converted dom debugp)
   ;; Walk the dominator tree iteratively to rename all converted locals together.
@@ -442,7 +436,7 @@ Virtual registers must be defined exactly once."
             (when (ssa-convert-one-local-phi-sites-valid-p
                    candidate phi-sites bb-preds bb-terminators)
               (ssa-convert-one-local-insert-phi-nodes
-               backend-function candidate bb-preds bb-terminators debugp phi-sites)
+               backend-function candidate bb-preds bb-terminators phi-sites)
               (setf (gethash candidate converted-set) t)
               (incf n-converted)))))
       (when (plusp n-converted)
