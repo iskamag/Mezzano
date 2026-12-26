@@ -789,6 +789,7 @@ NOTE: Non-compound forms (after macro-expansion) are ignored."
 (defclass deferred-function ()
   ((%ast :initarg :ast :reader deferred-function-ast)
    (%tlf-number :initarg :tlf-number :reader deferred-function-tlf-number)
+   (%optimize-policy :initarg :optimize-policy :reader deferred-function-optimize-policy)
    (%compiled-function :initarg :compiled-function :accessor deferred-function-function)
    (%additional-commands :initarg :additional-commands :accessor deferred-function-additional-commands))
   (:default-initargs
@@ -807,7 +808,8 @@ NOTE: Non-compound forms (after macro-expansion) are ignored."
            (not *compiling-make-load-form*))
       (let ((fn (make-instance 'deferred-function
                                :ast (mezzano.compiler.frontend::pass1-lambda lambda env)
-                               :tlf-number *top-level-form-number*)))
+                               :tlf-number *top-level-form-number*
+                               :optimize-policy (copy-list mezzano.compiler::*optimize-policy*))))
         (push fn *deferred-functions*)
         fn)
       (mezzano.compiler::compile-lambda lambda env *llf-architecture*)))
@@ -822,9 +824,11 @@ NOTE: Non-compound forms (after macro-expansion) are ignored."
                 ((error (lambda (c)
                           (mezzano.supervisor:fifo-push `(:error ,work ,c) return-fifo))))
               (let* ((*current-deferred-function* work)
-                     (*top-level-form-number* (deferred-function-tlf-number work)))
+                     (*top-level-form-number* (deferred-function-tlf-number work))
+                     (mezzano.compiler::*optimize-policy* (deferred-function-optimize-policy work)))
                 (setf (deferred-function-function work)
-                      (mezzano.compiler::compile-ast (deferred-function-ast work))))
+                      (mezzano.compiler::compile-ast (deferred-function-ast work)
+                                                     *llf-architecture*)))
               (mezzano.supervisor:fifo-push work return-fifo))))
     (mezzano.supervisor:fifo-push :exit return-fifo)))
 
