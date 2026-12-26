@@ -442,3 +442,6 @@
 (defun sys.int::typeexpand (type &optional environment)
   (declare (ignore environment))
   type)
+
+(cl:deftype sys.int::array-axis ()
+  `(integer 0 (,cl:array-rank-limit)))
