@@ -481,7 +481,9 @@ Must be performed after SSA conversion."
                     ((get-properties)
                      ;; Must be first argument.
                      (when (or (not (eql (length (call-arguments use)) 2))
-                               (eql (second (call-arguments use)) value))
+                               (eql (second (call-arguments use)) value)
+                               ;; Third return value shares structure.
+                               (typep use 'call-multiple-instruction))
                        (setf failed t)))
                     (t
                      (setf failed t))))
