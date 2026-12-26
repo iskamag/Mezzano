@@ -37,11 +37,12 @@
 
 (defun make-macrolet-env (defs env)
   "Return a new environment containing the macro definitions."
-  ;; FIXME: Outer macrolets & symbol macrolets should be visible in the macrolet's body.
-  (let ((macro-bindings (loop
+  (let* ((macro-env (mezzano.compiler::environment-macro-definitions-only env))
+         (macro-bindings (loop
                            for def in defs
                            collect (list (first def)
-                                         (eval (expand-macrolet-function def))))))
+                                         (eval-in-lexenv (expand-macrolet-function def)
+                                                         macro-env)))))
     (mezzano.compiler::extend-environment env :functions macro-bindings)))
 
 (defun make-symbol-macrolet-env (defs env)
