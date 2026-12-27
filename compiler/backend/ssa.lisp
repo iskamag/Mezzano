@@ -2,6 +2,19 @@
 
 (in-package :mezzano.compiler.backend)
 
+(defun check-jump-phis (inst)
+  (let ((values (jump-values inst))
+        (phis (label-phis (jump-target inst))))
+    (assert (= (length values) (length phis))
+            (inst)
+            "Jump ~S supplies ~D value~:P for ~D phi~:P."
+            inst (length values) (length phis))
+    (loop for value in values
+          for phi in phis
+          do (assert (eql (virtual-register-kind value) (virtual-register-kind phi))
+                     (inst value phi)
+                     "Jump ~S passes ~S to phi ~S of a different kind." inst value phi))))
+
 (defun check-definitions-dominate-uses (backend-function)
   "Check that all virtual-register uses are dominated by their definitions.
 This only works on functions in SSA form."
@@ -25,6 +38,8 @@ This only works on functions in SSA form."
              (when (typep output 'virtual-register)
                (push output def-stack)))
            (when (typep inst 'terminator-instruction)
+             (when (typep inst 'jump-instruction)
+               (check-jump-phis inst))
              (return)))
          (dolist (child (mezzano.compiler.backend.dominance:dominator-tree-children dom bb))
            (vector-push-extend def-stack stack)
@@ -32,7 +47,8 @@ This only works on functions in SSA form."
 
 (defun check-ssa (backend-function)
   "Verify that BACKEND-FUNCTION is in SSA form.
-Virtual registers must be defined exactly once."
+Virtual registers must be defined exactly once.
+Phi input kinds must be consistent with phi kind."
   (multiple-value-bind (uses defs)
       (build-use/def-maps backend-function)
     (declare (ignore uses))

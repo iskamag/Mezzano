@@ -502,8 +502,8 @@
                (count-unboxed (make-instance 'ir:virtual-register :kind :integer))
                (temp0 (make-instance 'ir:virtual-register :kind :integer))
                (temp1 (make-instance 'ir:virtual-register :kind :integer))
-               (temp2 (make-instance 'ir:virtual-register :kind :integer))
-               (temp3 (make-instance 'ir:virtual-register :kind :integer)))
+               (temp2 (make-instance 'ir:virtual-register))
+               (temp3 (make-instance 'ir:virtual-register)))
            (emit (make-instance 'ir:move-instruction
                                 :destination temp0
                                 :source integer))

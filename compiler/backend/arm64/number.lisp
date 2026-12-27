@@ -464,7 +464,7 @@
 ;; ones or all zeros.
 (define-builtin mezzano.runtime::%fixnum-* ((x y) result)
   (let ((x-unboxed (make-instance 'ir:virtual-register :kind :integer))
-        (low-half (make-instance 'ir:virtual-register :kind :integer))
+        (low-half (make-instance 'ir:virtual-register))
         (high-half (make-instance 'ir:virtual-register :kind :integer))
         (sign-word (make-instance 'ir:virtual-register :kind :integer))
         (bignum-result (make-instance 'ir:virtual-register))
