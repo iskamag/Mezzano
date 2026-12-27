@@ -190,6 +190,7 @@
                 (t
                  (lap-prepass backend-function inst-or-label uses defs))))
         (let ((*emitted-lap* '())
+              (previous-debug-layout :absent)
               (*callee-save-loc* (loop for reg in uses-callee-save-regs
                                        collect (cons reg (allocate-stack-slots 1))))
               (*current-frame-layout* (coerce (loop
@@ -229,7 +230,10 @@
                          (emit-stack-store :x26 i)))))
           (emit-gc-info :incoming-arguments :rcx)
           (ir:do-instructions (inst-or-label backend-function)
-            (emit-debug-info (gethash inst-or-label debug-map '()) *spill-locations*)
+            (let ((debug-layout (gethash inst-or-label debug-map '())))
+              (unless (equal previous-debug-layout debug-layout)
+                (emit-debug-info debug-layout *spill-locations*)
+                (setf previous-debug-layout debug-layout)))
             (cond ((typep inst-or-label 'ir:label)
                    (push (gethash inst-or-label *labels*) *emitted-lap*))
                   (t

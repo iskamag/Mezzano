@@ -122,6 +122,7 @@
                 (t
                  (lap-prepass backend-function inst-or-label uses defs))))
         (let ((*emitted-lap* '())
+              (previous-debug-layout :absent)
               (*current-frame-layout* (coerce (loop
                                                  for elt across *stack-layout*
                                                  collect (if (not (eql elt :value))
@@ -151,7 +152,10 @@
                     (emit `(lap:mov64 (:stack ,i) :r14)))))
           (emit-gc-info :incoming-arguments :rcx)
           (ir:do-instructions (inst-or-label backend-function)
-            (emit-debug-info (gethash inst-or-label debug-map '()) *spill-locations*)
+            (let ((debug-layout (gethash inst-or-label debug-map '())))
+              (unless (equal previous-debug-layout debug-layout)
+                (emit-debug-info debug-layout *spill-locations*)
+                (setf previous-debug-layout debug-layout)))
             (cond ((typep inst-or-label 'ir:label)
                    (push (gethash inst-or-label *labels*) *emitted-lap*))
                   (t

@@ -942,21 +942,34 @@
        with starts = (allocator-range-starts allocator)
        with active-vreg-to-range-table = (make-hash-table :test 'eq)
        with range-allocations = (allocator-range-allocations allocator)
+       with previous-source = nil
+       with layout = nil
        for index from 0
        for inst in (allocator-instruction-ordering allocator)
-       do
-         (dolist (new-range (gethash index starts))
-           (setf (gethash (live-range-vreg new-range) active-vreg-to-range-table) new-range))
-         (loop
-            for (variable vreg repr) in (gethash inst original-debug-map)
-            for range = (gethash vreg active-vreg-to-range-table)
-            for location = (if (interval-spilled-p allocator range)
-                               vreg
-                               (gethash range range-allocations))
-            do
-            ;; Mark vregs as used.
-              (setf (gethash vreg result) t)
-              (push (list variable location repr) (gethash inst result '()))))
+       for source = (gethash inst original-debug-map)
+       for changed = (not (eql source previous-source))
+       do (dolist (new-range (gethash index starts))
+            (let ((vreg (live-range-vreg new-range)))
+              (setf (gethash vreg active-vreg-to-range-table) new-range)
+              (when (and (not changed)
+                         (find vreg source :key #'second))
+                (setf changed t))))
+          (when changed
+            ;; A shared source list can still describe different locations
+            ;; when one of its virtual registers starts a new live range.
+            (setf previous-source source
+                  layout nil)
+            (loop
+              for (variable vreg repr) in source
+              for range = (gethash vreg active-vreg-to-range-table)
+              for location = (if (interval-spilled-p allocator range)
+                                 vreg
+                                 (gethash range range-allocations))
+              do ;; Mark vregs as used.
+                 (setf (gethash vreg result) t)
+                 (push (list variable location repr) layout)))
+          (when layout
+            (setf (gethash inst result) layout)))
     ;; Now loop over all instructions & patch up any that were missed.
     (let ((last-entry '()))
       (ir:do-instructions (inst (allocator-backend-function allocator))
