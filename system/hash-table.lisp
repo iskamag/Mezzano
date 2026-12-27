@@ -623,18 +623,11 @@ is below the rehash-threshold."
 (defun eq-hash (object)
   (lisp-object-address object))
 
-(defun hash-bignum (bignum)
-  (let ((n (logxor (%n-bignum-fragments bignum)
-                   #xb89a91d9)))
-    (dotimes (i (%n-bignum-fragments bignum))
-      (setf n (logxor n (%bignum-fragment bignum i))))
-    n))
-
 (defun eql-hash (object)
   ;; Future note: double-floats and other float types will need to be
   ;; special-cased here as well.
-  (cond ((bignump object)
-         (hash-bignum object))
+  (cond ((mezzano.internals.numbers.bignum:bignump object)
+         (mezzano.internals.numbers.bignum:bignum-hash object))
         ((typep object 'ratio)
          (logxor (eql-hash (numerator object))
                  (eql-hash (denominator object))))

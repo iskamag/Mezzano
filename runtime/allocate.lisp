@@ -692,16 +692,6 @@
       (setf (symbol-plist new-sym) (copy-list (symbol-plist symbol))))
     new-sym))
 
-;;; This is used by the bignum code so that bignums and fixnums don't have
-;;; to be directly compared.
-(defun sys.int::%make-bignum-from-fixnum (n)
-  (let ((bignum (sys.int::%make-bignum-of-length 1)))
-    (setf (sys.int::%object-ref-signed-byte-64 bignum 0) n)
-    bignum))
-
-(defun sys.int::%make-bignum-of-length (words)
-  (%allocate-object sys.int::+object-tag-bignum+ words words nil))
-
 (defun %allocate-function-1 (tag data words wiredp)
   (mezzano.supervisor:without-footholds
     (mezzano.supervisor:inhibit-thread-pool-blocking-hijack

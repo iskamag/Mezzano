@@ -385,7 +385,7 @@
 (%define-type-symbol 'complex 'complexp)
 (%define-type-symbol 'real 'realp)
 (%define-type-symbol 'fixnum 'fixnump)
-(%define-type-symbol 'bignum 'bignump)
+(%define-type-symbol 'bignum 'mezzano.internals.numbers.bignum:bignump)
 (%define-type-symbol 'integer 'integerp)
 (%define-type-symbol 'ratio 'mezzano.internals.numbers.ratio:ratiop)
 (%define-type-symbol 'rational 'rationalp)

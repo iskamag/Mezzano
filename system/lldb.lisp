@@ -568,7 +568,7 @@ If TRIM-STEPPER-NOISE is true, then instructions executed as part of the trace p
 
 (defun print-safely-to-string (obj)
   (handler-case
-      (if (bignump obj)
+      (if (mezzano.internals.numbers.bignum:bignump obj)
           ;; Bignums may be non-canonical, which can cause issues.
           (with-output-to-string (s)
             (print-unreadable-object (obj s :identity t)

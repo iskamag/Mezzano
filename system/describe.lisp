@@ -160,9 +160,11 @@
         (t
          (format stream "~S is a bignum, with address ~X~%"
                  object (lisp-object-address object))
-         (format stream "  It is ~D fragments long.~%" (%n-bignum-fragments object))
-         (dotimes (i (%n-bignum-fragments object))
-           (format stream "  ~D: ~16,'0X~%" i (%bignum-fragment object i))))))
+         (format stream "  It is ~D fragments long.~%"
+                 (mezzano.internals.numbers.bignum:n-bignum-fragments object))
+         (dotimes (i (mezzano.internals.numbers.bignum:n-bignum-fragments object))
+           (format stream "  ~D: ~16,'0X~%" i
+                   (mezzano.internals.numbers.bignum:bignum-fragment object i))))))
 
 (defmethod describe-object ((object cons) stream)
   ;; TODO: Identify proper/dotted/circular lists.

@@ -5,7 +5,7 @@
 (declaim (inline integerp))
 (defun integerp (object)
   (or (sys.int::fixnump object)
-      (sys.int::bignump object)))
+      (mezzano.internals.numbers.bignum:bignump object)))
 
 (declaim (inline sys.int::single-float-p sys.int::double-float-p sys.int::short-float-p))
 (defun sys.int::single-float-p (object)
@@ -350,7 +350,7 @@
                  sys.int::most-positive-fixnum-double-float
                  sys.int::most-negative-fixnum-double-float)))
     `(cond ((sys.int::float-nan-p ,the-float) nil)
-           ((sys.int::%bignum-negative-p ,the-bignum)
+           ((mezzano.internals.numbers.bignum:bignum-negative-p ,the-bignum)
             (cond ((,float< ,the-float ,m-n-f-float)
                    (if (,float= ,the-float ,n-inf)
                        ,(if swap-args t nil)
@@ -368,7 +368,7 @@
     (fixnum
      (number-dispatch (y :expected-type real)
        (fixnum (%fixnum-< x y))
-       (bignum (not (sys.int::%bignum-negative-p y)))
+       (bignum (not (mezzano.internals.numbers.bignum:bignum-negative-p y)))
        (ratio (mezzano.internals.numbers.ratio:ratio-< x y))
        (short-float
         (fixnum-float-compare x y short-float nil))
@@ -378,8 +378,8 @@
         (fixnum-float-compare x y double-float nil))))
     (bignum
      (number-dispatch (y :expected-type 'real)
-       (fixnum (sys.int::%bignum-negative-p x))
-       (bignum (sys.int::%%bignum-< x y))
+       (fixnum (mezzano.internals.numbers.bignum:bignum-negative-p x))
+       (bignum (mezzano.internals.numbers.bignum:bignum-< x y))
        (ratio (mezzano.internals.numbers.ratio:ratio-< x y))
        (short-float
         (bignum-float-compare x y short-float nil))
@@ -494,7 +494,7 @@
     (bignum
      (number-dispatch y
        (fixnum nil)
-       (bignum (sys.int::%%bignum-= x y))
+       (bignum (mezzano.internals.numbers.bignum:bignum-= x y))
        (ratio nil)
        (short-float nil)
        (single-float
@@ -845,8 +845,8 @@
 (defun integer-length (integer)
   (cond ((sys.int::fixnump integer)
          (%fixnum-integer-length integer))
-        ((sys.int::bignump integer)
-         (sys.int::%bignum-integer-length integer))
+        ((mezzano.internals.numbers.bignum:bignump integer)
+         (mezzano.internals.numbers.bignum:bignum-integer-length integer))
         (t (error 'type-error :expected-type 'integer :datum integer))))
 
 (declaim (inline left-shift))
@@ -876,8 +876,8 @@
              (error 'storage-condition)))
         ((sys.int::fixnump integer)
          (%fixnum-left-shift integer count))
-        ((sys.int::bignump integer)
-         (sys.int::%bignum-left-shift integer count))
+        ((mezzano.internals.numbers.bignum:bignump integer)
+         (mezzano.internals.numbers.bignum:bignum-left-shift integer count))
         (t
          (check-type integer integer))))
 
@@ -890,8 +890,8 @@
              0))
         ((sys.int::fixnump integer)
          (%fixnum-right-shift integer count))
-        ((sys.int::bignump integer)
-         (sys.int::%bignum-right-shift integer count))
+        ((mezzano.internals.numbers.bignum:bignump integer)
+         (mezzano.internals.numbers.bignum:bignum-right-shift integer count))
         (t
          (check-type integer integer))))
 
@@ -1011,5 +1011,5 @@
 (defun sys.int::unsigned-byte-64-p (object)
   (or (and (sys.int::fixnump object)
            (<= 0 object))
-      (and (sys.int::bignump object)
+      (and (mezzano.internals.numbers.bignum:bignump object)
            (<= 0 object (1- (expt 2 64))))))

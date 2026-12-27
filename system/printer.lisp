@@ -51,15 +51,16 @@
   (cond ((fixnump x)
          (write-unsigned-integer-simple x base stream))
         ;; Make sure small non-canonical bignums print properly.
-        ((and (bignump x)
-              (or (eql (%n-bignum-fragments x) 0)
-                  (and (eql (%n-bignum-fragments x) 1)
-                       (eql (%bignum-fragment x 0) 0))))
+        ((and (mezzano.internals.numbers.bignum:bignump x)
+              (or (eql (mezzano.internals.numbers.bignum:n-bignum-fragments x) 0)
+                  (and (eql (mezzano.internals.numbers.bignum:n-bignum-fragments x) 1)
+                       (eql (mezzano.internals.numbers.bignum:bignum-fragment x 0) 0))))
          (write-char #\0 stream))
-        ((and (bignump x)
-              (eql (%n-bignum-fragments x) 1)
-              (< 0 (%bignum-fragment x 0) base))
-         (write-unsigned-integer-simple (%bignum-fragment x 0) base stream))
+        ((and (mezzano.internals.numbers.bignum:bignump x)
+              (eql (mezzano.internals.numbers.bignum:n-bignum-fragments x) 1)
+              (< 0 (mezzano.internals.numbers.bignum:bignum-fragment x 0) base))
+         (write-unsigned-integer-simple
+          (mezzano.internals.numbers.bignum:bignum-fragment x 0) base stream))
         (t
          (let ((digits (floor (log most-positive-fixnum base))))
            (write-unsigned-integer-outer x base
@@ -69,13 +70,14 @@
 
 (defun write-integer (x &optional (base 10) stream)
   (cond ((and *print-bignums-safely*
-              (bignump x)
-              (>= (%n-bignum-fragments x) 2))
+              (mezzano.internals.numbers.bignum:bignump x)
+              (>= (mezzano.internals.numbers.bignum:n-bignum-fragments x) 2))
          ;; Very large bignum.
          (write-string "#<Bignum" stream)
-         (dotimes (i (%n-bignum-fragments x))
+         (dotimes (i (mezzano.internals.numbers.bignum:n-bignum-fragments x))
            (format stream " ~16,'0X"
-                   (%bignum-fragment x (- (%n-bignum-fragments x) i 1))))
+                   (mezzano.internals.numbers.bignum:bignum-fragment
+                    x (- (mezzano.internals.numbers.bignum:n-bignum-fragments x) i 1))))
          (write-char #\> stream))
         ((= x 0)
          (write-char #\0 stream))

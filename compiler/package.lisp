@@ -1114,6 +1114,32 @@
            #:boole-eqv     #:logandc2       #:logxor
            #:sign-extend))
 
+(defpackage :mezzano.internals.numbers.bignum
+  (:use :cl)
+  (:local-nicknames (:int :mezzano.internals)
+                    (:sys.lap-x86 :mezzano.lap.x86))
+  (:export #:bignum
+           #:bignump
+           #:n-bignum-fragments
+           #:bignum-fragment
+           #:bignum-fragment-signed
+           #:bignum-hash
+           #:bignum-negative-p
+           #:bignum-=
+           #:bignum-<
+           #:bignum-+
+           #:bignum--
+           #:bignum-*
+           #:bignum-logand
+           #:bignum-logior
+           #:bignum-logxor
+           #:bignum-integer-length
+           #:bignum-logcount
+           #:bignum-logbitp
+           #:bignum-left-shift
+           #:bignum-right-shift
+           #:bignum-truncate))
+
 (defpackage :mezzano.internals.numbers.transcendental
   (:use :cl)
   (:local-nicknames (:int :mezzano.internals))
