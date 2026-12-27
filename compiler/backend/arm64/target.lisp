@@ -109,6 +109,9 @@
 (defmethod ra:instruction-clobbers ((instruction ir:forget-multiple-instruction) (architecture c:arm64-target))
   '(:x9))
 
+(defmethod ra:instruction-clobbers ((instruction ir:begin-nlx-instruction) (architecture c:arm64-target))
+  '(:x9))
+
 (defmethod ra:instruction-clobbers ((instruction ir:nlx-entry-instruction) (architecture c:arm64-target))
   '(:x0 :x1 :x2 :x3 :x4 :x5 :x6 :x7
     :x8 :x9 :x10 :x11 :x12 :x13 :x14 :x15

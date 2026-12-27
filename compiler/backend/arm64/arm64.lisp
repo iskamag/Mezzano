@@ -148,14 +148,15 @@
   nil)
 
 (defmethod ir:instruction-inputs ((instruction arm64-casp-instruction))
-  ;; object
-  ;; old-1/old-2
-  ;; new-1/new-2
-  (list (arm64-cas-index instruction)))
+  (list (arm64-cas-index instruction)
+        :x1 ; object
+        :x2 :x3 ; old-1/old-2
+        :x6 :x7)) ; new-1/new-2
 
 (defmethod ir:instruction-outputs ((instruction arm64-casp-instruction))
-  ;; value-1/value-2
-  (list (arm64-cas-result instruction)))
+  (list (arm64-cas-result instruction)
+        ;; value-1/value-2
+        :x2 :x3))
 
 (defmethod ir:replace-all-registers ((instruction arm64-casp-instruction) substitution-function)
   (setf (arm64-cas-result instruction) (funcall substitution-function (arm64-cas-result instruction)))
