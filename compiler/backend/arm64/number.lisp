@@ -295,7 +295,7 @@
 (define-builtin mezzano.compiler::%fast-ub32-left-shift ((integer count) result)
   (cond ((constant-value-p count '(integer 0))
          (let ((count-value (fetch-constant-value count)))
-           (cond ((>= count-value 32)
+           (cond ((>= count-value 64)
                   ;; All bits shifted out.
                   ;; Turn INTEGER into 0.
                   (emit (make-instance 'ir:constant-instruction
@@ -305,7 +305,7 @@
                   (emit (make-instance 'ir:move-instruction
                                        :destination result
                                        :source integer)))
-                 ((eql count-value 31)
+                 ((>= count-value 31)
                   ;; this is the only constant case where a
                   ;; full 63-bit result can be generated.
                   (let ((result-unboxed (make-instance 'ir:virtual-register :kind :integer)))
