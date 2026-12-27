@@ -2119,7 +2119,7 @@
                      (ecase amount
                        (8  #b1100)
                        (16 #b1101))))
-            ((and (member type (:1d :2d))
+            ((and (member type '(:1d :2d))
                   (eql shift :lsl)
                   (eql amount 0))
              (values (if (eql type :2d) 1 0)
