@@ -516,7 +516,8 @@
         (emit `(lap:fmov ,(ir:move-destination instruction) ,(lap::convert-width (ir:move-source instruction) 64))))))))
 
 (defmethod lap-prepass (backend-function (instruction ir:swap-instruction) uses defs)
-  (when (and (eql (lap::register-class (ir:swap-rhs instruction)) :gpr-64)
+  (when (and (member (ir:swap-rhs instruction)
+                     (ra:valid-physical-registers-for-kind :value *target*))
              (not (gethash :swap-slot *prepass-data*)))
     (setf (gethash :swap-slot *prepass-data*) (allocate-stack-slots 1)))
   (when (and (eql (lap::register-class (ir:swap-rhs instruction)) :fp-128)
@@ -530,10 +531,15 @@
       (assert (eql (lap::register-class lhs) (lap::register-class rhs)))
       (ecase (lap::register-class rhs)
         (:gpr-64
-         (let ((slot (gethash :swap-slot *prepass-data*)))
-           (emit-stack-store lhs slot)
-           (emit `(lap:mov ,lhs ,rhs))
-           (emit-stack-load rhs slot)))
+         (cond ((member rhs (ra:valid-physical-registers-for-kind :value *target*))
+                (let ((slot (gethash :swap-slot *prepass-data*)))
+                  (emit-stack-store lhs slot)
+                  (emit `(lap:mov ,lhs ,rhs))
+                  (emit-stack-load rhs slot)))
+               (t
+                (emit `(lap:mov :x12 ,lhs)
+                      `(lap:mov ,lhs ,rhs)
+                      `(lap:mov ,rhs :x12)))))
         (:fp-128
          (let ((slot (gethash :swap-slot-vector *prepass-data*)))
            (emit-stack-store lhs slot)
