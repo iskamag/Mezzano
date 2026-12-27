@@ -156,7 +156,7 @@
   (check-type rehash-size (or (integer 1 *) (float (1.0) *)))
   (check-type rehash-threshold (real 0 1))
   (check-type weakness (member nil :key :value :key-or-value :key-and-value))
-  (setf size (align-up-to-power-of-two size))
+  (setf size (align-up-to-power-of-two (max 1 size)))
   (let ((ht (%make-hash-table :test test
                               :test-function (%coerce-to-callable test)
                               :hash-function (hash-table-test-hash-function test)
