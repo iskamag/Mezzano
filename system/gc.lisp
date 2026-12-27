@@ -489,7 +489,7 @@ This is required to make the GC interrupt safe."
                                      stack-pointer
                                      5)))
         (return-from scavenge-interrupt-stack-frame
-          (scavenge-interrupt-stack-frame interrupt-stack-pointer cycle-kind)))
+          (scavenge-interrupt-stack-frame interrupt-frame-pointer cycle-kind)))
       #+arm64
       (ecase extra-registers
         ((nil))
@@ -571,7 +571,7 @@ This is required to make the GC interrupt safe."
               ;; Frame pointer should be unchanged.
               frame-pointer
               ;; Return address in x30.
-              (memref-unsigned-byte-64 interrupt-frame-pointer 16)
+              (memref-unsigned-byte-64 interrupt-stack-pointer 16)
               cycle-kind))
             ((not framep)
              ;; No frame, carefully pick out the new values.
