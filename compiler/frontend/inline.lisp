@@ -76,7 +76,11 @@
   form)
 
 (defmethod il-form ((form ast-the) architecture)
-  (setf (value form) (il-form (value form) architecture))
+  (let ((value (value form)))
+    (setf (value form)
+          (if (typep value 'ast-call)
+              (il-call value architecture (the-type form))
+              (il-form value architecture))))
   form)
 
 (defmethod il-form ((form ast-unwind-protect) architecture)
@@ -89,13 +93,13 @@
   (il-implicit-progn (targets form) architecture)
   form)
 
-(defun expand-inline-function (form name arg-list architecture)
+(defun expand-inline-function (form name arg-list result-type architecture)
   (multiple-value-bind (inlinep expansion inline-cache-p)
       (c::function-inline-info name)
     (or (when (and (or inlinep
                        (eql (second (assoc name (ast-inline-declarations form) :test #'equal)) 'inline))
                    (not (eql (second (assoc name (ast-inline-declarations form) :test #'equal)) 'notinline))
-                   (not (match-transform form 't architecture)))
+                   (not (match-transform form result-type architecture)))
           (flet ((make-inline-environment ()
                    (c::extend-environment
                     nil
@@ -122,15 +126,18 @@
                             form)))))))
         (when (and inline-cache-p
                    (not (eql (second (assoc name (ast-inline-declarations form) :test #'equal)) 'notinline))
-                   (not (match-transform form 't architecture)))
+                   (not (match-transform form result-type architecture)))
           (ast `(call mezzano.runtime::%funcall
                       ',(mezzano.runtime::make-inline-cache name)
                       ,@arg-list)
                form)))))
 
 (defmethod il-form ((form ast-call) architecture)
+  (il-call form architecture 't))
+
+(defun il-call (form architecture result-type)
   (il-implicit-progn (arguments form) architecture)
-  (let ((inlined-form (expand-inline-function form (name form) (arguments form) architecture)))
+  (let ((inlined-form (expand-inline-function form (name form) (arguments form) result-type architecture)))
     (cond (inlined-form
            (change-made)
            (il-form inlined-form architecture))
