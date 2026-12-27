@@ -373,6 +373,12 @@
   `(the (unsigned-byte 64)
         (call mezzano.runtime::%ub64-right-shift-in-limits ,integer ,count)))
 
+(define-transform mezzano.runtime::left-shift ((integer (unsigned-byte 64)) (count (unsigned-byte 6)))
+    ((:result-type (unsigned-byte 64))
+     (:optimize (= safety 0) (= speed 3)))
+  `(the (unsigned-byte 64)
+        (call c::%ub64-left-shift-in-limits ,integer ,count)))
+
 ;;; (Unsigned-Byte 64) comparisons.
 
 (define-transform eql ((lhs (unsigned-byte 64)) (rhs (unsigned-byte 64)))
@@ -1101,7 +1107,7 @@
   lhs)
 
 (define-transform mezzano.runtime::left-shift ((value (unsigned-byte 32))
-                                               (shift (unsigned-byte 32)))
+                                               (shift (unsigned-byte 5)))
     ((:result-type (unsigned-byte 64)))
   `(call c::%fast-ub32-left-shift ,value ,shift))
 

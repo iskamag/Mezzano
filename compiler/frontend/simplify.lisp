@@ -859,10 +859,13 @@ Returns NIL if there is no THE form.")
               (compiler-valid-subtypep (ast-the-type (second (arguments form))) '(integer * 0)))
          ;; (ash value known-non-positive-integer) => right-shift
          (change-made)
-         (setf (name form) 'mezzano.runtime::right-shift
-               (arguments form) (list (first (arguments form))
-                                      (ast `(call sys.int::binary-- '0 ,(second (arguments form)))
-                                           form)))))
+         (let* ((count (second (arguments form)))
+                (amount (ast `(call sys.int::binary-- '0 ,count) form)))
+           ;; Preserve the bound needed by the word shift transforms.
+           (when (match-transform-argument '(integer -63 0) count)
+             (setf amount (ast `(the (unsigned-byte 6) ,amount) form)))
+           (setf (name form) 'mezzano.runtime::right-shift
+                 (arguments form) (list (first (arguments form)) amount)))))
   form)
 
 (defparameter *mod-n-arithmetic-functions*
