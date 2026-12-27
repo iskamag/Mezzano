@@ -2650,10 +2650,10 @@
           (:4s  (values #b10 1))
           (:2d  (values #b11 1)))
       (check-register-class first-register :fp-128)
-      (loop for i from 1
+      (loop for i from (1+ (register-number first-register))
             for reg in other-registers
             do (check-register-class reg :fp-128)
-               (assert (eql (register-number first-register) (- (register-number reg) i))))
+               (assert (eql (register-number reg) (mod i 32))))
       (ecase mode
         (:base-plus-immediate
          (assert (eql offset 0))
