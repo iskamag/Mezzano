@@ -2297,11 +2297,26 @@ No type information will be provided."
         #.+address-tag-cons+)
        ;; Look for a forwarding pointer.
        (let ((header-byte (memref-unsigned-byte-8 address 0)))
-         (cond ((eql (ldb +tag-field+ header-byte) +tag-gc-forward+)
+         (cond ((eql (logand address +address-semispace+)
+                     (if (logtest address +address-old-generation+)
+                         *old-gen-newspace-bit*
+                         *young-gen-newspace-bit*))
+                ;; A scanned forwarding layout can already point at newspace.
+                (values key t))
+               ((eql (ldb +tag-field+ header-byte) +tag-gc-forward+)
                 ;; Object is still live.
                 (values (%%assemble-value (object-base-address (memref-t address 0))
                                           (%tag-field key))
                         t))
+               ((and (eql address-tag +address-tag-general+)
+                     (instance-or-funcallable-instance-p key)
+                     (layout-new-instance (%instance-layout key)))
+                ;; TRANSPORT-OBJECT follows superseded instances without
+                ;; leaving a GC forwarding word in the old instance. Weak
+                ;; references must follow the same replacement, but must not
+                ;; make it live if no strong reference transported it.
+                (examine-weak-pointer-key
+                 (layout-new-instance (%instance-layout key))))
                ;; Look for a heap number, treat these as live so that
                ;; weak pointers are more useful for arbitrary keys.
                ;; Thinking about EQL caches for GF discriminators.
