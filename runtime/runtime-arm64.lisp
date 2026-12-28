@@ -352,8 +352,7 @@
   (mezzano.lap.arm64:named-tail-call %fixnum-left-shift-slow))
 
 (defun %fixnum-left-shift-slow (integer count)
-  (dotimes (i count integer)
-    (setf integer (+ integer integer))))
+  (mezzano.internals.numbers.bignum:bignum-left-shift integer count))
 
 (declaim (inline sys.int::memref-t-pair))
 (defun sys.int::memref-t-pair (base &optional (index 0))
@@ -769,3 +768,59 @@
   (mezzano.lap.arm64:add :x9 :x9 #.(+ (- sys.int::+tag-object+) 8 (* mezzano.supervisor::+thread-symbol-cache+ 8)))
   (mezzano.lap.arm64:str :x0 (:x28 :x9))
   (mezzano.lap.arm64:ret))
+
+;;; Integer boxing and fixnum multiplication overflow.
+
+(sys.int::define-lap-function sys.int::%%make-bignum-64-x10 ()
+  (:gc :no-frame :layout #*)
+  (mezzano.lap.arm64:stp :x29 :x30 (:pre :sp -16))
+  (:gc :no-frame :layout #*00)
+  (mezzano.lap.arm64:add :x29 :sp :xzr)
+  (:gc :frame)
+  (mezzano.lap.arm64:stp :x10 :x11 (:pre :sp -16))
+  (mezzano.lap.arm64:movz :x5 #.(ash 1 sys.int::+n-fixnum-bits+)) ; fixnum 1
+  (mezzano.lap.arm64:movz :x0 #.(ash 1 sys.int::+n-fixnum-bits+)) ; fixnum 1
+  (mezzano.lap.arm64:named-call mezzano.internals.numbers.bignum::%make-bignum-of-length)
+  (mezzano.lap.arm64:ldp :x10 :x11 (:post :sp 16))
+  (mezzano.lap.arm64:str :x10 (:object :x0 0))
+  (mezzano.lap.arm64:movz :x5 #.(ash 1 sys.int::+n-fixnum-bits+)) ; fixnum 1
+  (mezzano.lap.arm64:add :sp :x29 0)
+  (mezzano.lap.arm64:ldp :x29 :x30 (:post :sp 16))
+  (:gc :no-frame :layout #*)
+  (mezzano.lap.arm64:ret))
+
+(sys.int::define-lap-function sys.int::%%make-bignum-128-x10-x11 ()
+  (:gc :no-frame :layout #*)
+  (mezzano.lap.arm64:stp :x29 :x30 (:pre :sp -16))
+  (:gc :no-frame :layout #*00)
+  (mezzano.lap.arm64:add :x29 :sp :xzr)
+  (:gc :frame)
+  (mezzano.lap.arm64:stp :x10 :x11 (:pre :sp -16))
+  (mezzano.lap.arm64:movz :x5 #.(ash 1 sys.int::+n-fixnum-bits+)) ; fixnum 1
+  (mezzano.lap.arm64:movz :x0 #.(ash 2 sys.int::+n-fixnum-bits+)) ; fixnum 2
+  (mezzano.lap.arm64:named-call mezzano.internals.numbers.bignum::%make-bignum-of-length)
+  (mezzano.lap.arm64:ldp :x10 :x11 (:post :sp 16))
+  (mezzano.lap.arm64:str :x10 (:object :x0 0))
+  (mezzano.lap.arm64:str :x11 (:object :x0 1))
+  (mezzano.lap.arm64:movz :x5 #.(ash 1 sys.int::+n-fixnum-bits+)) ; fixnum 1
+  (mezzano.lap.arm64:add :sp :x29 0)
+  (mezzano.lap.arm64:ldp :x29 :x30 (:post :sp 16))
+  (:gc :no-frame :layout #*)
+  (mezzano.lap.arm64:ret))
+
+(sys.int::define-lap-function sys.int::%%fixnum-multiply-overflow ()
+  ;; Unbox the result. Low part in x10, hi in x11.
+  (mezzano.lap.arm64:extr :x10 :x11 :x10 1)
+  (mezzano.lap.arm64:add :x11 :xzr :x11 :asr 1)
+  ;; Check if the result will fit in 64 bits.
+  ;; Extend low 64 bits to 128 bits.
+  (mezzano.lap.arm64:add :x12 :xzr :x10 :asr 63)
+  ;; Compare with high bits.
+  (mezzano.lap.arm64:subs :xzr :x12 :x11)
+  ;; If they're the same then it'll fit in a 64-bit bignum.
+  (mezzano.lap.arm64:b.ne RESULT128)
+  ;; 64-bit result
+  (mezzano.lap.arm64:named-tail-call sys.int::%%make-bignum-64-x10)
+  RESULT128
+  ;; 128-bit result
+  (mezzano.lap.arm64:named-tail-call sys.int::%%make-bignum-128-x10-x11))

@@ -570,9 +570,16 @@ If TRIM-STEPPER-NOISE is true, then instructions executed as part of the trace p
   (handler-case
       (if (mezzano.internals.numbers.bignum:bignump obj)
           ;; Bignums may be non-canonical, which can cause issues.
-          (with-output-to-string (s)
-            (print-unreadable-object (obj s :identity t)
-              (format s "a-bignum ~A" (%%canonicalize-bignum obj))))
+          ;; Canonicalization changes its input, so copy the inspected object.
+          (let* ((length (mezzano.internals.numbers.bignum:n-bignum-fragments obj))
+                 (copy (mezzano.internals.numbers.bignum::%make-bignum-of-length length)))
+            (dotimes (i length)
+              (setf (mezzano.internals.numbers.bignum:bignum-fragment copy i)
+                    (mezzano.internals.numbers.bignum:bignum-fragment obj i)))
+            (with-output-to-string (s)
+              (print-unreadable-object (obj s :identity t)
+                (format s "a-bignum ~A"
+                        (mezzano.internals.numbers.bignum::bignum-canonicalize copy)))))
           (format nil "~S" obj))
     (error ()
       (with-output-to-string (s)

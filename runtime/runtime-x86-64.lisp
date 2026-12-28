@@ -808,8 +808,7 @@ the GC must be deferred during FILL-WORDS."
   (sys.lap-x86:jmp (:named-call %fixnum-left-shift-slow)))
 
 (defun %fixnum-left-shift-slow (integer count)
-  (dotimes (i count integer)
-    (setf integer (+ integer integer))))
+  (mezzano.internals.numbers.bignum:bignum-left-shift integer count))
 
 ;; Avoid a trip through FUNCTION-REFERENCE.
 (sys.int::define-lap-function sys.int::get-raise-undefined-function-fref (())
@@ -817,3 +816,60 @@ the GC must be deferred during FILL-WORDS."
   (sys.lap-x86:mov64 :r8 (:function sys.int::raise-undefined-function))
   (sys.lap-x86:mov32 :ecx #.(ash 1 sys.int::+n-fixnum-bits+))
   (sys.lap-x86:ret))
+
+;;; Integer boxing and fixnum multiplication overflow.
+
+(sys.int::define-lap-function sys.int::%%make-bignum-128-rdx-rax ()
+  (:gc :no-frame :layout #*0)
+  (sys.lap-x86:push :rbp)
+  (:gc :no-frame :layout #*00)
+  (sys.lap-x86:mov64 :rbp :rsp)
+  (:gc :frame)
+  (sys.lap-x86:push :rdx)
+  (sys.lap-x86:push :rax)
+  (sys.lap-x86:mov64 :rcx #.(ash 1 sys.int::+n-fixnum-bits+)) ; fixnum 1
+  (sys.lap-x86:mov64 :r8 #.(ash 2 sys.int::+n-fixnum-bits+)) ; fixnum 2
+  (sys.lap-x86:call (:named-call mezzano.internals.numbers.bignum::%make-bignum-of-length))
+  (sys.lap-x86:pop (:object :r8 0))
+  (sys.lap-x86:pop (:object :r8 1))
+  (sys.lap-x86:mov32 :ecx #.(ash 1 sys.int::+n-fixnum-bits+)) ; fixnum 1
+  (sys.lap-x86:leave)
+  (:gc :no-frame :layout #*0)
+  (sys.lap-x86:ret))
+
+(sys.int::define-lap-function sys.int::%%make-bignum-64-rax ()
+  (:gc :no-frame :layout #*0)
+  (sys.lap-x86:push :rbp)
+  (:gc :no-frame :layout #*00)
+  (sys.lap-x86:mov64 :rbp :rsp)
+  (:gc :frame)
+  (sys.lap-x86:push 0)
+  (sys.lap-x86:push :rax)
+  (sys.lap-x86:mov64 :rcx #.(ash 1 sys.int::+n-fixnum-bits+)) ; fixnum 1
+  (sys.lap-x86:mov64 :r8 #.(ash 1 sys.int::+n-fixnum-bits+)) ; fixnum 1
+  (sys.lap-x86:call (:named-call mezzano.internals.numbers.bignum::%make-bignum-of-length))
+  (sys.lap-x86:pop (:object :r8 0))
+  (sys.lap-x86:mov32 :ecx #.(ash 1 sys.int::+n-fixnum-bits+)) ; fixnum 1
+  (sys.lap-x86:leave)
+  (:gc :no-frame :layout #*0)
+  (sys.lap-x86:ret))
+
+(sys.int::define-lap-function sys.int::%%fixnum-multiply-overflow ()
+  (:gc :no-frame :layout #*0)
+  ;; Unbox the result.
+  (sys.lap-x86:shrd64 :rax :rdx #.sys.int::+n-fixnum-bits+)
+  (sys.lap-x86:sar64 :rdx #.sys.int::+n-fixnum-bits+)
+  ;; Check if the result will fit in 64 bits.
+  ;; Save the high bits.
+  (sys.lap-x86:mov64 :rcx :rdx)
+  ;; Extend low 64 bits to 128 bits.
+  (sys.lap-x86:cqo)
+  ;; If they're the same then it'll fit in a 64-bit bignum.
+  (sys.lap-x86:cmp64 :rcx :rdx)
+  (sys.lap-x86:jne RESULT128)
+  ;; 64-bit result
+  (sys.lap-x86:jmp (:named-call sys.int::%%make-bignum-64-rax))
+  RESULT128
+  ;; Restore high bits.
+  (sys.lap-x86:mov64 :rdx :rcx)
+  (sys.lap-x86:jmp (:named-call sys.int::%%make-bignum-128-rdx-rax)))

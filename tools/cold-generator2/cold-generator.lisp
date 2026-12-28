@@ -114,8 +114,6 @@
     "system/numbers/complex.lisp"
     "system/numbers/bignum.lisp"
     "system/numbers/float.lisp"
-    ("system/numbers/bignum-x86-64.lisp" :x86-64)
-    ("system/numbers/bignum-arm64.lisp" :arm64)
     "system/numbers/numbers.lisp"
     "system/gc.lisp"
     "system/weak-objects.lisp"

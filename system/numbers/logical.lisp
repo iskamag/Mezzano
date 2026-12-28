@@ -117,16 +117,7 @@
                 (cond ((and (int::fixnump x)
                             (int::fixnump y))
                        (error "FIXNUM/FIXNUM case hit ~S." ',name))
-                      ((and (int::fixnump x)
-                            (mezzano.internals.numbers.bignum:bignump y))
-                       (,bignum-name
-                        (mezzano.internals.numbers.bignum::%make-bignum-from-fixnum x) y))
-                      ((and (mezzano.internals.numbers.bignum:bignump x)
-                            (int::fixnump y))
-                       (,bignum-name
-                        x (mezzano.internals.numbers.bignum::%make-bignum-from-fixnum y)))
-                      ((and (mezzano.internals.numbers.bignum:bignump x)
-                            (mezzano.internals.numbers.bignum:bignump y))
+                      ((and (integerp x) (integerp y))
                        (,bignum-name x y))
                       (t (check-type x integer)
                          (check-type y integer)
@@ -156,14 +147,7 @@
 
 (defun logcount (integer)
   (check-type integer integer)
-  (when (minusp integer)
-    (setf integer (lognot integer)))
-  (do ((n 0))
-      ((eql integer 0)
-       n)
-    (when (logtest integer 1)
-      (incf n))
-    (setf integer (ash integer -1))))
+  (mezzano.internals.numbers.bignum:bignum-logcount integer))
 
 (declaim (inline logandc1))
 (defun logandc1 (integer-1 integer-2)

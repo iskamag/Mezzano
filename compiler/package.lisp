@@ -1121,8 +1121,7 @@
 
 (defpackage :mezzano.internals.numbers.bignum
   (:use :cl)
-  (:local-nicknames (:int :mezzano.internals)
-                    (:sys.lap-x86 :mezzano.lap.x86))
+  (:local-nicknames (:int :mezzano.internals))
   (:export #:bignum
            #:bignump
            #:n-bignum-fragments

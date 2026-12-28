@@ -2070,3 +2070,163 @@
     (emit (make-instance 'ir:box-fixnum-instruction
                          :source result-unboxed
                          :destination result))))
+
+;;; Bignum word arithmetic.
+
+(define-builtin sys.int::%bignum-add-with-carry ((a b carry) (low high))
+  (let ((a-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (b-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (carry-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (low-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (high-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (byte (make-instance 'ir:virtual-register :kind :integer)))
+    (emit (make-instance 'ir:unbox-unsigned-byte-64-instruction
+                         :source a
+                         :destination a-unboxed))
+    (emit (make-instance 'ir:unbox-unsigned-byte-64-instruction
+                         :source b
+                         :destination b-unboxed))
+    (emit (make-instance 'ir:unbox-unsigned-byte-64-instruction
+                         :source carry
+                         :destination carry-unboxed))
+    (emit (make-instance 'x86-instruction
+                         :opcode 'lap:bt64
+                         :operands (list carry-unboxed 0)
+                         :inputs (list carry-unboxed)
+                         :outputs '()))
+    (emit (make-instance 'x86-fake-three-operand-instruction
+                         :opcode 'lap:adc64
+                         :result low-unboxed
+                         :lhs a-unboxed
+                         :rhs b-unboxed))
+    (emit (make-instance 'x86-instruction
+                         :opcode 'lap:setc
+                         :operands (list `(:gp-8 ,byte))
+                         :inputs '()
+                         :outputs (list byte)))
+    (emit (make-instance 'x86-instruction
+                         :opcode 'lap:movzx8
+                         :operands (list `(:gp-32 ,high-unboxed) `(:gp-8 ,byte))
+                         :inputs (list byte)
+                         :outputs (list high-unboxed)))
+    (emit (make-instance 'ir:box-unsigned-byte-64-instruction
+                         :source low-unboxed
+                         :destination low))
+    (emit (make-instance 'ir:box-unsigned-byte-64-instruction
+                         :source high-unboxed
+                         :destination high))))
+
+(define-builtin sys.int::%bignum-sub-with-borrow ((a b borrow) (low high))
+  (let ((a-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (b-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (borrow-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (low-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (high-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (byte (make-instance 'ir:virtual-register :kind :integer)))
+    (emit (make-instance 'ir:unbox-unsigned-byte-64-instruction
+                         :source a
+                         :destination a-unboxed))
+    (emit (make-instance 'ir:unbox-unsigned-byte-64-instruction
+                         :source b
+                         :destination b-unboxed))
+    (emit (make-instance 'ir:unbox-unsigned-byte-64-instruction
+                         :source borrow
+                         :destination borrow-unboxed))
+    (emit (make-instance 'x86-instruction
+                         :opcode 'lap:bt64
+                         :operands (list borrow-unboxed 0)
+                         :inputs (list borrow-unboxed)
+                         :outputs '()))
+    (emit (make-instance 'x86-fake-three-operand-instruction
+                         :opcode 'lap:sbb64
+                         :result low-unboxed
+                         :lhs a-unboxed
+                         :rhs b-unboxed))
+    (emit (make-instance 'x86-instruction
+                         :opcode 'lap:setc
+                         :operands (list `(:gp-8 ,byte))
+                         :inputs nil
+                         :outputs (list byte)))
+    (emit (make-instance 'x86-instruction
+                         :opcode 'lap:movzx8
+                         :operands (list `(:gp-32 ,high-unboxed) `(:gp-8 ,byte))
+                         :inputs (list byte)
+                         :outputs (list high-unboxed)))
+    (emit (make-instance 'ir:box-unsigned-byte-64-instruction
+                         :source low-unboxed
+                         :destination low))
+    (emit (make-instance 'ir:box-unsigned-byte-64-instruction
+                         :source high-unboxed
+                         :destination high))))
+
+(define-builtin sys.int::%bignum-mul-wide ((a b) (low high))
+  (let ((a-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (b-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (low-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (high-unboxed (make-instance 'ir:virtual-register :kind :integer)))
+    (emit (make-instance 'ir:unbox-unsigned-byte-64-instruction
+                         :source a
+                         :destination a-unboxed))
+    (emit (make-instance 'ir:unbox-unsigned-byte-64-instruction
+                         :source b
+                         :destination b-unboxed))
+    (emit (make-instance 'ir:move-instruction
+                         :source a-unboxed
+                         :destination :rax))
+    (emit (make-instance 'x86-instruction
+                         :opcode 'lap:mul64
+                         :operands (list b-unboxed)
+                         :inputs (list :rax b-unboxed)
+                         :outputs '(:rax :rdx)))
+    (emit (make-instance 'ir:move-instruction
+                         :source :rax
+                         :destination low-unboxed))
+    (emit (make-instance 'ir:move-instruction
+                         :source :rdx
+                         :destination high-unboxed))
+    (emit (make-instance 'ir:box-unsigned-byte-64-instruction
+                         :source low-unboxed
+                         :destination low))
+    (emit (make-instance 'ir:box-unsigned-byte-64-instruction
+                         :source high-unboxed
+                         :destination high))))
+
+;; HIGH must be less than DIVISOR so the quotient fits in one fragment.
+(define-builtin sys.int::%bignum-div-wide ((high low divisor) (quot rem))
+  (let ((high-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (low-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (divisor-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (quot-unboxed (make-instance 'ir:virtual-register :kind :integer))
+        (rem-unboxed (make-instance 'ir:virtual-register :kind :integer)))
+    (emit (make-instance 'ir:unbox-unsigned-byte-64-instruction
+                         :source high
+                         :destination high-unboxed))
+    (emit (make-instance 'ir:unbox-unsigned-byte-64-instruction
+                         :source low
+                         :destination low-unboxed))
+    (emit (make-instance 'ir:unbox-unsigned-byte-64-instruction
+                         :source divisor
+                         :destination divisor-unboxed))
+    (emit (make-instance 'ir:move-instruction
+                         :source high-unboxed
+                         :destination :rdx))
+    (emit (make-instance 'ir:move-instruction
+                         :source low-unboxed
+                         :destination :rax))
+    (emit (make-instance 'x86-instruction
+                         :opcode 'lap:div64
+                         :operands (list divisor-unboxed)
+                         :inputs (list :rax :rdx divisor-unboxed)
+                         :outputs '(:rax :rdx)))
+    (emit (make-instance 'ir:move-instruction
+                         :source :rax
+                         :destination quot-unboxed))
+    (emit (make-instance 'ir:move-instruction
+                         :source :rdx
+                         :destination rem-unboxed))
+    (emit (make-instance 'ir:box-unsigned-byte-64-instruction
+                         :source quot-unboxed
+                         :destination quot))
+    (emit (make-instance 'ir:box-unsigned-byte-64-instruction
+                         :source rem-unboxed
+                         :destination rem))))
