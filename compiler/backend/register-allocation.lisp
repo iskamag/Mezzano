@@ -1,15 +1,15 @@
-;;;; Linear-scan register allocator.
+;;;; Register allocation directly from SSA.
 
 (in-package :mezzano.compiler.backend.register-allocator)
 
-(defvar *log* nil)
+(deftype physical-register ()
+  'keyword)
 
 (defgeneric target-argument-registers (target))
 (defgeneric target-return-register (target))
 (defgeneric target-funcall-register (target))
 (defgeneric target-count-register (target))
 
-(defgeneric architectural-physical-registers (architecture))
 (defgeneric valid-physical-registers-for-kind (kind architecture))
 
 (defgeneric instruction-clobbers (instruction architecture)
@@ -20,1145 +20,1271 @@
   (:method ((i ir:move-instruction) a) t)
   (:documentation "Can input and output registers share the same physical register?"))
 
-(defgeneric allow-memory-operand-p (instruction operand architecture)
-  ;; Instructions don't support memory operands by default.
-  (:method (i o a)
-    nil))
-
-;; Can foo/bar register kinds be mixed in spill/fill code?
-(defgeneric spill/fill-register-kinds-compatible (kind1 kind2 architecture)
-  (:method (kind1 kind2 architecture)
-    (eql kind1 kind2)))
-
 (defgeneric adjust-register-for-vreg-width (kind physical architecture)
   (:method (k p a)
     p))
 
-#|
-;; Original recursive implementation.
-;; Uses too much stack space when compiling Ironclad.
-(defun instructions-reverse-postorder (backend-function)
-  "Return instructions in reverse postorder."
-  (let ((visited (make-hash-table :test 'eq))
-        (order '()))
-    (labels ((visit (inst)
-               (let ((additional '())
-                     (block-order '()))
-                 (loop
-                    (setf (gethash inst visited) t)
-                    (push inst block-order)
-                    (when (typep inst 'ir:terminator-instruction)
-                      (dolist (succ (union (ir::successors backend-function inst)
-                                           additional))
-                        (when (not (gethash succ visited))
-                          (visit succ)))
-                      (setf order (append (reverse block-order)
-                                          order))
-                      (return))
-                    (when (typep inst 'ir:begin-nlx-instruction)
-                      (setf additional (union additional
-                                              (ir:begin-nlx-targets inst))))
-                    (setf inst (ir:next-instruction backend-function inst))))))
-      (visit (ir:first-instruction backend-function)))
-    order))
-|#
+;;; Keep the phis until we know where each value lives. Walk backwards
+;;; from uses to definitions to find the live inputs of each block.
+;;; Within a block, collect next uses backwards, then assign registers
+;;; and rewrite instructions forwards. The first incoming edge chooses
+;;; the entry locations. Each edge supplies them with a parallel copy.
+;;; Defer edge copies that write to the stack until we know which
+;;; virtual registers share a spill slot.
 
-(defun instructions-reverse-postorder (backend-function)
-  (let ((visited (make-hash-table :test 'eq))
-        (order '())
-        (stack (make-array 128 :adjustable t :fill-pointer 0)))
-    ;; instruction, additional-basic-blocks, block-instruction-order, at-end.
-    (vector-push-extend (list (ir:first-instruction backend-function) '() '() nil) stack)
-    (setf (gethash (ir:first-instruction backend-function) visited) t)
-    (loop
-       (when (eql (length stack) 0) (return))
-       (let ((current (aref stack (1- (length stack)))))
-         (loop
-              (let ((inst (first current)))
-                (when (fourth current) ; at-end, just finishing up.
-                  (setf order (append (reverse (third current))
-                                      order))
-                  (vector-pop stack)
-                  (return))
-                (push inst (third current))
-                (when (typep inst 'ir:terminator-instruction)
-                  (dolist (succ (reverse
-                                 (union (ir:successors backend-function inst)
-                                        (second current))))
-                    (when (not (gethash succ visited))
-                      (setf (gethash succ visited) t)
-                      (vector-push-extend (list succ '() '() nil) stack)))
-                  (setf (fourth current) t)
-                  (return))
-                (when (typep inst 'ir:begin-nlx-instruction)
-                  (setf (second current) (union (second current)
-                                                (ir:begin-nlx-targets inst))))
-                (setf (first current) (ir:next-instruction backend-function inst))))))
-    order))
+(defgeneric tied-input-index (instruction)
+  (:method (instruction) nil)
+  (:documentation "Return the zero-based index of the input that must share the
+output register, or NIL if the instruction has no such constraint."))
 
-(defun all-virtual-registers (backend-function)
-  (let ((regs '()))
+(defgeneric lower-tied-instruction (instruction)
+  (:documentation "Rewrite INSTRUCTION in place after register allocation has
+copied the tied input into the output register or reused its register."))
+
+(defgeneric register-unit (register target)
+  (:method (register target) register)
+  (:documentation "Return the common physical register used to track aliases
+of REGISTER, for example RCX for CL. Keep the operand width on the instruction."))
+
+(defgeneric scalar-save-kind (target)
+  (:documentation "Return the spill kind for preserving a scratch register
+during a scalar floating-point stack copy. Its upper lanes may hold live
+vector data."))
+
+(defgeneric efficient-swap-instruction-p (kind target)
+  (:method (kind target) nil)
+  (:documentation "Return true to prefer a swap over moves through a spare
+register of KIND. The allocator can always use a swap if no register is free."))
+
+(defgeneric callee-saved-value-registers (target)
+  (:method (target) '())
+  (:documentation "Return the list of :VALUE registers that retain their contents
+across ordinary calls, VALUES and MULTIPLE-VALUE-BIND. Functions with a non-local
+exit cannot rely on these registers surviving a call."))
+
+(defun canonicalize-nlx-values (backend-function target)
+  (let ((return-reg (target-return-register target)))
     (ir:do-instructions (inst backend-function)
-      (dolist (out (ir::instruction-outputs inst))
-        (when (typep out 'ir:virtual-register)
-          (pushnew out regs))))
-    regs))
+      (when (typep inst 'ir:nlx-entry-instruction)
+        (ir:insert-after backend-function inst
+                         (make-instance 'ir:move-instruction
+                                        :destination (ir:nlx-entry-value inst)
+                                        :source return-reg))
+        (setf (ir:nlx-entry-value inst) return-reg))
+      (when (typep inst 'ir:invoke-nlx-instruction)
+        (ir:insert-before backend-function inst
+                          (make-instance 'ir:move-instruction
+                                         :destination return-reg
+                                         :source (ir:invoke-nlx-value inst)))
+        (setf (ir:invoke-nlx-value inst) return-reg)))))
 
-(defclass live-range ()
-  ((%vreg :initarg :vreg :reader live-range-vreg)
-   (%vreg-id :initarg :vreg-id :reader live-range-vreg-id)
-   ;; Start & end (inclusive) of this range, in allocator order.
-   (%start :initarg :start :reader live-range-start)
-   (%end :initarg :end :reader live-range-end)
-   ;; Physical registers this range conflicts with and cannot be allocated in.
-   (%conflicts :initarg :conflicts :reader live-range-conflicts)
-   ;; Zombie ranges cover areas where the vreg is effectively dead, but
-   ;; kept alive because it is associated with some live variable and needed
-   ;; for debugging.
-   ;; The register allocator always spills these ranges.
-   (%zombie :initarg :zombie :reader live-range-zombie)))
+(defstruct (ssa-value (:constructor make-ssa-value (vreg)))
+  vreg
+  definition
+  readers
+  ;; Number of the first other block with a non-debug use, in code order.
+  first-external-use
+  crosses-call
+  ;; Local state, valid during the forward walk of one block.
+  uses
+  ;; Set to the current block when a successor needs this value.
+  through
+  register
+  ;; Keep the input register even if a late output evicts this value.
+  operand
+  ;; A valid stack copy can coexist with a register copy.
+  saved
+  hint)
 
-(defmethod print-object ((object live-range) stream)
+;; Values and blocks refer to one another. Keep diagnostics bounded even
+;; when an assertion prints its arguments with *PRINT-CIRCLE* disabled.
+(defmethod print-object ((object ssa-value) stream)
   (print-unreadable-object (object stream :type t :identity t)
-    (format stream "~S ~S-~S ~:S"
-            (live-range-vreg object)
-            (live-range-start object) (live-range-end object)
-            (live-range-conflicts object))
-    (when (live-range-zombie object)
-      (format stream " [zombie]"))))
+    (prin1 (ssa-value-vreg object) stream)))
 
-;;; Pass 1: Order & number instructions. (instructions-reverse-postorder)
-;;; Pass 2: Compute live ranges & preg conflicts. (build-live-ranges)
-;;; Pass 3: Linear scan allocation. (linear-scan-allocate)
-;;; Spilled vregs get instantaneous ranges at use points.
-;;; When vreg is spilled, use points before the spill will
-;;; use the previously allocated preg at use points. Points
-;;; after will use allocation at instantaneous ranges.
-;;; Pass 4: Rewrite code, insert load/stores. (apply-register-allocation)
+(defstruct (ssa-op (:constructor make-ssa-op (instruction inputs outputs)))
+  instruction
+  inputs
+  outputs
+  ;; Fixed inputs live on entry, including any outstanding multiple values.
+  reserved
+  ;; Fixed registers live on exit, and those written later in this block.
+  fixed-after
+  fixed-later
+  next-call
+  ;; Stack slots that can be reused after this instruction.
+  deaths
+  bindings)
 
-(deftype physical-register ()
-  'keyword)
+(defstruct (ssa-block (:constructor make-ssa-block ()))
+  number
+  last-back-edge
+  ops
+  predecessors
+  successors
+  phis
+  live-in
+  ;; T during block ordering, then the last value traced through this block.
+  visited
+  multiple
+  bindings
+  ;; Each entry is (value location saved). An assigned entry can be empty.
+  entry
+  assigned
+  contains-call)
 
-(defun instruction-all-clobbers (inst architecture mv-flow live-in live-out)
-  (let ((clobbers '()))
-    (dolist (reg (ir::instruction-inputs inst))
-      (when (typep reg 'physical-register)
-        (pushnew reg clobbers)))
-    (dolist (reg (ir::instruction-outputs inst))
-      (when (typep reg 'physical-register)
-        (pushnew reg clobbers)))
-    (setf clobbers (union (instruction-clobbers inst architecture)
-                          clobbers))
-    (when (eql (gethash inst mv-flow) :multiple)
-      (pushnew (target-count-register architecture) clobbers)
-      (setf clobbers (union (target-argument-registers architecture)
-                            clobbers)))
-    (dolist (reg (gethash inst live-in))
-      (when (typep reg 'physical-register)
-        (pushnew reg clobbers)))
-    (dolist (reg (gethash inst live-out))
-      (when (typep reg 'physical-register)
-        (pushnew reg clobbers)))
-    clobbers))
+(defmethod print-object ((object ssa-block) stream)
+  (print-unreadable-object (object stream :type t :identity t)
+    (prin1 (ssa-block-number object) stream)))
 
-(defun virtual-registers-touched-by-instruction (inst live-in live-out)
-  (let ((result '()))
-    (flet ((frob (values)
-             (dolist (x values)
-               (when (typep x 'ir:virtual-register)
-                 (pushnew x result :test 'eq)))))
-      (frob (gethash inst live-in))
-      (frob (gethash inst live-out))
-      ;; If a vreg isn't used, then it won't show up in the liveness maps.
-      ;; Scan the instruction's outputs to catch this.
-      (frob (ir::instruction-outputs inst)))
-    result))
+(defstruct (ssa-allocator (:constructor make-ssa-allocator (function target)))
+  function
+  target
+  (values (make-hash-table :test 'eq))
+  order
+  (debug-map (make-hash-table :test 'eq))
+  (spill-locations (make-hash-table :test 'eq))
+  (stack-layout (make-array 8 :adjustable t :fill-pointer 0))
+  pinned
+  nlx
+  callee-saved
+  pending-edges
+  scratch-slots
+  block
+  residents
+  bindings
+  layout
+  instruction)
 
-(defclass linear-allocator ()
-  ((%vreg-to-id-table :initarg :vreg-to-id :reader allocator-vreg-to-id-table)
-   (%id-vreg-table :initarg :id-to-vreg :reader allocator-id-to-vreg-table)
-   (%function :initarg :function :reader allocator-backend-function)
-   (%ordering :initarg :ordering :reader allocator-instruction-ordering)
-   (%instruction-to-index-table :initarg :instruction-to-index-table :reader allocator-instruction-to-index-table)
-   (%architecture :initarg :architecture :reader allocator-architecture)
-   (%live-in :initarg :live-in :reader allocator-live-in)
-   (%live-out :initarg :live-out :reader allocator-live-out)
-   (%mv-flow :initarg :mv-flow :reader allocator-mv-flow)
-   ;; Stored reversed, with the next range at the end, so the next range can be vector-pop'd off.
-   (%ranges :accessor allocator-remaining-ranges)
-   (%vreg-ranges :accessor allocator-vreg-ranges)
-   (%vreg-hints :accessor allocator-vreg-hints)
-   (%active :accessor allocator-active-ranges)
-   (%free-registers :accessor allocator-free-registers)
-   (%spilled :accessor allocator-spilled-ranges)
-   (%allocations :accessor allocator-range-allocations)
-   (%instants :accessor allocator-instantaneous-allocations)
-   (%cfg-preds :initarg :cfg-preds :reader allocator-cfg-preds)
-   (%instruction-clobbers :initarg :instruction-clobbers :reader allocator-instruction-clobbers)
-   (%range-starts :initarg :range-starts :accessor allocator-range-starts)
-   (%debug-variable-value-map :initarg :debug-variable-value-map :accessor allocator-debug-variable-value-map)
-   (%max-debug-p :initarg :max-debug-p :reader max-debug-p)))
+(defun ssa-operand (allocator operand)
+  (typecase operand
+    (ir:virtual-register
+     (let ((table (ssa-allocator-values allocator)))
+       (or (gethash operand table)
+           (let ((value (make-ssa-value operand)))
+             ;; Keep slot and edge copy order independent of hash order.
+             (push value (ssa-allocator-order allocator))
+             (setf (gethash operand table) value)))))
+    (t operand)))
 
-(defun program-ordering (backend-function)
-  (let ((order '()))
-    (ir:do-instructions (inst backend-function)
-      (push inst order))
+(defun ssa-value-kind (value)
+  (ir:virtual-register-kind (ssa-value-vreg value)))
+
+(defun ssa-registers (allocator value)
+  (valid-physical-registers-for-kind (ssa-value-kind value) (ssa-allocator-target allocator)))
+
+(defun collect-ssa-blocks (allocator)
+  (let ((function (ssa-allocator-function allocator))
+        (labels (make-hash-table :test 'eq))
+        (blocks '())
+        (number 0)
+        (after-nlx nil)
+        (block nil))
+    (flet ((operand (x)
+             (ssa-operand allocator x)))
+      (ir:do-instructions (inst function)
+        (let ((inputs (mapcar #'operand (ir:instruction-inputs inst)))
+              (outputs (mapcar #'operand (ir:instruction-outputs inst))))
+          ;; End the allocator's block at BEGIN-NLX. The normal path
+          ;; continues at the next instruction, even without a label.
+          (when (or after-nlx (typep inst '(or ir:label ir:argument-setup-instruction)))
+            (setf block (make-ssa-block))
+            (setf (ssa-block-number block) (incf number))
+            (setf (gethash inst labels) block)
+            (push block blocks)
+            (when (typep inst 'ir:label)
+              (setf (ssa-block-phis block) outputs)))
+          (setf after-nlx (typep inst 'ir:begin-nlx-instruction))
+          (when after-nlx
+            (setf (ssa-allocator-nlx allocator) t))
+          (when (typep inst '(or ir::base-call-instruction ir:values-instruction))
+            (setf (ssa-block-contains-call block) t))
+          (dolist (in inputs)
+            (when (and (ssa-value-p in)
+                       (not (eql (ssa-value-definition in) block)))
+              (unless (or (ssa-value-first-external-use in)
+                          (typep inst 'ir:debug-instruction))
+                (setf (ssa-value-first-external-use in) (ssa-block-number block)))
+              (unless (eql (first (ssa-value-readers in)) block)
+                (push block (ssa-value-readers in)))))
+          ;; Inputs precede outputs, including on the defining instruction.
+          ;; A use before a local definition recorded this block as a reader.
+          (dolist (out outputs)
+            (when (ssa-value-p out)
+              (when (ssa-value-definition out)
+                (error "Multiple definitions of ~S at ~S. First defined in block ~D."
+                       (ssa-value-vreg out) inst
+                       (ssa-block-number (ssa-value-definition out))))
+              (assert (not (eql (first (ssa-value-readers out)) block))
+                      (inst out)
+                      "Use of ~S before its definition at ~S."
+                      (ssa-value-vreg out) inst)
+              (setf (ssa-value-definition out) block)))
+          (push (make-ssa-op inst inputs outputs) (ssa-block-ops block)))))
+    (dolist (bb blocks)
+      (let ((term (ssa-op-instruction (first (ssa-block-ops bb)))))
+        (dolist (succ (ir:successors function term))
+          (let ((target (gethash succ labels)))
+            ;; Blocks are still in reverse instruction order. The first
+            ;; backwards edge to a label is the last one in the code.
+            (when (and (>= (ssa-block-number bb) (ssa-block-number target))
+                       (not (ssa-block-last-back-edge target)))
+              (setf (ssa-block-last-back-edge target) (ssa-block-number bb)))
+            (pushnew target (ssa-block-successors bb))
+            (pushnew bb (ssa-block-predecessors target)))))
+      (setf (ssa-block-ops bb) (nreverse (ssa-block-ops bb))))
+    ;; A call in a function with a non-local exit can clobber even the
+    ;; callee-saved registers.
+    (unless (ssa-allocator-nlx allocator)
+      (setf (ssa-allocator-callee-saved allocator)
+            (callee-saved-value-registers (ssa-allocator-target allocator))))
+    (nreverse blocks)))
+
+;;; Lexical bindings are uses independent of the computational uses. They
+;;; carry the source variable and representation along with the SSA value.
+
+(defun update-ssa-binding (bindings op)
+  (let* ((inst (ssa-op-instruction op))
+         (var (ir:debug-variable inst)))
+    (etypecase inst
+      (ir:debug-unbind-variable-instruction
+       (assert (eql var (caar bindings)))
+       (rest bindings))
+      (ir:debug-bind-variable-instruction
+       (cons (list var (first (ssa-op-inputs op)) (ir::debug-representation inst))
+             bindings))
+      (ir:debug-update-variable-instruction
+       (loop for entry in bindings
+             collect (if (eql (first entry) var)
+                         (list var (first (ssa-op-inputs op)) (ir::debug-representation inst))
+                         entry))))))
+
+(defun ssa-entry-bindings (block incoming)
+  ;; A variable updated by a phi has a different incoming value on each
+  ;; edge. The label itself must describe the result of the parallel copy.
+  (loop for op in (rest (ssa-block-ops block))
+        while (typep (ssa-op-instruction op) 'ir:debug-update-variable-instruction)
+        when (member (first (ssa-op-inputs op)) (ssa-block-phis block))
+          do (setf incoming (update-ssa-binding incoming op)))
+  incoming)
+
+(defun order-ssa-blocks (blocks target)
+  "Visit blocks from the entry using a stack. Push each block only once.
+Each block follows its dominators, but a join can precede some of its
+predecessors. The first incoming edge fixes the entry locations during
+allocation. Later edges must supply the values in those locations."
+  ;; Carry lexical bindings and multiple values together. This avoids a
+  ;; separate instruction walk and a hash entry per instruction.
+  (let ((pending (list (first blocks)))
+        (registers (cons (target-count-register target) (target-argument-registers target)))
+        (order '()))
+    (setf (ssa-block-visited (first blocks)) t)
+    (loop while pending
+          for block = (pop pending)
+          for bindings = (ssa-block-bindings block)
+          for multiple = (ssa-block-multiple block)
+          do (push block order)
+             (dolist (entry bindings)
+               (let ((value (second entry)))
+                 (when (and (ssa-value-p value)
+                            (not (eql (ssa-value-definition value) block)))
+                   (push block (ssa-value-readers value)))))
+             (dolist (op (ssa-block-ops block))
+               (let ((inst (ssa-op-instruction op)))
+                 (when (typep inst 'ir:debug-instruction)
+                   (setf bindings (update-ssa-binding bindings op))
+                   (setf (ssa-op-bindings op) bindings))
+                 (when multiple
+                   (setf (ssa-op-reserved op) registers))
+                 (cond ((ir:consumes-multiple-p inst)
+                        (assert multiple)
+                        (setf multiple (ir:produces-multiple-p inst)))
+                       (multiple
+                        (assert (ir::multiple-value-safe-p inst target)))
+                       (t
+                        (setf multiple (ir:produces-multiple-p inst))))))
+             (dolist (succ (ssa-block-successors block))
+               (let ((incoming (ssa-entry-bindings succ bindings)))
+                 (cond ((ssa-block-visited succ)
+                        (assert (eql (ssa-block-multiple succ) multiple))
+                        (assert (equal (ssa-block-bindings succ) incoming)))
+                       (t
+                        (setf (ssa-block-multiple succ) multiple)
+                        (setf (ssa-block-bindings succ) incoming)
+                        (setf (ssa-block-visited succ) t)
+                        (push succ pending))))))
+    (assert (= (length order) (length blocks)))
     (nreverse order)))
 
-(defun number-virtual-registers (backend-function)
-  (let ((vreg-to-id (make-hash-table :test 'eq))
-        (id-to-vreg (make-array 64 :adjustable t :fill-pointer 0)))
-    (flet ((add (reg)
-             (when (and (typep reg 'ir:virtual-register)
-                        (not (gethash reg vreg-to-id nil)))
-               (setf (gethash reg vreg-to-id) (vector-push-extend reg id-to-vreg)))))
-      (ir:do-instructions (inst backend-function)
-        (mapc #'add (ir:instruction-inputs inst))
-        (mapc #'add (ir:instruction-outputs inst))))
-    (values vreg-to-id id-to-vreg)))
+(defun compute-ssa-live-ins (allocator)
+  ;; Every value has a unique definition. Propagate each use backwards
+  ;; only as far as that definition. Jump arguments are reads in the
+  ;; predecessor. Label parameters are definitions in the successor.
+  (loop for value in (ssa-allocator-order allocator)
+        for definition = (ssa-value-definition value)
+        for pending = (ssa-value-readers value)
+        do (assert definition (value)
+                   "No definition for ~S." (ssa-value-vreg value))
+           (loop while pending
+                 for block = (pop pending)
+                 unless (or (eql block definition)
+                            (eql (ssa-block-visited block) value))
+                   ;; If any path bypasses the definition, this walk
+                   ;; reaches the function entry. This checks dominance
+                   ;; without building a separate dominator tree.
+                   do (assert (ssa-block-predecessors block) (value)
+                              "Definition of ~S does not dominate all uses."
+                              (ssa-value-vreg value))
+                      (setf (ssa-block-visited block) value)
+                      (push value (ssa-block-live-in block))
+                      (dolist (pred (ssa-block-predecessors block))
+                        ;; The value is live on both sides of every call
+                        ;; in this predecessor, unless it starts here.
+                        (when (and (ssa-block-contains-call pred)
+                                   (not (eql pred definition)))
+                          (setf (ssa-value-crosses-call value) t))
+                        (push pred pending)))))
 
-(deftype vreg-id () 'fixnum)
+(defun ssa-fixed-inputs (inst target)
+  (typecase inst
+    (ir:return-instruction
+     (list (target-return-register target)))
+    ((or ir:funcall-instruction ir:funcall-multiple-instruction ir:tail-funcall-instruction)
+     (cons (target-funcall-register target) (target-argument-registers target)))
+    ((or ir:multiple-value-funcall-instruction ir:multiple-value-funcall-multiple-instruction)
+     (list (target-funcall-register target)))
+    (t
+     (target-argument-registers target))))
 
-(defun make-linear-allocator (backend-function architecture &key ordering)
-  (multiple-value-bind (basic-blocks bb-preds bb-succs)
-      (ir::build-cfg backend-function)
-    (declare (ignore basic-blocks bb-succs))
-    (multiple-value-bind (live-in live-out)
-        (ir::compute-liveness backend-function architecture)
-      ;; Construct the debug map & remove debug instructions after computing liveness
-      ;; so that live ranges extend to the debug instructions (and the beginning of their zombie ranges).
-      (let ((debug-map (ir::build-debug-variable-value-map backend-function)))
-        (ir::remove-debug-variable-instructions backend-function)
-        (let* ((order (if ordering
-                          (funcall ordering backend-function)
-                          (instructions-reverse-postorder backend-function)))
-               (instruction-to-index-table (make-hash-table :test 'eq))
-               (mv-flow (ir::multiple-value-flow backend-function architecture))
-               (clobbers (make-hash-table :test 'eq)))
-          (loop
-             for i from 0
-             for inst in order
-             do
-               (setf (gethash inst clobbers) (instruction-all-clobbers inst architecture mv-flow live-in live-out))
-               (setf (gethash inst instruction-to-index-table) i))
-          (multiple-value-bind (vreg-to-id id-to-vreg)
-              (number-virtual-registers backend-function)
-            (make-instance 'linear-allocator
-                           :function backend-function
-                           :ordering order
-                           :instruction-to-index-table instruction-to-index-table
-                           :architecture architecture
-                           :live-in live-in
-                           :live-out live-out
-                           :mv-flow mv-flow
-                           :cfg-preds bb-preds
-                           :instruction-clobbers clobbers
-                           :debug-variable-value-map debug-map
-                           :max-debug-p (= (mezzano.compiler.frontend::optimize-quality (ir::ast backend-function) 'debug) 3)
-                           :vreg-to-id vreg-to-id
-                           :id-to-vreg id-to-vreg)))))))
+(defun hint-ssa-inputs (op block target)
+  ;; Propagate fixed uses back through a chain of tied operations.
+  ;; A jump to a previously assigned header also supplies preferences
+  ;; for the next iteration of a loop.
+  (let ((inst (ssa-op-instruction op))
+        (inputs (ssa-op-inputs op)))
+    (flet ((hint (value reg)
+             (when (and (ssa-value-p value) (keywordp reg))
+               (setf (ssa-value-hint value) reg))))
+      (typecase inst
+        ((or ir::base-call-instruction ir:return-instruction ir:values-instruction)
+         (loop for value in inputs
+               for reg in (ssa-fixed-inputs inst target)
+               do (hint value reg)))
+        (ir:jump-instruction
+         (let ((succ (first (ssa-block-successors block))))
+           (when (and inputs (ssa-block-assigned succ))
+             (loop for (phi location) in (ssa-block-entry succ)
+                   when (eql (ssa-value-definition phi) succ)
+                     do (hint (pop inputs) location)))))
+        (t
+         (let ((index (if (typep inst 'ir:move-instruction) 0 (tied-input-index inst)))
+               (out (first (ssa-op-outputs op))))
+           (when index
+             (hint (nth index inputs) (if (ssa-value-p out) (ssa-value-hint out) out)))))))))
 
-(defun virtual-registers-used-by-debug-info (allocator inst)
-  (if (max-debug-p allocator)
-      (mapcar #'second (gethash inst (allocator-debug-variable-value-map allocator)))
-      '()))
+(defun prepare-ssa-block (allocator block)
+  ;; Positions count down to the terminator. A larger number means an
+  ;; earlier use. Track fixed inputs back to their physical definitions.
+  (let* ((target (ssa-allocator-target allocator))
+         (fixed '())
+         (later '())
+         (next-call nil)
+         (ops (nreverse (ssa-block-ops block))))
+    (dolist (succ (ssa-block-successors block))
+      (dolist (value (ssa-block-live-in succ))
+        (setf (ssa-value-through value) block)))
+    (loop for op in ops
+          for position from 0
+          for inst = (ssa-op-instruction op)
+          do (setf (ssa-op-fixed-after op) fixed)
+             (setf (ssa-op-fixed-later op) later)
+             (setf (ssa-op-next-call op) next-call)
+             (typecase inst
+               ((or ir::base-call-instruction ir:values-instruction)
+                (setf next-call position)))
+             (dolist (out (ssa-op-outputs op))
+               (when (keywordp out)
+                 (let ((reg (register-unit out target)))
+                   (pushnew reg later)
+                   (setf fixed (remove reg fixed)))))
+             (dolist (in (ssa-op-inputs op))
+               (cond ((ssa-value-p in)
+                      (unless (ssa-value-uses in)
+                        (setf (ssa-value-hint in) nil))
+                      (push position (ssa-value-uses in)))
+                     ((keywordp in)
+                      (pushnew (register-unit in target) fixed))))
+             (hint-ssa-inputs op block target)
+             (setf (ssa-op-reserved op)
+                   (if (ssa-op-reserved op)
+                       (append fixed (ssa-op-reserved op))
+                       fixed)))
+    (setf (ssa-block-ops block) (nreverse ops))))
 
-(defun build-live-ranges (allocator)
-  (let* ((vreg-to-id (allocator-vreg-to-id-table allocator))
-         (ranges (make-array 128 :adjustable t :fill-pointer 0))
-         (vreg-ranges (make-hash-table :test 'eq))
-         (ordering (allocator-instruction-ordering allocator))
-         (live-in (allocator-live-in allocator))
-         (live-out (allocator-live-out allocator))
-         (active-vregs '())
-         (active-zombie-vregs '())
-         (vreg-liveness-start (make-hash-table :test 'eq))
-         (vreg-conflicts (make-hash-table :test 'eq))
-         (vreg-move-hint (make-hash-table :test 'eq))
-         (arch (allocator-architecture allocator))
-         (arch-phys-regs (architectural-physical-registers arch))
-         (arg-regs (target-argument-registers arch))
-         (funcall-reg (target-funcall-register arch))
-         (starts (make-hash-table))
-         (valid-pregs-cache-kind nil)
-         (valid-pregs-cache-regs nil))
-    (labels ((valid-pregs (vreg)
-               ;; V-P-R-F-K uses multiple dispatch with EQL specializers, slow.
-               ;; Use a simple cache to mitigate this.
-               (let ((kind (ir:virtual-register-kind vreg)))
-                 (cond ((eql kind valid-pregs-cache-kind)
-                        valid-pregs-cache-regs)
+;;; Physical locations and the debugger.
+
+(defun ssa-location (value)
+  (or (ssa-value-register value)
+      (progn
+        (assert (ssa-value-saved value))
+        (ssa-value-vreg value))))
+
+(defun ssa-slot (allocator vreg)
+  ;; Keep the virtual register as the slot name until all spills are known.
+  (setf (gethash vreg (ssa-allocator-spill-locations allocator)) :pending)
+  vreg)
+
+(defun extend-ssa-frame (allocator kind)
+  (let ((layout (ssa-allocator-stack-layout allocator)))
+    (when (member kind '(:sse :advsimd))
+      (vector-push-extend :pad layout))
+    (vector-push-extend kind layout)))
+
+(defun assign-ssa-slots (allocator blocks)
+  ;; Blocks are visited after their dominators. On entry only the live
+  ;; imports need to retain their slots. Assign the remaining slots to
+  ;; definitions in this block, keeping raw data separate from roots.
+  (let* ((slots (ssa-allocator-spill-locations allocator))
+         (layout (ssa-allocator-stack-layout allocator)))
+    ;; A call can leave the region without executing any of the normal
+    ;; successors. Never reuse slots visible to the non-local exit.
+    (dolist (vreg (ssa-allocator-pinned allocator))
+      (setf (gethash vreg slots) (extend-ssa-frame allocator (ir:virtual-register-kind vreg))))
+    (unless (zerop (hash-table-count slots))
+      (let ((owners (make-array (* 2 (hash-table-count slots)) :initial-element nil))
+            (start (length layout)))
+        (dolist (block blocks)
+          (dolist (value (ssa-block-live-in block))
+            (let ((index (gethash (ssa-value-vreg value) slots)))
+              (when index
+                (assert (not (eql (aref owners index) block)))
+                (setf (aref owners index) block))))
+          (dolist (op (ssa-block-ops block))
+            (dolist (value (ssa-op-outputs op))
+              (when (and (ssa-value-p value)
+                         (eql (gethash (ssa-value-vreg value) slots) :pending))
+                (let* ((kind (ssa-value-kind value))
+                       (index (or (loop for i from start below (length layout)
+                                        when (and (eql kind (aref layout i))
+                                                  (not (eql (aref owners i) block)))
+                                          return i)
+                                  (extend-ssa-frame allocator kind))))
+                  (setf (gethash (ssa-value-vreg value) slots) index)
+                  (setf (aref owners index) block))))
+            ;; Release slots after this instruction. In particular, an
+            ;; outgoing stack argument must survive through the call.
+            (dolist (value (ssa-op-deaths op))
+              (setf (aref owners (gethash (ssa-value-vreg value) slots)) nil))))))))
+
+(defun make-ssa-debug-layout (bindings &optional entry)
+  ;; The debugger and the delta encoder expect outermost bindings first.
+  ;; Prefer the stable stack copy over a temporary register on reload.
+  (let ((layout '()))
+    (loop for (variable value repr) in bindings
+          for incoming = (and entry (assoc value entry))
+          for saved = (and (ssa-value-p value)
+                           (if entry (third incoming) (ssa-value-saved value)))
+          for location = (cond ((typep value 'ir:virtual-register) value)
+                               (saved (ssa-value-vreg value))
+                               (incoming (second incoming))
+                               (t (ssa-location value)))
+          do (push (list variable location repr) layout))
+    layout))
+
+(defun ssa-debug-layout (allocator)
+  (or (ssa-allocator-layout allocator)
+      (setf (ssa-allocator-layout allocator)
+            (make-ssa-debug-layout (ssa-allocator-bindings allocator)))))
+
+(defun record-ssa-layout (allocator inst &optional (layout (ssa-debug-layout allocator)))
+  (when layout
+    (setf (gethash inst (ssa-allocator-debug-map allocator)) layout)))
+
+(defun ssa-debug-use-p (allocator value)
+  (find value (ssa-allocator-bindings allocator) :key #'second))
+
+(defun invalidate-ssa-debug-layout (allocator value)
+  ;; Only search the bindings if we have a cached layout to invalidate.
+  (when (and (ssa-allocator-layout allocator)
+             (ssa-debug-use-p allocator value))
+    (setf (ssa-allocator-layout allocator) nil)))
+
+(defun ssa-live-p (allocator value)
+  (or (ssa-value-uses value)
+      (eql (ssa-value-through value) (ssa-allocator-block allocator))
+      (ssa-debug-use-p allocator value)))
+
+(defun ssa-copy-instruction (source destination)
+  (cond ((typep source 'ir:virtual-register)
+         (assert (keywordp destination))
+         (make-instance 'ir:fill-instruction
+                        :source source
+                        :destination destination))
+        ((typep destination 'ir:virtual-register)
+         (make-instance 'ir:spill-instruction
+                        :source source
+                        :destination destination))
+        (t
+         (make-instance 'ir:move-instruction
+                        :source source
+                        :destination destination))))
+
+(defun emit-ssa-copy (allocator source destination)
+  (unless (eql source destination)
+    (let ((move (ssa-copy-instruction source destination)))
+      (record-ssa-layout allocator move)
+      (ir:insert-before (ssa-allocator-function allocator)
+                        (ssa-allocator-instruction allocator)
+                        move))))
+
+(defun save-ssa-value (allocator value)
+  (unless (ssa-value-saved value)
+    (emit-ssa-copy allocator (ssa-value-register value)
+                   (ssa-slot allocator (ssa-value-vreg value)))
+    (setf (ssa-value-saved value) t)
+    (invalidate-ssa-debug-layout allocator value)))
+
+(defun release-ssa-register (allocator value)
+  (when (ssa-value-register value)
+    (setf (ssa-allocator-residents allocator)
+          (delete value (ssa-allocator-residents allocator)))
+    (setf (ssa-value-register value) nil)
+    (unless (ssa-value-saved value)
+      (invalidate-ssa-debug-layout allocator value))))
+
+(defun occupy-ssa-register (allocator value register)
+  (setf (ssa-value-register value) register)
+  (push value (ssa-allocator-residents allocator))
+  (unless (ssa-value-saved value)
+    (invalidate-ssa-debug-layout allocator value)))
+
+(defun ssa-occupant (allocator register)
+  (find register (ssa-allocator-residents allocator) :key #'ssa-value-register))
+
+(defun evict-ssa-value (allocator value)
+  (when (ssa-live-p allocator value)
+    (save-ssa-value allocator value))
+  (release-ssa-register allocator value))
+
+(defun make-room-for-ssa-constant (allocator reg reserved)
+  ;; Place outgoing arguments in their preferred registers before loading
+  ;; a constant. This avoids a cycle of swaps just before a call.
+  (let ((other (ssa-occupant allocator reg)))
+    (or (not other)
+        (let ((hint (ssa-value-hint other)))
+          (when (and hint
+                     (not (eql hint reg))
+                     (not (member hint reserved))
+                     (member hint (ssa-registers allocator other))
+                     (make-room-for-ssa-constant allocator hint (cons reg reserved)))
+            (emit-ssa-copy allocator reg hint)
+            (setf (ssa-value-register other) hint)
+            (setf (ssa-allocator-layout allocator) nil)
+            t)))))
+
+(defun ssa-used-across-call-p (allocator op value)
+  ;; A call in a transit block, or a call before our next local use.
+  ;; Positions count down to zero at the end of the block.
+  (let ((call (ssa-op-next-call op)))
+    (or (ssa-value-crosses-call value)
+        (and call
+             (or (and (ssa-value-uses value)
+                      (< (first (ssa-value-uses value)) call))
+                 (and (ssa-value-first-external-use value)
+                      (eql (ssa-value-through value) (ssa-allocator-block allocator))))))))
+
+(defun choose-ssa-register (allocator op value reserved)
+  (let ((registers (ssa-registers allocator value))
+        (hint (ssa-value-hint value))
+        (free nil)
+        (victim nil))
+    (when (and (ssa-allocator-callee-saved allocator)
+               (eql (ssa-value-kind value) :value)
+               (ssa-used-across-call-p allocator op value))
+      (dolist (reg (ssa-allocator-callee-saved allocator))
+        (unless (or (member reg reserved)
+                    (ssa-occupant allocator reg))
+          (return-from choose-ssa-register reg))))
+    (when (and hint (member hint registers) (not (member hint reserved)))
+      (let ((other (ssa-occupant allocator hint)))
+        (when (or (not other)
+                  ;; An occupant needed only after a call will have to
+                  ;; be spilled anyway. Use its register for the argument.
+                  (and (ssa-op-next-call op)
+                       (< (or (first (ssa-value-uses other)) -1)
+                          (ssa-op-next-call op)))
+                  (and (not (ssa-value-uses other))
+                       (or (ssa-value-saved other)
+                           (not (eql (ssa-value-through other) (ssa-allocator-block allocator))))))
+          (when other
+            (evict-ssa-value allocator other))
+          (return-from choose-ssa-register hint))
+        (when (and (typep (ssa-allocator-instruction allocator) 'ir:constant-instruction)
+                   (make-room-for-ssa-constant allocator hint reserved))
+          (return-from choose-ssa-register hint))))
+    (dolist (reg registers)
+      (unless (member reg reserved)
+        (let ((other (ssa-occupant allocator reg)))
+          ;; Avoid a later fixed definition, e.g. the shift count in RCX.
+          ;; Use the register if the alternative would be to spill.
+          (unless other
+            (unless (member reg (ssa-op-fixed-later op))
+              (return-from choose-ssa-register reg))
+            (setf free reg))
+          ;; Prefer a free eviction. Within each group keep the value
+          ;; used soonest. Local use positions count down to zero.
+          (when (and (not free)
+                     (or (not victim)
+                         (if (eql (ssa-value-saved other) (ssa-value-saved victim))
+                             (< (or (first (ssa-value-uses other)) -1)
+                                (or (first (ssa-value-uses victim)) -1))
+                             (ssa-value-saved other))))
+            (setf victim other)))))
+    (when free
+      (return-from choose-ssa-register free))
+    (assert victim)
+    (prog1 (ssa-value-register victim)
+      (evict-ssa-value allocator victim))))
+
+;;; A parallel copy is a list of (destination . source) pairs. Locations
+;;; are physical registers or virtual registers naming stack slots.
+
+(defun ssa-layout-before-copy (layout destination source swap)
+  (if (or (find destination layout :key #'second)
+          (and swap (find source layout :key #'second)))
+      (loop for entry in layout
+            for (variable location repr) = entry
+            collect (cond ((eql location destination)
+                           (list variable source repr))
+                          ((and swap (eql location source))
+                           (list variable destination repr))
+                          (t entry)))
+      layout))
+
+(defun ssa-cycle-register (allocator destination reserved entry layout)
+  ;; Use the kind of the value we are saving. DESTINATION is the final
+  ;; destination of that value after the cycle has been resolved.
+  ;; Without a block entry all register destinations are :VALUE arguments
+  ;; or preserved values. RESERVED includes arguments already in place.
+  (let* ((target (ssa-allocator-target allocator))
+         (kind (if entry
+                   (ssa-value-kind (first (find destination entry :key #'second)))
+                   :value)))
+    (unless (efficient-swap-instruction-p kind target)
+      ;; All remaining sources are also destinations. Protect the full
+      ;; destination state, including registers that needed no move.
+      ;; Avoid introducing a callee save just to break a cycle.
+      (loop with callee-saved = (callee-saved-value-registers target)
+            for reg in (valid-physical-registers-for-kind kind target)
+            unless (or (member reg reserved)
+                       (member reg callee-saved)
+                       (find reg entry :key #'second)
+                       (find reg layout :key #'second))
+              return reg))))
+
+(defun resolve-ssa-copies (allocator copies layout reserved &optional entry)
+  ;; Build in reverse order so that the layout at the destination can
+  ;; be followed back over each move, including a temporary in a cycle.
+  (let ((edits '()))
+    (labels ((copy-one (src dst)
+               (push (list (ssa-copy-instruction src dst) dst src) edits))
+             (temporary (kind)
+               (let ((tmp (make-instance 'ir:virtual-register :kind kind)))
+                 (setf (gethash tmp (ssa-allocator-spill-locations allocator))
+                       (extend-ssa-frame allocator kind))
+                 tmp))
+             (scratch-slot (kind)
+               ;; These saves are local to one transfer. A cycle can
+               ;; need a separate temporary while the scratch is live.
+               (or (getf (ssa-allocator-scratch-slots allocator) kind)
+                   (setf (getf (ssa-allocator-scratch-slots allocator) kind)
+                         (temporary kind))))
+             (transfer (src dst)
+               (cond ((and (typep src 'ir:virtual-register)
+                           (typep dst 'ir:virtual-register))
+                      ;; Preserve the scratch register, including all
+                      ;; lanes if a scalar and a vector share a bank.
+                      (let* ((kind (ir:virtual-register-kind src))
+                             (target (ssa-allocator-target allocator))
+                             ;; The result count and arguments may still
+                             ;; hold multiple values on this edge.
+                             (scratch (find-if-not
+                                       (lambda (reg)
+                                         (or (eql reg (target-count-register target))
+                                             (member reg (target-argument-registers target))))
+                                       (valid-physical-registers-for-kind kind target)))
+                             (save (scratch-slot (if (member kind '(:single-float :double-float))
+                                                     (scalar-save-kind target)
+                                                     kind))))
+                        (copy-one scratch save)
+                        (copy-one src scratch)
+                        (copy-one scratch dst)
+                        (copy-one save scratch)))
+                     (t
+                      (copy-one src dst)))))
+      (loop while copies
+            for ready = (find-if (lambda (copy)
+                                   (not (find (car copy) copies :key #'cdr)))
+                                 copies)
+            do (cond (ready
+                      (transfer (cdr ready) (car ready))
+                      (setf copies (delete ready copies)))
+                     (t
+                      ;; Only disjoint cycles remain. Break a stack cycle
+                      ;; at a slot so we know the width of the saved value.
+                      (let* ((copy (or (find-if-not #'keywordp copies :key #'car)
+                                       (first copies)))
+                             (dst (car copy))
+                             (src (cdr copy))
+                             (reader (rassoc dst copies))
+                             (temp (if (keywordp dst)
+                                       (ssa-cycle-register allocator (car reader) reserved entry layout)
+                                       (temporary (ir:virtual-register-kind dst)))))
+                        (setf copies (delete copy copies))
+                        (cond (temp
+                               (transfer dst temp)
+                               (transfer src dst))
+                              (t
+                               (push (list (make-instance 'ir:swap-instruction
+                                                          :lhs dst
+                                                          :rhs src)
+                                           dst src t)
+                                     edits)))
+                        ;; Exactly one remaining copy needs the old contents
+                        ;; of DST. A swap may have put them in place already.
+                        (setf (cdr reader) (or temp src))
+                        (when (eql (car reader) (cdr reader))
+                          (setf copies (delete reader copies)))))))
+      (let ((next (ssa-allocator-instruction allocator)))
+        (loop for (inst dst src swap) in edits
+              do (setf layout (ssa-layout-before-copy layout dst src swap))
+                 (record-ssa-layout allocator inst layout)
+                 (ir:insert-before (ssa-allocator-function allocator) next inst)
+                 (setf next inst))))))
+
+;;; Assign a single register state to each block. A branch has no
+;;; critical edges here. Only a jump can need reconciliation.
+
+(defun assign-ssa-entry (allocator block arguments reserved)
+  (let* ((entry '())
+         (used reserved)
+         (end (ssa-block-last-back-edge block))
+         (pressure (if end
+                       (+ (length (ssa-block-live-in block))
+                          (length (ssa-block-phis block)))
+                       0))
+         (join (rest (ssa-block-predecessors block)))
+         (across-call (some #'ssa-block-contains-call (ssa-block-predecessors block))))
+    (dolist (value (ssa-block-live-in block))
+      ;; Across a call the incoming value is already in memory. Keep it
+      ;; there at the join instead of filling it just to spill it again.
+      ;; Give values kept only for debugging a stable location too.
+      ;; If a live input also seeds a phi, let the phi inherit the
+      ;; register. The original value can keep its slot on back edges.
+      (let ((reg (ssa-value-register value))
+            (saved (ssa-value-saved value)))
+        (cond ((and reg
+                    (ssa-value-first-external-use value)
+                    (not (and join
+                              (or saved
+                                  ;; A value first read after a busy loop can
+                                  ;; stay on the stack for all iterations.
+                                  (and end
+                                       (> (ssa-value-first-external-use value) end)
+                                       (>= pressure (length (ssa-registers allocator value))))
+                                  (and (or across-call (ssa-value-crosses-call value))
+                                       (not (member reg (ssa-allocator-callee-saved allocator))))
+                                  (member value arguments)))))
+               (push reg used)
+               (push (list value reg saved) entry))
+              (t
+               (unless saved
+                 ;; A jump includes this spill in its parallel copy.
+                 (if (typep (ssa-allocator-instruction allocator) 'ir:jump-instruction)
+                     (ssa-slot allocator (ssa-value-vreg value))
+                     (save-ssa-value allocator value)))
+               (push (list value (ssa-value-vreg value) t) entry)))))
+    (loop for phi in (ssa-block-phis block)
+          for arg in arguments
+          for source = (ssa-value-register arg)
+          for preferred = (and (ssa-allocator-callee-saved allocator)
+                               (eql (ssa-value-kind phi) :value)
+                               (or across-call
+                                   (ssa-block-contains-call block)
+                                   (ssa-value-crosses-call phi))
+                               (find-if-not (lambda (reg) (member reg used))
+                                            (ssa-allocator-callee-saved allocator)))
+          for reg = (or preferred
+                        (and source (not (member source used)) source)
+                        (find-if-not (lambda (r) (member r used))
+                                     (ssa-registers allocator phi)))
+          do (when reg
+               (push reg used))
+             (push (list phi (or reg (ssa-slot allocator (ssa-value-vreg phi))) (not reg))
+                   entry))
+    (setf (ssa-block-entry block) (nreverse entry))
+    (setf (ssa-block-assigned block) t)))
+
+(defun finish-ssa-edge (allocator block op)
+  (let* ((inst (ssa-op-instruction op))
+         (jump (typep inst 'ir:jump-instruction))
+         (arguments (and jump (ssa-op-inputs op))))
+    (assert (or jump (null (rest (ssa-block-predecessors block)))))
+    (unless (ssa-block-assigned block)
+      (assign-ssa-entry allocator block arguments (ssa-op-reserved op)))
+    (when jump
+      (let ((entry (ssa-block-entry block))
+            (copies '()))
+        (loop for (value dst) in entry
+              for source = (if (eql (ssa-value-definition value) block)
+                               (pop arguments)
+                               value)
+              for src = (ssa-location source)
+              unless (or (eql dst src)
+                         (and (eql dst (ssa-value-vreg source))
+                              (ssa-value-saved source)))
+                do (push (cons dst src) copies))
+        (assert (endp arguments))
+        (let ((layout (make-ssa-debug-layout (ssa-block-bindings block) entry)))
+          (cond ((some (lambda (edge) (typep (car edge) 'ir:virtual-register)) copies)
+                 ;; Distinct slot names can alias after frame allocation.
+                 (push (list inst copies layout (ssa-op-reserved op) entry)
+                       (ssa-allocator-pending-edges allocator)))
+                (copies
+                 (resolve-ssa-copies allocator copies layout (ssa-op-reserved op) entry)))
+          (record-ssa-layout allocator inst layout)))
+      (setf (ir::jump-values inst) nil))))
+
+(defun resolve-ssa-stack-edges (allocator)
+  ;; Give each physical stack slot a single name for the parallel copy.
+  (when (ssa-allocator-pending-edges allocator)
+    (let ((slots (ssa-allocator-spill-locations allocator))
+          (names (make-array (length (ssa-allocator-stack-layout allocator))
+                             :initial-element nil)))
+      (flet ((location (loc)
+               (if (typep loc 'ir:virtual-register)
+                   (let ((i (gethash loc slots)))
+                     (or (aref names i) (setf (aref names i) loc)))
+                   loc)))
+        (loop for (inst copies layout reserved entry) in (ssa-allocator-pending-edges allocator)
+              do (setf (ssa-allocator-instruction allocator) inst)
+                 (resolve-ssa-copies
+                  allocator
+                  (loop for (dst . src) in copies
+                        for to = (location dst)
+                        for from = (location src)
+                        unless (eql to from)
+                          collect (cons to from))
+                  (loop for (var loc repr) in layout
+                        collect (list var (location loc) repr))
+                  reserved entry))))))
+
+(defun enter-ssa-block (allocator block)
+  (setf (ssa-allocator-block allocator) block)
+  (setf (ssa-allocator-residents allocator) nil)
+  (setf (ssa-allocator-bindings allocator) (ssa-block-bindings block))
+  (setf (ssa-allocator-layout allocator) nil)
+  (loop for (value location saved) in (ssa-block-entry block)
+        do (setf (ssa-value-saved value) saved)
+           (setf (ssa-value-register value) nil)
+           (when (keywordp location)
+             (occupy-ssa-register allocator value location))))
+
+;;; Handle arguments and results as fixed operands, without creating
+;;; intermediate virtual moves. Argument count, rest and excess arguments
+;;; are written directly into their stack slots by the prologue.
+
+(defun assign-ssa-arguments (allocator op)
+  (let* ((inst (ssa-op-instruction op))
+         (target (ssa-allocator-target allocator))
+         (regs (target-argument-registers target)))
+    (flet ((assign (vreg reg)
+             (let ((value (ssa-operand allocator vreg)))
+               (when (or (ssa-live-p allocator value)
+                         (and (not reg) (typep inst 'ir:multiple-value-bind-instruction)))
+                 (cond (reg
+                        (occupy-ssa-register allocator value reg))
                        (t
-                        (let ((regs (valid-physical-registers-for-kind kind arch)))
-                          (setf valid-pregs-cache-kind kind
-                                valid-pregs-cache-regs regs)
-                          regs)))))
-             (add-range (vreg end zombiep)
-               (when (not zombiep)
-                 (setf (gethash vreg vreg-conflicts) (union (gethash vreg vreg-conflicts)
-                                                            (set-difference arch-phys-regs
-                                                                            (valid-pregs vreg)))))
-               (let* ((start (gethash vreg vreg-liveness-start))
-                      (range (make-instance 'live-range
-                                            :vreg vreg
-                                            :vreg-id (gethash vreg vreg-to-id)
-                                            :start start
-                                            :end end
-                                            :conflicts (if zombiep '() (gethash vreg vreg-conflicts))
-                                            :zombie zombiep)))
-                 (when (not ir::*shut-up*)
-                   (format t " Add range ~S~%" range))
-                 (push range (gethash start starts '()))
-                 (vector-push-extend range ranges)
-                 (push range (gethash vreg vreg-ranges)))))
-      (loop
-         for range-start from 0
-         for inst in ordering
-         do
-           (let* ((clobbers (gethash inst (allocator-instruction-clobbers allocator)))
-                  (vregs (virtual-registers-touched-by-instruction inst live-in live-out))
-                  (newly-live-vregs (set-difference vregs active-vregs))
-                  (newly-dead-vregs (set-difference active-vregs vregs))
-                  (debug-vregs (virtual-registers-used-by-debug-info allocator inst))
-                  (zombie-vregs (set-difference debug-vregs vregs))
-                  (newly-live-zombie-vregs (set-difference zombie-vregs active-zombie-vregs))
-                  (newly-dead-zombie-vregs (set-difference active-zombie-vregs zombie-vregs)))
-             (when (not ir::*shut-up*)
-               (format t "~D:" range-start)
-               (ir::print-instruction inst)
-               (format t "active: ~:S~%" active-vregs)
-               (format t "vregs: ~:S~%" vregs)
-               (format t "newly live: ~:S~%" newly-live-vregs)
-               (format t "newly dead: ~:S~%" newly-dead-vregs)
-               (format t "debug-vregs: ~:S~%" debug-vregs)
-               (format t "zombie-vregs: ~:S~%" zombie-vregs)
-               (format t "newly live zombie: ~:S~%" newly-live-zombie-vregs)
-               (format t "newly dead zombie: ~:S~%" newly-dead-zombie-vregs))
-             ;; Process vregs that have just become dead.
-             (let ((range-end (1- range-start)))
-               (dolist (vreg newly-dead-vregs)
-                 (add-range vreg range-end nil)))
-             ;; And zombie vregs that have just become dead.
-             (let ((range-end (1- range-start)))
-               (dolist (vreg newly-dead-zombie-vregs)
-                 (add-range vreg range-end t)))
-             ;; Process vregs that have just become live.
-             (dolist (vreg newly-live-vregs)
-               (setf (gethash vreg vreg-liveness-start) range-start)
-               (setf (gethash vreg vreg-conflicts) '()))
-             ;; and zombie vregs that have just become live.
-             (dolist (vreg newly-live-zombie-vregs)
-               (setf (gethash vreg vreg-liveness-start) range-start))
-             (setf active-vregs vregs)
-             (setf active-zombie-vregs zombie-vregs)
-             (dolist (vreg active-vregs)
-               ;; Update conflicts for this vreg.
-               ;; Don't conflict source/destination of move instructions.
-               ;; #'linear-scan-allocator specializes this.
-               (when (not (and (typep inst 'ir:move-instruction)
-                               (or (eql (ir:move-source inst) vreg)
-                                   (eql (ir:move-destination inst) vreg))))
-                 (dolist (preg clobbers)
-                   (pushnew preg (gethash vreg vreg-conflicts '()))))
-               ;; Set the allocation hint.
-               (when (and (typep inst 'ir:move-instruction)
-                          (eql (ir:move-source inst) vreg)
-                          (typep (ir:move-destination inst) 'physical-register)
-                          (not (member (ir:move-destination inst)
-                                       (gethash vreg vreg-conflicts '()))))
-                 (setf (gethash vreg vreg-move-hint) (ir:move-destination inst)))
-               (when (typep inst 'ir:argument-setup-instruction)
-                 (when (eql (ir:argument-setup-closure inst) vreg)
-                   (setf (gethash vreg vreg-move-hint) funcall-reg))
-                 (when (member vreg (ir:argument-setup-required inst))
-                   (setf (gethash vreg vreg-move-hint) (nth (position vreg (ir:argument-setup-required inst))
-                                                            arg-regs)))))))
-      ;; Finish any remaining active ranges.
-      (let ((range-end (1- (length ordering))))
-        (dolist (vreg active-vregs)
-          (add-range vreg range-end nil))
-        (dolist (vreg active-zombie-vregs)
-          (add-range vreg range-end t))))
-    (setf (slot-value allocator '%ranges) (sort ranges #'> :key #'live-range-start)
-          (slot-value allocator '%vreg-ranges) (let ((real-vreg-ranges (make-hash-table :test 'eq)))
-                                                 ;; INTERVAL-AT binary searches through this, ranges must be sorted.
-                                                 (loop
-                                                    for vreg being the hash-keys of vreg-ranges using (hash-value ranges)
-                                                    do
-                                                      (setf (gethash vreg real-vreg-ranges) (sort (make-array (length ranges)
-                                                                                                              :initial-contents ranges)
-                                                                                                  #'<
-                                                                                                  :key #'live-range-start)))
-                                                 real-vreg-ranges)
-          (slot-value allocator '%vreg-hints) vreg-move-hint
-          (allocator-range-starts allocator) starts)
-    (when *log*
-      (format *log* ",~D,~D,~D"
-              (length (allocator-remaining-ranges allocator))
-              (hash-table-count (allocator-vreg-to-id-table allocator))
-              (length ordering))))
-  (when (not ir::*shut-up*)
-    (format t "Live ranges: ~:S~%" (allocator-remaining-ranges allocator)))
-  (values))
+                        (ssa-slot allocator vreg)
+                        (setf (ssa-value-saved value) t))))
+               (or reg vreg))))
+      (typecase inst
+        (ir:argument-setup-instruction
+         (setf (ir:argument-setup-closure inst)
+               (assign (ir:argument-setup-closure inst) (target-funcall-register target)))
+         (assign (ir:argument-setup-count inst) nil)
+         (setf (ir:argument-setup-required inst)
+               (loop for v in (ir:argument-setup-required inst) collect (assign v (pop regs))))
+         (setf (ir:argument-setup-optional inst)
+               (loop for v in (ir:argument-setup-optional inst) collect (assign v (pop regs))))
+         (when (ir:argument-setup-rest inst)
+           (assign (ir:argument-setup-rest inst) nil)))
+        (ir:multiple-value-bind-instruction
+         (dolist (value (ssa-allocator-residents allocator))
+           (unless (member (ssa-value-register value)
+                           (ssa-allocator-callee-saved allocator))
+             (evict-ssa-value allocator value)))
+         (record-ssa-layout allocator inst)
+         (setf (ir:multiple-value-bind-values inst)
+               (loop for v in (ir:multiple-value-bind-values inst) collect (assign v (pop regs)))))))))
 
-(defun expire-old-intervals (allocator current-interval)
-  (loop
-     until (or (endp (allocator-active-ranges allocator))
-               (>= (live-range-end (first (allocator-active-ranges allocator))) current-interval))
-     do (let* ((range (pop (allocator-active-ranges allocator)))
-               (reg (gethash range (allocator-range-allocations allocator))))
-          (when (not (interval-spilled-p allocator range))
-            (push reg (allocator-free-registers allocator))))))
+(defun preserve-ssa-values (allocator)
+  ;; First keep values already in callee-saved registers. Use remaining
+  ;; registers for live values that would otherwise require a spill.
+  (let ((free (ssa-allocator-callee-saved allocator))
+        (keep '()))
+    (when free
+      (dolist (value (ssa-allocator-residents allocator))
+        (let ((reg (ssa-value-register value)))
+          (when (and (member reg free)
+                     (ssa-live-p allocator value))
+            (push (cons value reg) keep)
+            (setf free (remove reg free)))))
+      (loop for value in (ssa-allocator-residents allocator)
+            while free
+            when (and (eql (ssa-value-kind value) :value)
+                      (not (ssa-value-saved value))
+                      (not (assoc value keep))
+                      (or (ssa-value-uses value)
+                          (and (ssa-value-first-external-use value)
+                               (eql (ssa-value-through value) (ssa-allocator-block allocator)))))
+              do (push (cons value (pop free)) keep)))
+    keep))
 
-(defun mark-interval-spilled (allocator interval)
-  (setf (gethash interval (allocator-spilled-ranges allocator)) t)
-  (setf (allocator-active-ranges allocator) (remove interval (allocator-active-ranges allocator))))
-
-(defun activate-interval (allocator interval register)
-  (let ((vreg (live-range-vreg interval)))
-    (setf (gethash interval (allocator-range-allocations allocator)) register)
-    ;; Update the hint for this vreg so the allocator tries to allocate multiple intervals in the same register.
-    (when (not (gethash vreg (allocator-vreg-hints allocator)))
-      (setf (gethash vreg (allocator-vreg-hints allocator)) register))
-    (setf (allocator-active-ranges allocator)
-          (merge 'list
-                 (list interval)
-                 (allocator-active-ranges allocator)
-                 #'<
-                 :key 'live-range-end))))
-
-(defun spill-at-interval (allocator new-interval)
-  ;; Select the longest-lived non-conflicting range to spill.
-  (let ((spill (first (last (remove-if (lambda (spill-interval)
-                                         (member (gethash spill-interval (allocator-range-allocations allocator))
-                                                 (live-range-conflicts new-interval)))
-                                       (allocator-active-ranges allocator))))))
-    (unless ir::*shut-up*
-      (format t "active ~S~%" (allocator-active-ranges allocator))
-      (format t "Spill ~S ~S~%" spill (if spill (gethash spill (allocator-range-allocations allocator)) nil)))
-    (cond ((and spill
-                (> (live-range-end spill) (live-range-end new-interval)))
-           ;; Found an interval to spill.
-           (activate-interval allocator new-interval (gethash spill (allocator-range-allocations allocator)))
-           (mark-interval-spilled allocator spill))
-          (t
-           ;; Nothing to spill, spill the new interval.
-           (mark-interval-spilled allocator new-interval)))))
-
-(defun ranges-remaining-p (allocator)
-  (not (eql (length (allocator-remaining-ranges allocator)) 0)))
-
-(defun next-remaining-range (allocator)
-  (let ((ranges (allocator-remaining-ranges allocator)))
-    (aref ranges (1- (length ranges)))))
-
-(defun update-active-intervals (allocator inst instruction-index)
-  (loop
-     until (or (not (ranges-remaining-p allocator))
-               (not (eql instruction-index (live-range-start (next-remaining-range allocator)))))
-     do (let* ((interval (vector-pop (allocator-remaining-ranges allocator)))
-               (vreg (live-range-vreg interval))
-               (candidates (remove-if (lambda (reg)
-                                        (or (member reg (live-range-conflicts interval))
-                                            ;; If the instruction is a move instruction with physical source/destinations,
-                                            ;; then conflict with it unless this interval is a source/dest and ends/begins
-                                            ;; on this instruction.
-                                            (and (typep inst 'ir:move-instruction)
-                                                 (or (and (typep (ir:move-source inst) 'physical-register)
-                                                          (eql (ir:move-source inst) reg)
-                                                          (not (and (eql (ir:move-destination inst) vreg)
-                                                                    (eql instruction-index (live-range-start interval)))))
-                                                     (and (typep (ir:move-destination inst) 'physical-register)
-                                                          (eql (ir:move-destination inst) reg)
-                                                          (not (and (eql (ir:move-source inst) vreg)
-                                                                    (eql instruction-index (live-range-end interval)))))))))
-                                      (allocator-free-registers allocator)))
-               (hint (or (gethash vreg (allocator-vreg-hints allocator))
-                         ;; If this is a move from a physical register, then use that physical register as the hint.
-                         ;; Move instructions kill physical registers, so this this is safe.
-                         (if (and (typep inst 'ir:move-instruction)
-                                  (eql (ir:move-destination inst) vreg)
-                                  (typep (ir:move-source inst) 'physical-register))
-                            (ir:move-source inst)
-                            nil)))
-               (reg (if (member hint candidates)
-                        hint
-                        (first candidates))))
-          (unless ir::*shut-up*
-            (format t "Interval ~S~%" interval)
-            (format t "Candidates ~S~%" candidates)
-            (format t "hint/reg ~S / ~S~%" hint reg))
-          (cond ((live-range-zombie interval)
-                 ;; Zombie range, spill.
-                 (mark-interval-spilled allocator interval))
-                ((and (typep inst 'ir:argument-setup-instruction)
-                      (eql instruction-index (live-range-end interval)))
-                 ;; Argument setup instruction with an unused argument.
-                 ;; Just spill it.
-                 (mark-interval-spilled allocator interval))
-                ((not reg)
-                 (spill-at-interval allocator interval))
-                (t
-                 (setf (allocator-free-registers allocator) (remove reg (allocator-free-registers allocator)))
-                 (activate-interval allocator interval reg))))))
-
-(defun allocate-instants (allocator inst instruction-index avoid-registers)
-  (let* ((vregs (union (remove-duplicates
-                        (remove-if-not (lambda (r)
-                                         (typep r 'ir:virtual-register))
-                                       (ir::instruction-inputs inst)))
-                       (remove-duplicates
-                        (remove-if-not (lambda (r)
-                                         (typep r 'ir:virtual-register))
-                                       (ir::instruction-outputs inst)))))
-         (spilled-vregs (remove-if-not (lambda (vreg)
-                                         (spilledp allocator vreg instruction-index))
-                                       vregs)))
-    (when (endp spilled-vregs)
-      ;; Don't do further work if there weren't spills.
-      (return-from allocate-instants))
-    (let* ((used-pregs (gethash inst (allocator-instruction-clobbers allocator)))
-           ;; Allocations only matter for the specific instruction.
-           ;; Don't update the normal free-registers list.
-           (available-regs (set-difference (remove-if (lambda (preg)
-                                                        (member preg used-pregs))
-                                                      (allocator-free-registers allocator))
-                                           avoid-registers)))
-      (unless ir::*shut-up*
-        (format t "Instants ~:S ~:S ~:S ~:S~%"
-                (remove-if-not (lambda (r)
-                                 (typep r 'ir:virtual-register))
-                               (ir::instruction-inputs inst))
-                (remove-if-not (lambda (r)
-                                 (typep r 'ir:virtual-register))
-                               (ir::instruction-outputs inst))
-                spilled-vregs available-regs))
-      (dolist (vreg spilled-vregs)
-        (let* ((valid-pregs (valid-physical-registers-for-kind (ir:virtual-register-kind vreg)
-                                                               (allocator-architecture allocator)))
-               (truely-available-regs (intersection available-regs valid-pregs)))
-          (cond ((allow-memory-operand-p inst vreg (allocator-architecture allocator))
-                 ;; Do nothing.
-                 (setf (gethash (cons instruction-index vreg) (allocator-instantaneous-allocations allocator)) :memory))
-                ((endp truely-available-regs)
-                 ;; Look for some register to spill.
-                 ;; Select the longest-lived non-conflicting range to spill.
-                 (let ((spill (first (last (remove-if (lambda (spill-interval)
-                                                        (or
-                                                         ;; Don't spill any vregs used by this instruction.
-                                                         (member (live-range-vreg spill-interval) vregs)
-                                                         ;; Or any pregs.
-                                                         (member (gethash spill-interval (allocator-range-allocations allocator))
-                                                                 used-pregs)
-                                                         ;; Or anything that's not valid for this kind.
-                                                         (not (member (gethash spill-interval (allocator-range-allocations allocator))
-                                                                      valid-pregs))))
-                                                      (allocator-active-ranges allocator))))))
-                   (assert spill ()
-                           "Internal error: Ran out of registers when allocating instant ~S for instruction ~S."
-                           vreg inst)
-                   (let ((reg (gethash spill (allocator-range-allocations allocator))))
-                     (setf (gethash (cons instruction-index vreg) (allocator-instantaneous-allocations allocator)) reg)
-                     (push reg (allocator-free-registers allocator))
-                     (mark-interval-spilled allocator spill))))
-                (t
-                 (let ((reg (pop truely-available-regs)))
-                   (setf (gethash (cons instruction-index vreg) (allocator-instantaneous-allocations allocator)) reg)
-                   (setf available-regs (remove reg available-regs))))))
-        (unless ir::*shut-up*
-          (format t "Pick ~S for ~S~%" (gethash (cons instruction-index vreg) (allocator-instantaneous-allocations allocator)) vreg))))))
-
-(defun deactivate-interval (allocator interval)
-  (setf (allocator-active-ranges allocator) (remove interval
-                                                    (allocator-active-ranges allocator))))
-
-(defun linear-scan-allocate (allocator)
-  (setf (allocator-active-ranges allocator) '()
-        (allocator-range-allocations allocator) (make-hash-table :test 'eq)
-        (allocator-free-registers allocator) (architectural-physical-registers (allocator-architecture allocator))
-        (allocator-spilled-ranges allocator) (make-hash-table :test 'eq)
-        (allocator-instantaneous-allocations allocator) (make-hash-table :test 'equal))
-  (loop
-     with arch = (allocator-architecture allocator)
-     for inst in (allocator-instruction-ordering allocator)
-     for instruction-index from 0
-     do
-       (expire-old-intervals allocator instruction-index)
-       (unless ir::*shut-up*
-         (format t "~D:" instruction-index)
-         (ir::print-instruction inst)
-         (format t "actives ~:S~%" (allocator-active-ranges allocator)))
-       (let ((instant-avoid-registers '()))
-         ;; If this instruction supports having inputs & outputs allocated to the same register,
-         ;; then expire inputs ending here to make their registers available before output allocation.
-         (when (instruction-inputs-read-before-outputs-written-p inst arch)
-           (dolist (input (ir::instruction-inputs inst))
-             (when (typep input 'ir:virtual-register)
-               (let ((interval (interval-at allocator input instruction-index)))
-                 (when (and (not (interval-spilled-p allocator interval))
-                            (eql (live-range-end interval) instruction-index)
-                            ;; Must not also be an output register.
-                            (not (member input (ir::instruction-outputs inst))))
-                   (let ((reg (gethash interval (allocator-range-allocations allocator))))
-                     (when (not ir::*shut-up*)
-                       (format t "Return interval ~S (reg ~S) early.~%" interval reg))
-                     (deactivate-interval allocator interval)
-                     (push reg (allocator-free-registers allocator))
-                     (push reg instant-avoid-registers)))))))
-         (update-active-intervals allocator inst instruction-index)
-         (allocate-instants allocator inst instruction-index instant-avoid-registers)))
-  (expire-old-intervals allocator (length (allocator-instruction-ordering allocator)))
-  (assert (endp (allocator-active-ranges allocator))))
-
-(defun interval-at (allocator vreg index)
-  ;; IMIN/IMAX are inclusive indicies.
-  (do* ((intervals (gethash vreg (allocator-vreg-ranges allocator) #()))
-        (imin 0)
-        (imax (1- (length intervals))))
-      ((< imax imin)
-       (error "Missing interval for ~S at index ~S" vreg index))
-    (declare (type simple-vector intervals))
-    (let* ((imid (ash (+ imin imax) -1))
-           (interval (svref intervals imid))
-           (start (live-range-start interval)))
-      (cond ((<= start index (live-range-end interval))
-             (return interval))
-            ((< start index)
-             (setf imin (1+ imid)))
-            (t
-             (setf imax (1- imid)))))))
-
-(defun interval-spilled-p (allocator interval)
-  (gethash interval (allocator-spilled-ranges allocator) nil))
-
-(defun spilledp (allocator vreg index)
-  (interval-spilled-p allocator (interval-at allocator vreg index)))
-
-(defun instant-register-at (allocator vreg index)
-  (or (gethash (cons index vreg) (allocator-instantaneous-allocations allocator))
-      (gethash (interval-at allocator vreg index) (allocator-range-allocations allocator))
-      (error "Missing instantaneous allocation for ~S at ~S" vreg index)))
-
-(defun fix-locations-after-control-flow (allocator inst instruction-index target insert-point)
-  (let* ((target-index (gethash target (allocator-instruction-to-index-table allocator)))
-         (active-vregs (union (remove-if-not (lambda (reg) (typep reg 'ir:virtual-register))
-                                             (gethash target (allocator-live-in allocator)))
-                              (virtual-registers-used-by-debug-info allocator inst)))
-         (input-intervals (mapcar (lambda (vreg) (interval-at allocator vreg instruction-index))
-                                  active-vregs))
-         (input-registers (mapcar (lambda (interval)
-                                    (if (interval-spilled-p allocator interval)
-                                        (live-range-vreg interval)
-                                        (or (gethash interval (allocator-range-allocations allocator))
-                                            (error "Missing allocation for ~S" interval))))
-                                  input-intervals))
-         (output-intervals (mapcar (lambda (vreg) (interval-at allocator vreg target-index))
-                                   active-vregs))
-         (output-registers (mapcar (lambda (interval)
-                                     (if (interval-spilled-p allocator interval)
-                                         (live-range-vreg interval)
-                                         (or (gethash interval (allocator-range-allocations allocator))
-                                             (error "Missing allocation for ~S" interval))))
-                                   output-intervals))
-         (spill-pairs '())
-         (fill-pairs '())
-         (pairs '()))
-    (loop
-       for in in input-registers
-       for out in output-registers
-       do
-         (cond ((eql in out)) ; nothing.
-               ((and (typep in 'ir:virtual-register)
-                     (typep out 'ir:virtual-register))
-                ;; Impossible.
-                (error "Tried to fix spill -> spill ~S ~S?" in out))
-               ((typep in 'ir:virtual-register)
-                (push (cons in out) fill-pairs))
-               ((typep out 'ir:virtual-register)
-                (push (cons in out) spill-pairs))
-               (t
-                (push (cons in out) pairs))))
-    (flet ((insert (new-inst)
-             (ir:insert-after (allocator-backend-function allocator)
-                              insert-point
-                              new-inst)
-             (setf insert-point new-inst)))
-      (unless ir::*shut-up*
-        (format t "~D:" instruction-index)
-        (ir::print-instruction inst)
-        (format t "~D:" target-index)
-        (ir::print-instruction target)
-        (format t "Active vregs at ~S: ~:S~%" inst active-vregs)
-        (format t "   Input intervals: ~:S~%" input-intervals)
-        (format t "  output intervals: ~:S~%" output-intervals)
-        (format t "   Input registers: ~:S~%" input-registers)
-        (format t "  output registers: ~:S~%" output-registers)
-        (format t "  spills: ~:S~%" spill-pairs)
-        (format t "   fills: ~:S~%" fill-pairs)
-        (format t "   pairs: ~:S~%" pairs))
-      ;; Process spills.
-      (loop
-         for (in . out) in spill-pairs
-         do (insert (make-instance 'ir:spill-instruction
-                                   :source in
-                                   :destination out)))
-      ;; This leaves pairs filled with register -> register assignments.
-      (loop until (endp pairs) do
-         ;; Peel off any simple moves.
-           (loop
-              (let ((candidate (find-if (lambda (x)
-                                          ;; Destination must not be used by any pending pairs.
-                                          (not (find (cdr x) pairs :key #'car)))
-                                        pairs)))
-                (when (not candidate)
-                  (return))
-                (setf pairs (remove candidate pairs))
-                (insert (make-instance 'ir:move-instruction
-                                       :source (car candidate)
-                                       :destination (cdr candidate)))))
-           (when (endp pairs) (return))
-         ;; There are no simple moves left, pick two registers to swap.
-           (let* ((p (pop pairs))
-                  (r1 (car p))
-                  (r2 (cdr p)))
-             (when (not (eql r1 r2))
-               (insert (make-instance 'ir:swap-instruction
-                                      :lhs r1
-                                      :rhs r2))
-               ;; Fix up the pair list
-               (dolist (pair pairs)
-                 (cond ((eql (car pair) r1)
-                        (setf (car pair) r2))
-                       ((eql (car pair) r2)
-                        (setf (car pair) r1)))))))
-      ;; Process fills.
-      (loop
-         for (in . out) in fill-pairs
-         do (insert (make-instance 'ir:fill-instruction
-                                   :source in
-                                   :destination out))))))
-
-(defun break-critical-edge (backend-function terminator target)
-  "Break the first edge from terminator to target."
-  (assert (endp (ir:label-phis target)))
-  (let ((l (make-instance 'ir:label :name :broken-critical-edge)))
-    (etypecase terminator
-      (ir:branch-instruction
-       (cond ((eql (ir:branch-true-target terminator) target)
-              (setf (ir:branch-true-target terminator) l))
-             (t
-              (setf (ir:branch-false-target terminator) l))))
-      (ir:switch-instruction
-       (assert (member target (ir:switch-targets terminator)))
-       (do ((i (ir:switch-targets terminator)
-               (rest i)))
-           ((endp i))
-         (when (eql (first i) target)
-           (setf (first i) l))))
-      (mezzano.compiler.backend.x86-64::x86-branch-instruction
-       (cond ((eql (mezzano.compiler.backend.x86-64::x86-branch-true-target terminator) target)
-              (setf (mezzano.compiler.backend.x86-64::x86-branch-true-target terminator) l))
-             (t
-              (setf (mezzano.compiler.backend.x86-64::x86-branch-false-target terminator) l))))
-      (mezzano.compiler.backend.arm64::arm64-branch-instruction
-       (cond ((eql (mezzano.compiler.backend.arm64::arm64-branch-true-target terminator) target)
-              (setf (mezzano.compiler.backend.arm64::arm64-branch-true-target terminator) l))
-             (t
-              (setf (mezzano.compiler.backend.arm64::arm64-branch-false-target terminator) l)))))
-    (ir:insert-before backend-function target l)
-    (ir:insert-after backend-function l (make-instance 'ir:jump-instruction :target target :values '()))
-    l))
-
-(defun rewrite-ordinary-instruction (allocator backend-function inst instruction-index spilled-input-vregs spilled-output-vregs)
-  ;; Load spilled input registers.
-  (dolist (spill spilled-input-vregs)
-    (let ((reg (instant-register-at allocator spill instruction-index)))
-      (when (not (eql reg :memory))
-        (ir:insert-before backend-function inst
-                          (make-instance 'ir:fill-instruction
-                                         :destination reg
-                                         :source spill)))))
-  ;; Store spilled output registers.
-  (dolist (spill spilled-output-vregs)
-    (let ((reg (instant-register-at allocator spill instruction-index)))
-      (when (not (eql reg :memory))
-        (ir:insert-after backend-function inst
-                         (make-instance 'ir:spill-instruction
-                                        :destination spill
-                                        :source reg)))))
-  ;; Rewrite the instruction.
-  (ir::replace-all-registers inst
-                             (lambda (old)
-                               (let ((new (cond ((not (typep old 'ir:virtual-register))
-                                                 nil)
-                                                ((or (member old spilled-input-vregs)
-                                                     (member old spilled-output-vregs))
-                                                 (instant-register-at allocator old instruction-index))
-                                                (t
-                                                 (or (gethash (interval-at allocator old instruction-index) (allocator-range-allocations allocator))
-                                                     (error "Missing allocation for ~S at ~S" old instruction-index))))))
-                                 (if (or (not new)
-                                         (eql new :memory))
-                                     old
-                                     (adjust-register-for-vreg-width (ir:virtual-register-kind old)
-                                                                     new
-                                                                     (allocator-architecture allocator)))))))
-
-(defun rewrite-terminator-instruction (allocator inst instruction-index)
-  ;; Insert code to patch up interval differences.
-  (let ((successors (ir::successors (allocator-backend-function allocator) inst)))
-    (cond ((endp successors)) ; No successors, do nothing.
-          ((endp (rest successors))
-           ;; Single successor, insert fixups before the instruction.
-           (fix-locations-after-control-flow allocator
-                                             inst instruction-index
-                                             (first successors)
-                                             (ir:prev-instruction (allocator-backend-function allocator)
-                                                                  inst)))
-          (t
-           ;; Multiple successors, insert fixups after each branch, breaking critical edges as needed.
-           (dolist (succ (remove-duplicates successors))
-             (let ((insert-point succ))
-               (when (not (endp (rest (gethash succ (allocator-cfg-preds allocator)))))
-                 ;; Critical edge...
-                 (unless ir::*shut-up*
-                   (format t "Break critical edge ~S -> ~S~%" inst succ))
-                 (setf insert-point (break-critical-edge (allocator-backend-function allocator) inst succ)))
-               (fix-locations-after-control-flow allocator
-                                                 inst instruction-index
-                                                 succ
-                                                 insert-point)))))))
-
-(defun move-spill/fill-compatible (allocator move)
-  (if (and (typep (ir:move-source move) 'ir:virtual-register)
-           (typep (ir:move-destination move) 'ir:virtual-register))
-      (spill/fill-register-kinds-compatible (ir:virtual-register-kind (ir:move-source move))
-                                            (ir:virtual-register-kind (ir:move-destination move))
-                                            (allocator-architecture allocator))
-      ;; Moves to/from physical registers will have been inserted by the backend.
-      ;; Assume it know what it's doing and that they're always compatible.
-      t))
-
-(defun rewrite-move-instruction (allocator backend-function inst instruction-index spilled-input-vregs spilled-output-vregs)
-  (cond ((and spilled-input-vregs
-              spilled-output-vregs
-              (move-spill/fill-compatible allocator inst))
-         ;; Both the input & the output were spilled.
-         ;; Fill into the instant for the input, then spill directly into the output.
-         (let ((reg (instant-register-at allocator (ir:move-source inst) instruction-index)))
-           (ir:insert-before backend-function inst
-                             (make-instance 'ir:fill-instruction
-                                            :destination reg
-                                            :source (ir:move-source inst)))
-           (ir:insert-before backend-function inst
-                             (make-instance 'ir:spill-instruction
-                                            :destination (ir:move-destination inst)
-                                            :source reg))
-           (ir:remove-instruction backend-function inst)))
-        ((and spilled-input-vregs
-              (move-spill/fill-compatible allocator inst))
-         ;; Input was spilled, fill directly into the output.
-         (let ((reg (if (typep (ir:move-destination inst) 'ir:virtual-register)
-                        (gethash (interval-at allocator (ir:move-destination inst) instruction-index) (allocator-range-allocations allocator))
-                        (ir:move-destination inst))))
-           (ir:insert-before backend-function inst
-                             (make-instance 'ir:fill-instruction
-                                            :destination reg
-                                            :source (ir:move-source inst)))
-           (ir:remove-instruction backend-function inst)))
-        ((and spilled-output-vregs
-              (move-spill/fill-compatible allocator inst))
-         ;; Output was spilled, spill directly into the output.
-         (let ((reg (if (typep (ir:move-source inst) 'ir:virtual-register)
-                        (gethash (interval-at allocator (ir:move-source inst) instruction-index) (allocator-range-allocations allocator))
-                        (ir:move-source inst))))
-           (ir:insert-before backend-function inst
-                             (make-instance 'ir:spill-instruction
-                                            :destination (ir:move-destination inst)
-                                            :source reg))
-           (ir:remove-instruction backend-function inst)))
-        ((and (endp spilled-input-vregs)
-              (endp spilled-output-vregs)
-              (eql (if (typep (ir:move-source inst) 'ir:virtual-register)
-                       (gethash (interval-at allocator (ir:move-source inst) instruction-index) (allocator-range-allocations allocator))
-                       (ir:move-source inst))
-                   (if (typep (ir:move-destination inst) 'ir:virtual-register)
-                       (gethash (interval-at allocator (ir:move-destination inst) instruction-index) (allocator-range-allocations allocator))
-                       (ir:move-destination inst))))
-         ;; Source & destination are the same register (not spilled), eliminate the move.
-         (ir:remove-instruction backend-function inst))
-        (t
-         ;; Just rewrite the instruction.
-         (rewrite-ordinary-instruction allocator backend-function inst instruction-index spilled-input-vregs spilled-output-vregs))))
-
-(defun rewrite-after-allocation (allocator)
-  (loop
-     with backend-function = (allocator-backend-function allocator)
-     for instruction-index from 0
-     for inst in (allocator-instruction-ordering allocator)
-     do
-       (let* ((input-vregs (remove-duplicates
-                            (remove-if-not (lambda (r)
-                                             (typep r 'ir:virtual-register))
-                                           (ir::instruction-inputs inst))))
-              (spilled-input-vregs (remove-if-not (lambda (vreg)
-                                                    (spilledp allocator vreg instruction-index))
-                                                  input-vregs))
-              (output-vregs (remove-duplicates
-                             (remove-if-not (lambda (r)
-                                              (typep r 'ir:virtual-register))
-                                            (ir::instruction-outputs inst))))
-              (spilled-output-vregs (remove-if-not (lambda (vreg)
-                                                     (spilledp allocator vreg instruction-index))
-                                                   output-vregs)))
-         (when (not (typep inst 'ir:terminator-instruction))
-           ;; Spill registers that become zombies after the next instruction.
-           (dolist (range (gethash (1+ instruction-index)
-                                   (allocator-range-starts allocator)))
-             (when (and (live-range-zombie range)
-                        (not (spilledp allocator (live-range-vreg range) instruction-index)))
-               (ir:insert-after backend-function inst
-                                (make-instance 'ir:spill-instruction
-                                               :destination (live-range-vreg range)
-                                               :source (or (gethash (interval-at allocator (live-range-vreg range) instruction-index)
-                                                                    (allocator-range-allocations allocator))
-                                                           (error "Missing register to spill for new zombie range?")))))))
-         (typecase inst
-           (ir:move-instruction
-            (rewrite-move-instruction allocator backend-function inst instruction-index spilled-input-vregs spilled-output-vregs))
-           (ir:terminator-instruction
-            ;; Some terminators may read values (branch/switch/return), so do ordinary processing on them as well.
-            (rewrite-ordinary-instruction allocator backend-function inst instruction-index spilled-input-vregs spilled-output-vregs)
-            (rewrite-terminator-instruction allocator inst instruction-index))
-           (t
-            (rewrite-ordinary-instruction allocator backend-function inst instruction-index spilled-input-vregs spilled-output-vregs))))))
-
-(defun rebuild-debug-map (allocator)
-  (let ((result (make-hash-table :test 'eq))
-        (original-debug-map (allocator-debug-variable-value-map allocator)))
-    ;; Walk ranges & known instructions to produce a partial debug map.
-    ;; Only valid for instructions originally in the function.
-    (loop
-       with starts = (allocator-range-starts allocator)
-       with active-vreg-to-range-table = (make-hash-table :test 'eq)
-       with range-allocations = (allocator-range-allocations allocator)
-       with previous-source = nil
-       with layout = nil
-       for index from 0
-       for inst in (allocator-instruction-ordering allocator)
-       for source = (gethash inst original-debug-map)
-       for changed = (not (eql source previous-source))
-       do (dolist (new-range (gethash index starts))
-            (let ((vreg (live-range-vreg new-range)))
-              (setf (gethash vreg active-vreg-to-range-table) new-range)
-              (when (and (not changed)
-                         (find vreg source :key #'second))
-                (setf changed t))))
-          (when changed
-            ;; A shared source list can still describe different locations
-            ;; when one of its virtual registers starts a new live range.
-            (setf previous-source source
-                  layout nil)
-            (loop
-              for (variable vreg repr) in source
-              for range = (gethash vreg active-vreg-to-range-table)
-              for location = (if (interval-spilled-p allocator range)
-                                 vreg
-                                 (gethash range range-allocations))
-              do ;; Mark vregs as used.
-                 (setf (gethash vreg result) t)
-                 (push (list variable location repr) layout)))
-          (when layout
-            (setf (gethash inst result) layout)))
-    ;; Now loop over all instructions & patch up any that were missed.
-    (let ((last-entry '()))
-      (ir:do-instructions (inst (allocator-backend-function allocator))
-        (multiple-value-bind (existing-debug-entry presentp)
-            (gethash inst result)
-          (cond (presentp
-                 (setf last-entry existing-debug-entry))
-                (t
-                 (setf (gethash inst result) last-entry))))))
-    (setf (allocator-debug-variable-value-map allocator) result)))
-
-(defun unused-spill-p (allocator range)
-  ;; Prevents arguments (including count register) from being spilled
-  ;; if they are not used.
-  (declare (ignore allocator))
-  (and (eql (live-range-start range) 0)
-       (eql (live-range-end range) 0)))
-
-(defun all-spilled-ranges (allocator)
-  "Return a vector of ranges for every spilled variable."
-  (let ((result (make-array (hash-table-count (allocator-spilled-ranges allocator))
-                            :adjustable t
-                            :fill-pointer 0))
-        (spilled-variables '()))
-    (loop
-       for range being the hash-keys in (allocator-spilled-ranges allocator)
-       when (not (unused-spill-p allocator range))
-       do (pushnew (live-range-vreg range) spilled-variables))
-    (dolist (vreg spilled-variables)
-      (loop
-         for range across (gethash vreg (allocator-vreg-ranges allocator))
-         do (vector-push-extend range result)))
-    result))
-
-(defun make-vreg-set ()
-  (make-array 0))
-
-(defun insert-into-vreg-set (set vreg)
-  ;; Search for the position to insert into.
-  (cond ((or (null set)
-             (eql set vreg))
-         vreg)
-        ((typep set 'vreg-id)
-         (let ((vec (make-array 2)))
-           (if (< set vreg)
-               (setf (svref vec 0) set
-                     (svref vec 1) vreg)
-               (setf (svref vec 0) vreg
-                     (svref vec 1) set))
-           vec))
-        (t
-         ;; IMIN/IMAX are inclusive indicies.
-         (do* ((imin 0)
-               (imax (1- (length set))))
-              ((< imax imin)
-               ;; Inserting at IMIN.
-               (let ((new (make-array (1+ (length set)))))
-                 (replace new set :end2 imin)
-                 (replace new set :start1 (1+ imin) :start2 imin)
-                 (setf (svref new imin) vreg)
-                 new))
-           (declare (type simple-vector set))
-           (let* ((imid (ash (+ imin imax) -1))
-                  (entry (svref set imid)))
-             (cond ((eql entry vreg)
-                    ;; Already in the array, return.
-                    (return set))
-                   ((< entry vreg)
-                    (setf imin (1+ imid)))
+(defun assign-ssa-call (allocator op)
+  ;; Only callee-saved registers can keep live values across a call or VALUES.
+  ;; A return or a tail jump only needs the shuffle and the count.
+  ;; A tail call with stack arguments still emits a real call.
+  (let* ((inst (ssa-op-instruction op))
+         (target (ssa-allocator-target allocator))
+         (regs (ssa-fixed-inputs inst target))
+         (copies '())
+         (args '()))
+    (loop for value in (ssa-op-inputs op)
+          for dst = (pop regs)
+          for src = (ssa-location value)
+          do (cond (dst
+                    (unless (eql dst src)
+                      (push (cons dst src) copies))
+                    (push dst args))
                    (t
-                    (setf imax (1- imid)))))))))
+                    (save-ssa-value allocator value)
+                    (push (ssa-value-vreg value) args))))
+    (let* ((exit (and (typep inst 'ir:terminator-instruction)
+                      (every #'keywordp args)))
+           (keep (if (typep inst 'ir:terminator-instruction)
+                     nil
+                     (preserve-ssa-values allocator))))
+      (dolist (value (ssa-allocator-residents allocator))
+        (let ((reg (ssa-value-register value)))
+          (when (and (not (assoc value keep))
+                     (or (not exit)
+                         (eql reg (target-count-register target))
+                         (assoc reg copies)))
+            (when (ssa-live-p allocator value)
+              (save-ssa-value allocator value))
+            (setf (ssa-value-register value) nil))))
+      ;; The argument shuffle may read a callee-saved register or replace
+      ;; a register that still holds the source of a save.
+      (setf (ssa-allocator-residents allocator) nil)
+      (loop for (value . dst) in keep
+            for src = (ssa-value-register value)
+            unless (eql src dst)
+              do (push (cons dst src) copies)
+            do (occupy-ssa-register allocator value dst)))
+    (setf (ssa-allocator-layout allocator) nil)
+    (when copies
+      (resolve-ssa-copies allocator copies (ssa-debug-layout allocator)
+                          (append (ssa-op-reserved op) args)))
+    (record-ssa-layout allocator inst)
+    (setf args (nreverse args))
+    (typecase inst
+      (ir:return-instruction
+       (setf (ir:return-value inst) (first args)))
+      (ir:values-instruction
+       (setf (ir:values-values inst) args))
+      (ir::base-call-instruction
+       (setf (ir::call-involved-in-nlx inst) (ssa-allocator-nlx allocator))
+       (when (typep inst '(or ir:funcall-instruction
+                           ir:funcall-multiple-instruction
+                           ir:tail-funcall-instruction
+                           ir:multiple-value-funcall-instruction
+                           ir:multiple-value-funcall-multiple-instruction))
+         (setf (ir:call-function inst) (pop args)))
+       (unless (typep inst '(or ir:multiple-value-funcall-instruction
+                             ir:multiple-value-funcall-multiple-instruction))
+         (setf (ir:call-arguments inst) args))
+       (when (ssa-op-outputs op)
+         (let ((result (first (ssa-op-outputs op)))
+               (reg (target-return-register target)))
+           (setf (ir:call-result inst) reg)
+           (when (ssa-live-p allocator result)
+             (occupy-ssa-register allocator result reg))))))))
 
-(defun vreg-set-contains (set vreg)
-  (when (null set)
-    (return-from vreg-set-contains nil))
-  (when (typep set 'vreg-id)
-    (return-from vreg-set-contains (eql set vreg)))
-  (do* ((imin 0)
-        (imax (1- (length set))))
-       ((< imax imin)
-        nil)
-    (declare (type (vector t) set))
-    (let* ((imid (ash (+ imin imax) -1))
-           (entry (svref set imid)))
-      (cond ((eql entry vreg)
-             (return t))
-            ((< entry vreg)
-             (setf imin (1+ imid)))
+;;; Allocate ordinary instructions. Keep the register of each dying
+;;; input until its last instruction has been rewritten.
+
+(defun forget-dead-ssa-inputs (allocator inputs)
+  (dolist (value inputs)
+    (when (and (ssa-value-p value)
+               (ssa-value-register value)
+               (not (ssa-live-p allocator value)))
+      (setf (ssa-allocator-residents allocator)
+            (delete value (ssa-allocator-residents allocator))))))
+
+(defun assign-ssa-debug (allocator op)
+  (let* ((inst (ssa-op-instruction op))
+         (old (second (assoc (ir:debug-variable inst) (ssa-allocator-bindings allocator)))))
+    (ir:remove-instruction (ssa-allocator-function allocator) inst)
+    (setf (ssa-allocator-bindings allocator) (ssa-op-bindings op))
+    (setf (ssa-allocator-layout allocator) nil)
+    (when (and (ssa-value-p old)
+               (not (ssa-live-p allocator old)))
+      (when (ssa-value-saved old)
+        (push old (ssa-op-deaths op)))
+      (release-ssa-register allocator old))))
+
+(defun overwritten-debug-value (allocator next)
+  ;; At a source assignment the old value is still visible on entry
+  ;; to the instruction. The next debugger location names the result.
+  (when (and next
+             (typep (ssa-op-instruction next) '(or ir:debug-update-variable-instruction
+                                                ir:debug-unbind-variable-instruction)))
+    (let* ((var (ir:debug-variable (ssa-op-instruction next)))
+           (value (second (assoc var (ssa-allocator-bindings allocator)))))
+      (when (and (ssa-value-p value)
+                 (ssa-value-register value)
+                 (null (ssa-value-uses value))
+                 (not (eql (ssa-value-through value) (ssa-allocator-block allocator)))
+                 (not (find value (ssa-op-bindings next) :key #'second)))
+        value))))
+
+(defun rewrite-ssa-instruction (allocator op source tied)
+  (let* ((inst (ssa-op-instruction op))
+         (target (ssa-allocator-target allocator))
+         (move (typep inst 'ir:move-instruction))
+         (lhs (first (ssa-op-inputs op)))
+         (dst (first (ssa-op-outputs op)))
+         ;; An in-bank move copies the whole register, including a cast
+         ;; from a scalar float to a vector. Other instructions use the
+         ;; operand width, e.g. S0 or D0 in place of Q0 on ARM64.
+         (copy (and move
+                    (if (ssa-value-p dst)
+                        (member source (ssa-registers allocator dst))
+                        (and (ssa-value-p lhs)
+                             (member dst (ssa-registers allocator lhs)))))))
+    (ir:replace-all-registers
+     inst
+     (lambda (reg)
+       (let ((value (and (typep reg 'ir:virtual-register)
+                         (gethash reg (ssa-allocator-values allocator)))))
+         (cond ((ssa-value-p value)
+                (let ((operand (or (ssa-value-operand value)
+                                   (error "Missing register for ~S in ~S" reg inst))))
+                  (if copy
+                      operand
+                      (adjust-register-for-vreg-width (ssa-value-kind value) operand target))))
+               (t reg)))))
+    (when tied
+      (lower-tied-instruction inst))
+    (when move
+      (cond ((typep lhs 'ir:virtual-register)
+             (change-class inst 'ir:fill-instruction))
+            ((typep dst 'ir:virtual-register)
+             (change-class inst 'ir:spill-instruction))))
+    (cond ((and (typep inst 'ir:move-instruction)
+                (eql (ir:move-source inst) (ir:move-destination inst)))
+           (ir:remove-instruction (ssa-allocator-function allocator) inst))
+          (t
+           (record-ssa-layout allocator inst)))))
+
+(defun assign-ssa-instruction (allocator op next)
+  (let* ((inst (ssa-op-instruction op))
+         (target (ssa-allocator-target allocator))
+         (inputs (ssa-op-inputs op))
+         (outputs (ssa-op-outputs op))
+         (move (typep inst 'ir:move-instruction))
+         (tied (tied-input-index inst))
+         (late (instruction-inputs-read-before-outputs-written-p inst target))
+         ;; A write to part of a physical register destroys its old
+         ;; value. Keep the original width on the instruction itself.
+         (clobbers (loop for reg in (instruction-clobbers inst target)
+                         collect (register-unit reg target)))
+         (reserved (ssa-op-reserved op))
+         (fixed-outputs (loop for out in outputs
+                              when (keywordp out)
+                                collect (register-unit out target)))
+         (written (append clobbers fixed-outputs))
+         (avoid (if reserved
+                    (append written reserved)
+                    written)))
+    ;; Fixed results and scratch registers can displace a live value.
+    ;; A move into the register already holding its source needs no code.
+    (dolist (reg written)
+      (let ((value (ssa-occupant allocator reg)))
+        (when value
+          (cond ((and move (eql value (first inputs)))
+                 (when (ssa-live-p allocator value)
+                   (save-ssa-value allocator value)))
+                ;; A dying input can stay in a late output register.
+                ;; For example, MUL64 can read RDX before writing it.
+                ((or (not late)
+                     (member reg clobbers)
+                     (not (member value inputs))
+                     (ssa-live-p allocator value))
+                 (when (member value inputs)
+                   (save-ssa-value allocator value))
+                 (evict-ssa-value allocator value))))))
+    ;; Reserve all resident inputs before loading the missing ones.
+    (let ((locked avoid))
+      (dolist (in inputs)
+        (when (and (ssa-value-p in) (ssa-value-register in))
+          (push (ssa-value-register in) locked)))
+      (dolist (in inputs)
+        (when (and (ssa-value-p in) (not (ssa-value-register in)))
+          ;; Reload a move's source directly into its fixed destination
+          ;; when both sides use the same register bank.
+          (let ((reg (if (and move
+                              (member (first fixed-outputs) (ssa-registers allocator in)))
+                         (first fixed-outputs)
+                         (choose-ssa-register allocator op in locked))))
+            (emit-ssa-copy allocator (ssa-location in) reg)
+            (occupy-ssa-register allocator in reg)
+            (push reg locked))))
+      (let* ((lhs (cond (move (first inputs))
+                        (tied (nth tied inputs))))
+             (source (if (ssa-value-p lhs) (ssa-value-register lhs) lhs))
+             (dying (and late outputs (overwritten-debug-value allocator next)))
+             (can-reuse (and late
+                             source
+                             (not (member source (ssa-op-fixed-after op)))
+                             (or (eql lhs dying)
+                                 (not (ssa-value-p lhs))
+                                 (not (ssa-live-p allocator lhs)))))
+             ;; Preparing a tied output can write its register before
+             ;; the instruction reads the other inputs. Keep them locked.
+             (unavailable (cond ((or (not late) tied) locked)
+                                (t avoid))))
+        ;; A late result may evict a live input. That writes its spill
+        ;; slot before the instruction, without changing the input bits.
+        (dolist (value inputs)
+          (when (ssa-value-p value)
+            (setf (ssa-value-operand value) (ssa-value-register value))))
+        (when late
+          (forget-dead-ssa-inputs allocator inputs)
+          ;; Let the result use this register, while keeping the old
+          ;; location for the input debug map. A tied copy before the
+          ;; instruction must leave that location intact.
+          (when (and dying
+                     (or (not tied)
+                         (and can-reuse (eql dying lhs))))
+            (setf (ssa-allocator-residents allocator)
+                  (delete dying (ssa-allocator-residents allocator)))))
+        (dolist (out outputs)
+          (when (ssa-value-p out)
+            (let ((reg (if (and can-reuse
+                                (member source (ssa-registers allocator out))
+                                (not (member source clobbers)))
+                           source
+                           (choose-ssa-register allocator op out unavailable))))
+              (occupy-ssa-register allocator out reg)
+              (setf (ssa-value-operand out) reg)
+              (push reg unavailable)
+              (when tied
+                (emit-ssa-copy allocator source reg)))))
+        (unless late
+          (forget-dead-ssa-inputs allocator inputs))
+        (rewrite-ssa-instruction allocator op source tied)
+        (when (and move fixed-outputs (ssa-value-p lhs)
+                   (eql source (first fixed-outputs)))
+          (release-ssa-register allocator lhs))
+        (forget-dead-ssa-inputs allocator outputs)))))
+
+(defun finish-ssa-nlx (allocator block inst)
+  ;; The entry thunk runs before restoring the original frame. It cannot
+  ;; run a parallel copy or reload a value from that frame. Save immutable
+  ;; inputs once, immediately after setting up the context. Mutable locals
+  ;; already use their own slots on every store.
+  (let ((next (ir:next-instruction (ssa-allocator-function allocator) inst)))
+    (setf (ssa-allocator-instruction allocator) next)
+    (dolist (succ (ssa-block-successors block))
+      (cond ((eql (ssa-op-instruction (first (ssa-block-ops succ))) next)
+             (assign-ssa-entry allocator succ nil nil))
             (t
-             (setf imax (1- imid)))))))
+             (assert (not (ssa-block-phis succ)))
+             (dolist (value (ssa-block-live-in succ))
+               (save-ssa-value allocator value)
+               (pushnew (ssa-value-vreg value) (ssa-allocator-pinned allocator))
+               (push (list value (ssa-value-vreg value) t) (ssa-block-entry succ)))
+             (setf (ssa-block-assigned succ) t))))))
 
-(defun build-interference-graph (allocator)
-  "Construct the interference graph for spilled virtual registers.
-Returns the interference graph and the set of spilled virtual registers."
-  (when (not ir::*shut-up*)
-    (loop
-       for i from 0
-       for inst in (allocator-instruction-ordering allocator)
-       do (format t "~D: " i) (ir::print-instruction inst)))
-  (let ((result (make-array (length (allocator-id-to-vreg-table allocator)) :initial-element nil))
-        (spilled-vregs (make-vreg-set))
-        (spilled-ranges (sort (all-spilled-ranges allocator)
-                              #'<
-                              :key #'live-range-start))
-        (live '()))
-    (loop for range across spilled-ranges do
-         (when (not ir::*shut-up*)
-           (let ((*print-length* 2))
-             (format t "Process range ~S~%" range)
-             (dolist (r live)
-               (format t "   ~S~%" r))))
-         (let ((current-range-start (live-range-start range))
-               (current-vreg (live-range-vreg-id range)))
-           (setf spilled-vregs (insert-into-vreg-set spilled-vregs current-vreg))
-           ;; Expire old ranges.
-           (setf live (remove-if (lambda (x)
-                                   (< (live-range-end x) current-range-start))
-                                 live))
-           ;; Add new interference edges.
-           (dolist (range live)
-             (flet ((insert (vreg other)
-                      (setf (svref result vreg) (insert-into-vreg-set (svref result vreg) other))))
-               (let ((other-vreg (live-range-vreg-id range)))
-                 (when (and (not (eql other-vreg current-vreg))
-                            (not (vreg-set-contains (svref result other-vreg) current-vreg)))
-                   (insert current-vreg other-vreg)
-                   (insert other-vreg current-vreg)))))
-           (push range live)))
-    (let ((size (length result)))
-      (loop for val across result do
-           (when (arrayp val)
-             (incf size (length val))))
-      (when *log*
-        (format *log* ",~D,~D"
-                size (length spilled-ranges)))
-      #+(or)
-      (format t "Interference graph has ~:D entries for ~:D spilled ranges~%" size (length spilled-ranges)))
-    (values result spilled-vregs)))
+(defun save-ssa-branch-values (allocator block)
+  ;; Give values that cross a call a common stack location before the
+  ;; paths split. This avoids saving the same value on every path and
+  ;; reloading it on a back edge just to save it again.
+  (dolist (value (ssa-allocator-residents allocator))
+    (when (and (not (ssa-value-saved value))
+               (ssa-value-crosses-call value)
+               (eql (ssa-value-through value) block)
+               (not (member (ssa-value-register value) (ssa-allocator-callee-saved allocator))))
+      (save-ssa-value allocator value))))
 
-(defun assign-stack-slots (allocator interference-graph spilled-vregs)
-  (let ((slots (make-array 8 :adjustable t :fill-pointer 0 :initial-element '()))
-        (slot-classes (make-array 8 :adjustable t :fill-pointer 0 :initial-element '()))
-        (locations (make-hash-table))
-        (id-to-vreg-table (allocator-id-to-vreg-table allocator)))
-    (loop
-       for vreg-id across spilled-vregs
-       for vreg = (aref id-to-vreg-table vreg-id)
-       do
-         (dotimes (i (length slots)
-                   (progn
-                     ;; SSE slots are 2 wide.
-                     ;; TODO: Force 16-byte alignment.
-                     (when (member (ir:virtual-register-kind vreg) '(:sse :advsimd))
-                       (vector-push-extend (list vreg-id) slots)
-                       (vector-push-extend :pad slot-classes))
-                     (setf (gethash vreg locations) (length slots))
-                     (vector-push-extend (list vreg-id) slots)
-                     (vector-push-extend (ir:virtual-register-kind vreg) slot-classes)))
-           (when (and (eql (aref slot-classes i) (ir:virtual-register-kind vreg))
-                      (not (dolist (entry (aref slots i) nil)
-                             (when (vreg-set-contains (svref interference-graph entry) vreg-id)
-                               (return t)))))
-             ;; Does not interfere with any register in this slot.
-             (push vreg-id (aref slots i))
-             (setf (gethash vreg locations) i)
-             (return))))
-    (values locations slot-classes)))
+(defun allocate-ssa-block (allocator block)
+  (enter-ssa-block allocator block)
+  (prepare-ssa-block allocator block)
+  (loop for (op next) on (ssa-block-ops block)
+        for inst = (ssa-op-instruction op)
+        do (setf (ssa-allocator-instruction allocator) inst)
+           (when (and (typep inst 'ir:terminator-instruction)
+                      (rest (ssa-block-successors block)))
+             (save-ssa-branch-values allocator block))
+           (dolist (value (ssa-op-inputs op))
+             (when (ssa-value-p value)
+               (pop (ssa-value-uses value))))
+           (typecase inst
+             (ir:label
+              (record-ssa-layout allocator inst)
+              (setf (ir:label-phis inst) nil))
+             (ir:debug-instruction
+              (assign-ssa-debug allocator op))
+             ((or ir:argument-setup-instruction ir:multiple-value-bind-instruction)
+              (assign-ssa-arguments allocator op))
+             ((or ir::base-call-instruction ir:values-instruction ir:return-instruction)
+              (assign-ssa-call allocator op))
+             ((or ir:nlx-entry-instruction ir:nlx-entry-multiple-instruction ir:finish-nlx-instruction)
+              ;; The context is only a dependency. These instructions
+              ;; do not need a register to access it.
+              (setf (ir:nlx-context inst) (ssa-location (first (ssa-op-inputs op))))
+              (record-ssa-layout allocator inst)
+              (forget-dead-ssa-inputs allocator (ssa-op-inputs op)))
+             (ir:begin-nlx-instruction
+              (assign-ssa-instruction allocator op nil)
+              (finish-ssa-nlx allocator block inst))
+             (ir:jump-instruction)
+             (t
+              (assign-ssa-instruction allocator op next)))
+           (when (typep inst 'ir:terminator-instruction)
+             (dolist (succ (ssa-block-successors block))
+               (finish-ssa-edge allocator succ op)))
+           (dolist (value (ssa-op-inputs op))
+             (when (and (ssa-value-p value)
+                        (ssa-value-saved value)
+                        (not (ssa-live-p allocator value)))
+               (push value (ssa-op-deaths op))))))
 
-(defun allocate-registers (backend-function arch &key ordering)
-  (when *log*
-    (format *log* "~S" (format nil "~A" (ir::backend-function-name backend-function))))
-  ;(sb-ext:gc :full t)
-  (let ((allocator (make-linear-allocator backend-function arch :ordering ordering)))
-    (build-live-ranges allocator)
-    (linear-scan-allocate allocator)
-    (multiple-value-bind (spill-locations stack-layout)
-        (multiple-value-bind (interference-graph spilled-vregs)
-            (build-interference-graph allocator)
-          (assign-stack-slots allocator interference-graph spilled-vregs))
-      (rewrite-after-allocation allocator)
-      (cond ((= (mezzano.compiler.frontend::optimize-quality (ir::ast backend-function) 'debug) 0)
-             (setf (allocator-debug-variable-value-map allocator) (make-hash-table)))
-            (t
-             (rebuild-debug-map allocator)))
-      (when *log*
-        (terpri *log*)
-        (finish-output *log*))
-      ;; Return the updated debug map and the stack layout.
-      (values (allocator-debug-variable-value-map allocator)
-              spill-locations
-              stack-layout
-              allocator))))
+(defun allocate-ssa-registers (function target locals)
+  (let ((allocator (make-ssa-allocator function target)))
+    ;; A mutable local names a stack slot, never an SSA value. Keep
+    ;; the slot as the debugger's location throughout its scope.
+    (setf (ssa-allocator-pinned allocator) locals)
+    (dolist (local locals)
+      (setf (gethash local (ssa-allocator-values allocator)) local))
+    (let ((blocks (order-ssa-blocks (collect-ssa-blocks allocator) target)))
+      (compute-ssa-live-ins allocator)
+      (dolist (block blocks)
+        (allocate-ssa-block allocator block))
+      (assign-ssa-slots allocator blocks)
+      (resolve-ssa-stack-edges allocator))
+    (values (ssa-allocator-debug-map allocator)
+            (ssa-allocator-spill-locations allocator)
+            (ssa-allocator-stack-layout allocator))))

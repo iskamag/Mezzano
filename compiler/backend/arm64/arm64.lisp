@@ -448,18 +448,6 @@
                           :prefix nil
                           :fake-3op nil)))))))
 
-(defun lower-fake-three-operand-instructions (backend-function)
-  (ir:do-instructions (inst backend-function)
-    (when (and (typep inst 'arm64-instruction)
-               (arm64-instruction-fake-3op inst))
-      ;; Insert moves from the inputs to the outputs.
-      (loop for input in (ir:instruction-inputs inst)
-            for output in (ir:instruction-outputs inst)
-            do (ir:insert-before backend-function inst
-                                 (make-instance 'ir:move-instruction
-                                                :source input
-                                                :destination output))))))
-
 (defmethod ra:lower-tied-instruction ((inst arm64-instruction))
   ;; INS and XTN2 read the old contents of the destination.
   (setf (first (slot-value inst '%inputs)) (first (ir:instruction-outputs inst)))
@@ -504,6 +492,3 @@
       (return)))
   (lower-complicated-box-instructions backend-function)
   (assign-ld/st-multiple-registers backend-function))
-
-(defmethod ir:perform-target-lowering-post-ssa (backend-function (target c:arm64-target))
-  (lower-fake-three-operand-instructions backend-function))

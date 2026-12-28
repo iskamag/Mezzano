@@ -969,7 +969,6 @@
 
            #:perform-target-lowering
            #:perform-late-target-lowering
-           #:perform-target-lowering-post-ssa
            #:perform-target-lap-generation
 ))
 
@@ -993,12 +992,9 @@
            #:target-return-register
            #:target-funcall-register
            #:target-count-register
-           #:architectural-physical-registers
            #:valid-physical-registers-for-kind
-           #:spill/fill-register-kinds-compatible
            #:instruction-clobbers
            #:instruction-inputs-read-before-outputs-written-p
-           #:allow-memory-operand-p
            #:adjust-register-for-vreg-width
            #:tied-input-index
            #:lower-tied-instruction

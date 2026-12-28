@@ -181,24 +181,9 @@
 
 (defgeneric perform-late-target-lowering (backend-function target)
   (:documentation "Lower the remaining target operations after optimization.
-Both allocators use this pass. It must preserve SSA form."))
-
-(defgeneric perform-target-lowering-post-ssa (backend-function target)
-  (:documentation "Lower instructions that need multiple definitions of a register
-after linear scan's SSA deconstruction. The SSA allocator handles these during allocation."))
+It must preserve SSA form."))
 
 (defgeneric perform-target-lap-generation (backend-function debug-map spill-locations stack-layout target))
-
-(defun mark-nlx-involved-calls (backend-function)
-  ;; This could be more precise.
-  (let ((in-nlx-region nil))
-    (do-instructions (inst backend-function)
-      (when (typep inst 'begin-nlx-instruction)
-        (setf in-nlx-region t)
-        (return)))
-    (do-instructions (inst backend-function)
-      (when (typep inst 'base-call-instruction)
-        (setf (call-involved-in-nlx inst) in-nlx-region)))))
 
 (defun perform-predicate-lowering (backend-function)
   "Lower predicate instructions to call instructions."
@@ -210,9 +195,6 @@ after linear scan's SSA deconstruction. The SSA allocator handles these during a
   (not (zerop (mezzano.compiler.frontend::optimize-quality (ast backend-function) 'debug))))
 
 (defparameter *dump-ir-before-regalloc* nil)
-
-(defvar *use-ssa-register-allocator* t
-  "Allocate directly from SSA instead of deconstructing it for linear scan.")
 
 (defun compile-backend-function-1 (backend-function target)
   (simplify-cfg backend-function)
@@ -240,29 +222,15 @@ after linear scan's SSA deconstruction. The SSA allocator handles these during a
 
 (defun allocate-backend-registers (backend-function target)
   (perform-late-target-lowering backend-function target)
-  (cond (*use-ssa-register-allocator*
-         (remove-unreachable-basic-blocks backend-function)
-         (let ((locals (lower-local-variables backend-function)))
-           (mezzano.compiler.backend.register-allocator::canonicalize-nlx-values backend-function target)
-           (remove-unused-instructions backend-function)
-           (check-cfg backend-function)
-           (mezzano.compiler.backend.register-allocator::allocate-ssa-registers backend-function target locals)))
-        (t
-         (deconstruct-ssa backend-function)
-         (lower-local-variables backend-function)
-         (perform-target-lowering-post-ssa backend-function target)
-         (mezzano.compiler.backend.register-allocator::canonicalize-call-operands backend-function target)
-         (mezzano.compiler.backend.register-allocator::canonicalize-argument-setup backend-function target)
-         (mezzano.compiler.backend.register-allocator::canonicalize-nlx-values backend-function target)
-         (mezzano.compiler.backend.register-allocator::canonicalize-values backend-function target)
-         (remove-unused-instructions backend-function)
-         (mark-nlx-involved-calls backend-function)
-         (check-cfg backend-function)
-         (mezzano.compiler.backend.register-allocator::allocate-registers backend-function target))))
+  (remove-unreachable-basic-blocks backend-function)
+  (let ((locals (lower-local-variables backend-function)))
+    (mezzano.compiler.backend.register-allocator::canonicalize-nlx-values backend-function target)
+    (remove-unused-instructions backend-function)
+    (check-cfg backend-function)
+    (mezzano.compiler.backend.register-allocator::allocate-ssa-registers backend-function target locals)))
 
 (defun compile-backend-function-2 (backend-function debug-map spill-locations stack-layout target)
-  ;; Register allocation will break critical edges by inserting empty basic blocks.
-  ;; Undo that.
+  ;; Remove any blocks inserted by BREAK-CRITICAL-EDGES that didn't need copies.
   (simplify-cfg-post-ra backend-function)
   (multiple-value-bind (lap environment-slot)
       (perform-target-lap-generation backend-function debug-map spill-locations stack-layout target)

@@ -229,10 +229,6 @@
   (setf (x86-cmpxchg16b-new-1 instruction) (funcall substitution-function (x86-cmpxchg16b-new-1 instruction)))
   (setf (x86-cmpxchg16b-new-2 instruction) (funcall substitution-function (x86-cmpxchg16b-new-2 instruction))))
 
-(defmethod ra:allow-memory-operand-p ((instruction x86-cmpxchg16b-instruction) operand (architecture c:x86-64-target))
-  (not (or (eql operand (x86-cmpxchg16b-object instruction))
-           (eql operand (x86-cmpxchg16b-index instruction)))))
-
 (defmethod ir:print-instruction ((instruction x86-cmpxchg16b-instruction))
   (format t "   ~S~%"
           `(:x86-cmpxchg16b ,(x86-instruction-prefix instruction)
@@ -362,7 +358,7 @@
                           :source :r8))
           (ir:remove-instruction backend-function inst))))))
 
-(defun lower-two-address-instruction (inst)
+(defmethod ra:lower-tied-instruction ((inst x86-fake-three-operand-instruction))
   (let ((result (x86-fake-three-operand-result inst))
         (rhs (x86-fake-three-operand-rhs inst))
         (imm (x86-fake-three-operand-imm inst)))
@@ -372,11 +368,9 @@
                   :outputs (list result)
                   :prefix nil)))
 
-(defmethod ra:lower-tied-instruction ((inst x86-fake-three-operand-instruction))
-  (lower-two-address-instruction inst))
-
-(defun lower-atomic-instruction (inst output-reg)
-  (let ((object (x86-atomic-object inst))
+(defmethod ra:lower-tied-instruction ((inst x86-atomic-instruction))
+  (let ((output-reg (x86-atomic-result inst))
+        (object (x86-atomic-object inst))
         (index (x86-atomic-index inst))
         (displacement (x86-atomic-displacement inst)))
     (multiple-value-bind (ea ea-inputs)
@@ -395,27 +389,6 @@
                     :prefix (x86-instruction-prefix inst)
                     :clobbers '()
                     :early-clobber nil))))
-
-(defmethod ra:lower-tied-instruction ((inst x86-atomic-instruction))
-  (lower-atomic-instruction inst (x86-atomic-result inst)))
-
-(defun lower-fake-three-operand-instructions (backend-function)
-  "Lower x86-fake-three-operand-instructions to a move & x86-instruction.
-The resulting code is not in SSA form so this pass must be late in the compiler."
-  (ir:do-instructions (inst backend-function)
-    (when (typep inst 'x86-fake-three-operand-instruction)
-      (ir:insert-before backend-function inst
-                        (make-instance 'ir:move-instruction
-                                       :destination (x86-fake-three-operand-result inst)
-                                       :source (x86-fake-three-operand-lhs inst)))
-      (lower-two-address-instruction inst))
-    (when (typep inst 'x86-atomic-instruction)
-      (let ((output-reg (x86-atomic-result inst)))
-        (ir:insert-before backend-function inst
-                          (make-instance 'ir:move-instruction
-                                         :destination output-reg
-                                         :source (x86-atomic-rhs inst)))
-        (lower-atomic-instruction inst output-reg)))))
 
 (defun lower-constant-unboxes (backend-function)
   "Fold unboxing of single-definition constants into direct constant loads."
@@ -521,6 +494,3 @@ The resulting code is not in SSA form so this pass must be late in the compiler.
     (when unboxes
       (lower-constant-unboxes backend-function)))
   (lower-complicated-box-instructions backend-function))
-
-(defmethod ir:perform-target-lowering-post-ssa (backend-function (target c:x86-64-target))
-  (lower-fake-three-operand-instructions backend-function))
