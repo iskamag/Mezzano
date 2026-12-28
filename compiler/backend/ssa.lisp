@@ -467,7 +467,7 @@ Phi input kinds must be consistent with phi kind."
       (format t "Directly converting ~:S~%" simple-transforms)
       (format t "Fully converting ~:S~%" full-transforms)
       (format t "Rejected converting ~:S~%" rejected-transforms))
-    (let ((debugp (/= (mezzano.compiler.frontend::optimize-quality (ast backend-function) 'debug) 0)))
+    (let ((debugp (emit-debug-variables-p backend-function)))
       (when (not (endp simple-transforms))
         (ssa-convert-simple-locals backend-function simple-transforms debugp))
       (when (not (endp full-transforms))

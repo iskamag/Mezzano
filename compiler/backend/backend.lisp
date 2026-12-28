@@ -197,6 +197,9 @@
     (when (typep inst 'predicate-instruction)
       (lower-predicate-to-call backend-function inst))))
 
+(defun emit-debug-variables-p (backend-function)
+  (not (zerop (mezzano.compiler.frontend::optimize-quality (ast backend-function) 'debug))))
+
 (defparameter *dump-ir-before-regalloc* nil)
 
 (defun compile-backend-function-1 (backend-function target)
@@ -224,8 +227,6 @@
     (print-function backend-function))
   (deconstruct-ssa backend-function)
   (lower-local-variables backend-function)
-  (when (= (mezzano.compiler.frontend::optimize-quality (ast backend-function) 'debug) 0)
-    (remove-debug-variable-instructions backend-function))
   (perform-target-lowering-post-ssa backend-function target)
   (mezzano.compiler.backend.register-allocator::canonicalize-call-operands backend-function target)
   (mezzano.compiler.backend.register-allocator::canonicalize-argument-setup backend-function target)

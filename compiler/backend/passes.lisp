@@ -395,7 +395,7 @@ Returns a list of normal instructions, and of debug instructions."
               (try-phi phi '(single-float double-float)))))
         total))))
 
-(defun lower-one-local-variable (backend-function binding)
+(defun lower-one-local-variable (backend-function binding debugp)
   (let* ((var (bind-local-ast binding))
          (vreg (make-instance 'virtual-register :name var))
          (to-remove '()))
@@ -418,19 +418,21 @@ Returns a list of normal instructions, and of debug instructions."
            (push inst to-remove)))
         (unbind-local-instruction
          (when (eql (unbind-local-local inst) binding)
-           (insert-before backend-function inst
-                          (make-instance 'debug-unbind-variable-instruction
-                                         :variable var))
+           (when debugp
+             (insert-before backend-function inst
+                            (make-instance 'debug-unbind-variable-instruction
+                                           :variable var)))
            (push inst to-remove)))))
     ;; Initial value.
     (insert-before backend-function binding
                    (make-instance 'move-instruction
                                   :source (bind-local-value binding)
                                   :destination vreg))
-    (insert-before backend-function binding
-                   (make-instance 'debug-bind-variable-instruction
-                                  :variable var
-                                  :value vreg))
+    (when debugp
+      (insert-before backend-function binding
+                     (make-instance 'debug-bind-variable-instruction
+                                    :variable var
+                                    :value vreg)))
     (remove-instruction backend-function binding)
     (dolist (inst to-remove)
       (remove-instruction backend-function inst))))
@@ -438,12 +440,13 @@ Returns a list of normal instructions, and of debug instructions."
 (defun lower-local-variables (backend-function)
   "Convert remaining local variables to virtual registers.
 Must be performed after SSA conversion."
-  (let ((to-convert '()))
+  (let ((to-convert '())
+        (debugp (emit-debug-variables-p backend-function)))
     (do-instructions (inst backend-function)
       (when (typep inst 'bind-local-instruction)
         (push inst to-convert)))
     (dolist (binding to-convert)
-      (lower-one-local-variable backend-function binding))))
+      (lower-one-local-variable backend-function binding debugp))))
 
 (defun rest-arg-safe-to-make-dx-p (backend-function uses)
   "Return true if the rest arg or it's spine is never captured by something with effectively non-dynamic extent and if the spine is never modified."
