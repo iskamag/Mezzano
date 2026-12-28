@@ -280,7 +280,8 @@
   ;; Spill count.
   (flet ((usedp (reg)
            (or (typep reg 'mezzano.compiler.backend.register-allocator::physical-register)
-               (not (endp (gethash reg uses)))))
+               (not (endp (gethash reg uses)))
+               (gethash reg *spill-locations*)))
          (store-arg (source reg-or-stack)
            (if (typep reg-or-stack 'ir:virtual-register)
                (emit-stack-store source (vreg-stack-slot reg-or-stack))
