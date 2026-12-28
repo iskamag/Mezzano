@@ -111,47 +111,43 @@
           (if-else form) (kt-form (if-else form)))
     (values form did-replace)))
 
+(defun kt-try-initializer (binding target-variable replacement-form)
+  (let ((change-count *change-count*))
+    (multiple-value-bind (new-form did-replace)
+        (kt-form (second binding) target-variable replacement-form)
+      (setf (second binding) new-form)
+      (values did-replace (eql change-count *change-count*)))))
+
 (defmethod kt-form ((form ast-let) &optional target-variable replacement-form)
   (cond ((null (bindings form))
          (multiple-value-bind (new-body did-replace)
              (kt-form (body form) target-variable replacement-form)
            (values new-body
                    did-replace)))
-        (t ;; Try to push the active replacement into the first binding.
-         (let* ((first-binding (first (bindings form)))
-                (change-count *change-count*)
-                (did-replace
-                  (multiple-value-bind (new-form did-replace)
-                      (kt-form (second first-binding) target-variable replacement-form)
-                    (setf (second first-binding) new-form)
-                    did-replace))
-                (first-visit-unchanged (and change-count
-                                            (eql change-count *change-count*))))
-           ;; Try to push bindings down into the next binding.
+        (t
+         ;; Try to push the active replacement into the first binding.
+         (multiple-value-bind (did-replace unchanged)
+             (kt-try-initializer (first (bindings form)) target-variable replacement-form)
+           ;; Try to push each temporary into the next initializer. Remember
+           ;; whether that visit left the initializer unchanged.
            (do ((prev nil)
                 (b (bindings form) (cdr b)))
-               ((null (cdr b)))
-             (if (temporary-p (first (car b)))
-                 (multiple-value-bind (new-form did-replace)
-                     (kt-form (second (cadr b)) (first (car b)) (second (car b)))
-                   (setf (second (cadr b)) new-form)
-                   (cond (did-replace
-                          ;; Replaced, zap this binding.
-                          (if prev
-                              (setf (cdr prev) (cdr b))
-                              (setf (bindings form) (cdr b))))
-                         (t
-                          ;; No replacement, preserve this binding.
-                          (setf prev b))))
-                 ;; Not a temp, preserve.
-                 (setf prev b)))
-           ;; The first binding may have disappeared. If it stayed and the
-           ;; first visit made no change, its initializer needs no second visit.
-           (dolist (b (if (and first-visit-unchanged
-                               (eql first-binding (first (bindings form))))
-                          (rest (bindings form))
-                          (bindings form)))
-             (setf (second b) (kt-form (second b))))
+               ((null b))
+                 (let ((binding (car b)))
+                   (multiple-value-bind (replaced next-unchanged)
+                       (when (and (cdr b) (temporary-p (first binding)))
+                         (kt-try-initializer (cadr b) (first binding) (second binding)))
+                     (cond (replaced
+                            ;; Remove the substituted binding immediately.
+                            (if prev
+                                (setf (cdr prev) (cdr b))
+                                (setf (bindings form) (cdr b))))
+                           (t
+                            ;; Only walk initializers that changed or have not been visited.
+                            (unless unchanged
+                              (setf (second binding) (kt-form (second binding))))
+                            (setf prev b)))
+                     (setf unchanged next-unchanged))))
            ;; Now push the last binding into the body.
            (multiple-value-bind (new-form replaced-last-binding)
                (let ((last-binding (car (last (bindings form)))))
