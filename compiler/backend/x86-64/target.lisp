@@ -195,3 +195,22 @@
 
 (defmethod ra:allow-memory-operand-p ((instruction ir:multiple-value-bind-instruction) operand (architecture c:x86-64-target))
   t)
+
+(defmethod ra:register-unit (register (target c:x86-64-target))
+  (case register
+    (:ah :rax)
+    (:ch :rcx)
+    (:dh :rdx)
+    (:bh :rbx)
+    (t
+     (case (lap::reg-class register)
+       ((:gpr-8 :gpr-16 :gpr-32)
+        (lap::convert-width register 64))
+       (t register)))))
+
+(defmethod ra:scalar-save-kind ((target c:x86-64-target))
+  :sse)
+
+(defmethod ra:efficient-swap-instruction-p (kind (target c:x86-64-target))
+  ;; XCHG exchanges two general-purpose registers in one instruction.
+  (member kind '(:value :integer)))

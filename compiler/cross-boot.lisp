@@ -222,14 +222,16 @@
                   '(sys.int::structure-definition
                     sys.int::structure-slot-definition
                     sys.int::layout))
-    (let ((predicate (gensym (string (sys.int::structure-definition-name def)))))
+    (let* ((name (sys.int::structure-definition-name def))
+           (package (symbol-package name))
+           (predicate (gensym (string name))))
       (setf (symbol-function predicate) (lambda (x)
                                           (sys.int::structure-type-p x def)))
-      (unless (or (eql (symbol-package (sys.int::structure-definition-name def))
-                       (find-package "CL"))
-                  (eql (symbol-package (sys.int::structure-definition-name def))
-                       (find-package "MEZZANO.COMPILER")))
-        (eval `(cl:deftype ,(sys.int::structure-definition-name def) () '(satisfies ,predicate))))))
+      (unless (loop for skip in '("CL"
+                                  "MEZZANO.COMPILER"
+                                  "MEZZANO.COMPILER.BACKEND.REGISTER-ALLOCATOR")
+                    thereis (eql package (find-package skip)))
+        (eval `(cl:deftype ,name () '(satisfies ,predicate))))))
   (setf (gethash (sys.int::structure-definition-name def) *structure-types*) def))
 
 (defun sys.int::%allocate-struct (definition)

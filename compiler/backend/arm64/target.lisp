@@ -13,6 +13,9 @@
     :q16 :q17 :q18 :q19 :q20 :q21 :q22 :q23
     :q24 :q25 :q26 :q27 :q28 :q29 :q30 :q31))
 
+(defmethod ra:callee-saved-value-registers ((target c:arm64-target))
+  '(:x13 :x14))
+
 (defmethod ra:target-argument-registers ((target c:arm64-target))
   '(:x0 :x1 :x2 :x3 :x4))
 
@@ -329,3 +332,13 @@
     (:q29 :d29)
     (:q30 :d30)
     (:q31 :d31)))
+
+(defmethod ra:register-unit (register (target c:arm64-target))
+  (case (lap::register-class register)
+    ((:fp-8 :fp-16 :fp-32 :fp-64)
+     (lap::convert-width register 128))
+    (:gpr-32 (lap::convert-width register 64))
+    (t register)))
+
+(defmethod ra:scalar-save-kind ((target c:arm64-target))
+  :advsimd)

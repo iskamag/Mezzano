@@ -176,8 +176,17 @@
             (t
              (print-instruction c))))))
 
-(defgeneric perform-target-lowering (backend-function target))
-(defgeneric perform-target-lowering-post-ssa (backend-function target))
+(defgeneric perform-target-lowering (backend-function target)
+  (:documentation "Lower builtins before optimizing the SSA form."))
+
+(defgeneric perform-late-target-lowering (backend-function target)
+  (:documentation "Lower the remaining target operations after optimization.
+Both allocators use this pass. It must preserve SSA form."))
+
+(defgeneric perform-target-lowering-post-ssa (backend-function target)
+  (:documentation "Lower instructions that need multiple definitions of a register
+after linear scan's SSA deconstruction. The SSA allocator handles these during allocation."))
+
 (defgeneric perform-target-lap-generation (backend-function debug-map spill-locations stack-layout target))
 
 (defun mark-nlx-involved-calls (backend-function)
@@ -202,6 +211,9 @@
 
 (defparameter *dump-ir-before-regalloc* nil)
 
+(defvar *use-ssa-register-allocator* t
+  "Allocate directly from SSA instead of deconstructing it for linear scan.")
+
 (defun compile-backend-function-1 (backend-function target)
   (simplify-cfg backend-function)
   (break-critical-edges backend-function)
@@ -224,17 +236,29 @@
          (return))))
   (remove-extraneous-multiple-value-saves backend-function)
   (when *dump-ir-before-regalloc*
-    (print-function backend-function))
-  (deconstruct-ssa backend-function)
-  (lower-local-variables backend-function)
-  (perform-target-lowering-post-ssa backend-function target)
-  (mezzano.compiler.backend.register-allocator::canonicalize-call-operands backend-function target)
-  (mezzano.compiler.backend.register-allocator::canonicalize-argument-setup backend-function target)
-  (mezzano.compiler.backend.register-allocator::canonicalize-nlx-values backend-function target)
-  (mezzano.compiler.backend.register-allocator::canonicalize-values backend-function target)
-  (remove-unused-instructions backend-function)
-  (mark-nlx-involved-calls backend-function)
-  (check-cfg backend-function))
+    (print-function backend-function)))
+
+(defun allocate-backend-registers (backend-function target)
+  (perform-late-target-lowering backend-function target)
+  (cond (*use-ssa-register-allocator*
+         (remove-unreachable-basic-blocks backend-function)
+         (let ((locals (lower-local-variables backend-function)))
+           (mezzano.compiler.backend.register-allocator::canonicalize-nlx-values backend-function target)
+           (remove-unused-instructions backend-function)
+           (check-cfg backend-function)
+           (mezzano.compiler.backend.register-allocator::allocate-ssa-registers backend-function target locals)))
+        (t
+         (deconstruct-ssa backend-function)
+         (lower-local-variables backend-function)
+         (perform-target-lowering-post-ssa backend-function target)
+         (mezzano.compiler.backend.register-allocator::canonicalize-call-operands backend-function target)
+         (mezzano.compiler.backend.register-allocator::canonicalize-argument-setup backend-function target)
+         (mezzano.compiler.backend.register-allocator::canonicalize-nlx-values backend-function target)
+         (mezzano.compiler.backend.register-allocator::canonicalize-values backend-function target)
+         (remove-unused-instructions backend-function)
+         (mark-nlx-involved-calls backend-function)
+         (check-cfg backend-function)
+         (mezzano.compiler.backend.register-allocator::allocate-registers backend-function target))))
 
 (defun compile-backend-function-2 (backend-function debug-map spill-locations stack-layout target)
   ;; Register allocation will break critical edges by inserting empty basic blocks.
@@ -278,7 +302,7 @@
 (defun compile-backend-function (backend-function target)
   (compile-backend-function-1 backend-function target)
   (multiple-value-bind (debug-map spill-locations stack-layout)
-      (mezzano.compiler.backend.register-allocator::allocate-registers backend-function target)
+      (allocate-backend-registers backend-function target)
     (compile-backend-function-2 backend-function debug-map spill-locations stack-layout target)))
 
 (defun fixnum-to-raw (integer)

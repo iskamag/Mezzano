@@ -60,6 +60,9 @@
 (defmethod ra:instruction-inputs-read-before-outputs-written-p ((instruction x86-fake-three-operand-instruction) (architecture c:x86-64-target))
   (not (x86-instruction-early-clobber instruction)))
 
+(defmethod ra:tied-input-index ((inst x86-fake-three-operand-instruction))
+  0)
+
 (defmethod ir:instruction-inputs ((instruction x86-fake-three-operand-instruction))
   (list (x86-fake-three-operand-lhs instruction)
         (x86-fake-three-operand-rhs instruction)))
@@ -97,6 +100,10 @@
 
 (defmethod ra:instruction-inputs-read-before-outputs-written-p ((instruction x86-atomic-instruction) (architecture c:x86-64-target))
   t)
+
+(defmethod ra:tied-input-index ((inst x86-atomic-instruction))
+  ;; The RHS follows the object and any non-constant index in INSTRUCTION-INPUTS.
+  (if (integerp (x86-atomic-index inst)) 1 2))
 
 (defmethod ir:instruction-inputs ((instruction x86-atomic-instruction))
   (if (integerp (x86-atomic-index instruction))
@@ -355,6 +362,43 @@
                           :source :r8))
           (ir:remove-instruction backend-function inst))))))
 
+(defun lower-two-address-instruction (inst)
+  (let ((result (x86-fake-three-operand-result inst))
+        (rhs (x86-fake-three-operand-rhs inst))
+        (imm (x86-fake-three-operand-imm inst)))
+    (change-class inst 'x86-instruction
+                  :operands (if imm (list result rhs imm) (list result rhs))
+                  :inputs (list result rhs)
+                  :outputs (list result)
+                  :prefix nil)))
+
+(defmethod ra:lower-tied-instruction ((inst x86-fake-three-operand-instruction))
+  (lower-two-address-instruction inst))
+
+(defun lower-atomic-instruction (inst output-reg)
+  (let ((object (x86-atomic-object inst))
+        (index (x86-atomic-index inst))
+        (displacement (x86-atomic-displacement inst)))
+    (multiple-value-bind (ea ea-inputs)
+        (cond (displacement
+               (if (integerp index)
+                   (values `(,object ,(+ (* index 8) displacement)) (list object))
+                   (values `(,object ,displacement (,index 4)) (list object index))))
+              (t
+               (if (integerp index)
+                   (values `(:object ,object ,index) (list object))
+                   (values `(:object ,object 0 ,index 4) (list object index)))))
+      (change-class inst 'x86-instruction
+                    :operands (list ea output-reg)
+                    :inputs (list* output-reg ea-inputs)
+                    :outputs (list output-reg)
+                    :prefix (x86-instruction-prefix inst)
+                    :clobbers '()
+                    :early-clobber nil))))
+
+(defmethod ra:lower-tied-instruction ((inst x86-atomic-instruction))
+  (lower-atomic-instruction inst (x86-atomic-result inst)))
+
 (defun lower-fake-three-operand-instructions (backend-function)
   "Lower x86-fake-three-operand-instructions to a move & x86-instruction.
 The resulting code is not in SSA form so this pass must be late in the compiler."
@@ -364,47 +408,21 @@ The resulting code is not in SSA form so this pass must be late in the compiler.
                         (make-instance 'ir:move-instruction
                                        :destination (x86-fake-three-operand-result inst)
                                        :source (x86-fake-three-operand-lhs inst)))
-      (change-class inst 'x86-instruction
-                    :operands (if (x86-fake-three-operand-imm inst)
-                                  (list (x86-fake-three-operand-result inst) (x86-fake-three-operand-rhs inst) (x86-fake-three-operand-imm inst))
-                                  (list (x86-fake-three-operand-result inst) (x86-fake-three-operand-rhs inst)))
-                    :inputs (list (x86-fake-three-operand-result inst) (x86-fake-three-operand-rhs inst))
-                    :outputs (list (x86-fake-three-operand-result inst))
-                    :prefix nil))
+      (lower-two-address-instruction inst))
     (when (typep inst 'x86-atomic-instruction)
-      (let ((output-reg (or (x86-atomic-result inst)
-                            (make-instance 'ir:virtual-register))))
+      (let ((output-reg (x86-atomic-result inst)))
         (ir:insert-before backend-function inst
                           (make-instance 'ir:move-instruction
                                          :destination output-reg
                                          :source (x86-atomic-rhs inst)))
-        (multiple-value-bind (ea ea-inputs)
-            (cond ((x86-atomic-displacement inst)
-                   (if (integerp (x86-atomic-index inst))
-                       (values `(,(x86-atomic-object inst) ,(+ (* (x86-atomic-index inst) 8) (x86-atomic-displacement inst)))
-                               (list (x86-atomic-object inst)))
-                       (values `(,(x86-atomic-object inst) ,(x86-atomic-displacement inst) (,(x86-atomic-index inst) 4))
-                               (list (x86-atomic-object inst) (x86-atomic-index inst)))))
-                  (t
-                   (if (integerp (x86-atomic-index inst))
-                       (values `(:object ,(x86-atomic-object inst) ,(x86-atomic-index inst))
-                               (list (x86-atomic-object inst)))
-                       (values `(:object ,(x86-atomic-object inst) 0 ,(x86-atomic-index inst) 4)
-                               (list (x86-atomic-object inst) (x86-atomic-index inst))))))
-          (change-class inst 'x86-instruction
-                        :operands (list ea output-reg)
-                        :inputs (list* output-reg ea-inputs)
-                        :outputs (list output-reg)
-                        :prefix (x86-instruction-prefix inst)
-                        :clobbers '()
-                        :early-clobber nil))))))
+        (lower-atomic-instruction inst output-reg)))))
 
 (defun lower-constant-unboxes (backend-function)
   "Fold unboxing of single-definition constants into direct constant loads."
   (multiple-value-bind (uses defs)
       (ir::build-use/def-maps backend-function)
     (flet ((single-constant-def (vreg)
-             ;; Runs post-SSA, so only fold when every step has a unique definition.
+             ;; Only follow moves with a unique definition.
              (loop for seen = nil then (cons inst seen)
                    for d = (gethash vreg defs)
                    for inst = (and d (endp (rest d)) (first d))
@@ -489,7 +507,20 @@ The resulting code is not in SSA form so this pass must be late in the compiler.
 (defmethod ir:perform-target-lowering (backend-function (target c:x86-64-target))
   (lower-builtins backend-function))
 
+(defmethod ir:perform-late-target-lowering (backend-function (target c:x86-64-target))
+  ;; Avoid building use/def maps for functions with no unboxes.
+  (let ((unboxes nil))
+    (ir:do-instructions (inst backend-function)
+      (typecase inst
+        (ir:unbox-instruction
+         (setf unboxes t))
+        (x86-atomic-instruction
+         ;; The right operand needs a register even for a discarded result.
+         (unless (x86-atomic-result inst)
+           (setf (x86-atomic-result inst) (make-instance 'ir:virtual-register))))))
+    (when unboxes
+      (lower-constant-unboxes backend-function)))
+  (lower-complicated-box-instructions backend-function))
+
 (defmethod ir:perform-target-lowering-post-ssa (backend-function (target c:x86-64-target))
-  (lower-constant-unboxes backend-function)
-  (lower-complicated-box-instructions backend-function)
   (lower-fake-three-operand-instructions backend-function))

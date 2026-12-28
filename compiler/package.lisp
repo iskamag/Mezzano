@@ -968,6 +968,7 @@
            #:compile-backend-function
 
            #:perform-target-lowering
+           #:perform-late-target-lowering
            #:perform-target-lowering-post-ssa
            #:perform-target-lap-generation
 ))
@@ -998,7 +999,13 @@
            #:instruction-clobbers
            #:instruction-inputs-read-before-outputs-written-p
            #:allow-memory-operand-p
-           #:adjust-register-for-vreg-width))
+           #:adjust-register-for-vreg-width
+           #:tied-input-index
+           #:lower-tied-instruction
+           #:register-unit
+           #:scalar-save-kind
+           #:efficient-swap-instruction-p
+           #:callee-saved-value-registers))
 
 (defpackage :mezzano.compiler.backend.x86-64
   (:use :cl)

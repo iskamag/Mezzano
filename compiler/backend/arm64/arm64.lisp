@@ -21,6 +21,10 @@
 (defmethod ra:instruction-inputs-read-before-outputs-written-p ((instruction arm64-instruction) (architecture c:arm64-target))
   (not (arm64-instruction-early-clobber instruction)))
 
+(defmethod ra:tied-input-index ((inst arm64-instruction))
+  (when (arm64-instruction-fake-3op inst)
+    0))
+
 (defmethod ir:replace-all-registers ((instruction arm64-instruction) substitution-function)
   (setf (slot-value instruction '%inputs) (mapcar substitution-function (slot-value instruction '%inputs)))
   (setf (slot-value instruction '%outputs) (mapcar substitution-function (slot-value instruction '%outputs)))
@@ -456,6 +460,11 @@
                                                 :source input
                                                 :destination output))))))
 
+(defmethod ra:lower-tied-instruction ((inst arm64-instruction))
+  ;; INS and XTN2 read the old contents of the destination.
+  (setf (first (slot-value inst '%inputs)) (first (ir:instruction-outputs inst)))
+  (setf (slot-value inst '%fake-3op) nil))
+
 (defun assign-ld/st-multiple-registers (backend-function)
   (let ((regs #(:q0 :q1 :q2 :q3 :q4 :q5 :q6 :q7
                 :q8 :q9 :q10 :q11 :q12 :q13 :q14 :q15
@@ -487,8 +496,14 @@
                  (setf (car reg) (aref regs store-index)
                        store-index (rem (1+ store-index) (length regs))))))))
 
-(defmethod ir:perform-target-lowering-post-ssa (backend-function (target c:arm64-target))
-  (lower-vector-loads backend-function)
+(defmethod ir:perform-late-target-lowering (backend-function (target c:arm64-target))
+  ;; Only vector unboxes need the use/def maps in LOWER-VECTOR-LOADS.
+  (ir:do-instructions (inst backend-function)
+    (when (typep inst 'unbox-advsimd-instruction)
+      (lower-vector-loads backend-function)
+      (return)))
   (lower-complicated-box-instructions backend-function)
-  (lower-fake-three-operand-instructions backend-function)
   (assign-ld/st-multiple-registers backend-function))
+
+(defmethod ir:perform-target-lowering-post-ssa (backend-function (target c:arm64-target))
+  (lower-fake-three-operand-instructions backend-function))
