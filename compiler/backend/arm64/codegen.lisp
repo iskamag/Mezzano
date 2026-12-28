@@ -522,7 +522,8 @@
     (setf (gethash :swap-slot *prepass-data*) (allocate-stack-slots 1)))
   (when (and (eql (lap::register-class (ir:swap-rhs instruction)) :fp-128)
              (not (gethash :swap-slot-vector *prepass-data*)))
-    (setf (gethash :swap-slot-vector *prepass-data*) (allocate-stack-slots 2 :livep nil :aligned t))))
+    (setf (gethash :swap-slot-vector *prepass-data*)
+          (1+ (allocate-stack-slots 2 :livep nil :aligned t)))))
 
 (defmethod emit-lap (backend-function (instruction ir:swap-instruction) uses defs)
   (let ((lhs (ir:swap-lhs instruction))
