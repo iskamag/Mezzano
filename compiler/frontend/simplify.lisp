@@ -1876,7 +1876,8 @@ least one value."
      ;; (eq X X) => T
      (change-made)
      (ast ''t form))
-    ((eql (name form) 'ash)
+    ((and (eql (name form) 'ash)
+          (local-inlining-permitted-p form))
      (simp-ash form))
     ((and (eql (name form) 'eq)
           (match-optimize-settings form '((= safety 0) (= speed 3)))

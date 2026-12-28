@@ -277,7 +277,18 @@
         ((typep argument 'ast-the)
          (match-transform-type transform-type (the-type argument)))
         ((typep argument 'ast-quote)
-         (typep (value argument) transform-type))))
+         (typep (value argument) transform-type))
+        ;; The inliner sees ASH before the simplifier converts it to
+        ;; LEFT-SHIFT. Recognize a word result before inlining its consumer.
+        ((and (typep argument 'ast-call)
+              (equal transform-type '(unsigned-byte 64))
+              (member (name argument) '(ash mezzano.runtime::left-shift))
+              (local-inlining-permitted-p argument)
+              (match-optimize-settings argument '((= safety 0) (= speed 3))))
+         (let ((args (arguments argument)))
+           (and (eql (length args) 2)
+                (match-transform-argument '(unsigned-byte 32) (first args))
+                (match-transform-argument '(integer 0 32) (second args)))))))
 
 (defun value-type (value)
   (cond ((typep value 'ast-the)
@@ -422,6 +433,12 @@
 (define-fast-sb64-transform-arith-two-arg sys.int::binary-logior mezzano.runtime::%fast-sb64-logior :result t)
 (define-fast-sb64-transform-arith-two-arg sys.int::binary-logxor mezzano.runtime::%fast-sb64-logxor :result t)
 (define-fast-sb64-transform-arith-two-arg sys.int::binary-logand mezzano.runtime::%fast-sb64-logand :result t)
+
+(define-transform mezzano.runtime::left-shift ((value (unsigned-byte 32))
+                                               (shift (integer 0 32)))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(the (unsigned-byte 64)
+        (call c::%fast-ub32-left-shift ,value ,shift)))
 
 ;; The limit on COUNT ensures that the shift count is small enough not to need
 ;; masking.
