@@ -891,8 +891,9 @@ allocation. Later edges must supply the values in those locations."
              (occupy-ssa-register allocator value location))))
 
 ;;; Handle arguments and results as fixed operands, without creating
-;;; intermediate virtual moves. Argument count, rest and excess arguments
-;;; are written directly into their stack slots by the prologue.
+;;; intermediate virtual moves. Return the destination that the prologue
+;;; must initialize. Keep NIL placeholders for discarded stack arguments
+;;; so that the arguments that follow still have the right offsets.
 
 (defun assign-ssa-arguments (allocator op)
   (let* ((inst (ssa-op-instruction op))
@@ -900,25 +901,27 @@ allocation. Later edges must supply the values in those locations."
          (regs (target-argument-registers target)))
     (flet ((assign (vreg reg)
              (let ((value (ssa-operand allocator vreg)))
-               (when (or (ssa-live-p allocator value)
-                         (and (not reg) (typep inst 'ir:multiple-value-bind-instruction)))
-                 (cond (reg
+               (cond (reg
+                      (when (ssa-live-p allocator value)
                         (occupy-ssa-register allocator value reg))
-                       (t
-                        (ssa-slot allocator vreg)
-                        (setf (ssa-value-saved value) t))))
-               (or reg vreg))))
+                      reg)
+                     ((or (ssa-live-p allocator value)
+                          (typep inst 'ir:multiple-value-bind-instruction))
+                      (setf (ssa-value-saved value) t)
+                      (ssa-slot allocator vreg))))))
       (typecase inst
         (ir:argument-setup-instruction
          (setf (ir:argument-setup-closure inst)
                (assign (ir:argument-setup-closure inst) (target-funcall-register target)))
-         (assign (ir:argument-setup-count inst) nil)
+         (setf (ir:argument-setup-count inst)
+               (assign (ir:argument-setup-count inst) nil))
          (setf (ir:argument-setup-required inst)
                (loop for v in (ir:argument-setup-required inst) collect (assign v (pop regs))))
          (setf (ir:argument-setup-optional inst)
                (loop for v in (ir:argument-setup-optional inst) collect (assign v (pop regs))))
          (when (ir:argument-setup-rest inst)
-           (assign (ir:argument-setup-rest inst) nil)))
+           (setf (ir:argument-setup-rest inst)
+                 (assign (ir:argument-setup-rest inst) nil))))
         (ir:multiple-value-bind-instruction
          (dolist (value (ssa-allocator-residents allocator))
            (unless (member (ssa-value-register value)
@@ -927,6 +930,29 @@ allocation. Later edges must supply the values in those locations."
          (record-ssa-layout allocator inst)
          (setf (ir:multiple-value-bind-values inst)
                (loop for v in (ir:multiple-value-bind-values inst) collect (assign v (pop regs)))))))))
+
+(defun map-argument-setup (function instruction target)
+  "Call FUNCTION for each positional argument that needs code in the prologue.
+Pass the destination, the caller's stack index (NIL for a register) and
+the argument number to check against the count (NIL for a required argument)."
+  (let ((registers (target-argument-registers target))
+        (stack-index 0))
+    (flet ((setup (destination optional-index)
+             (cond (registers
+                    (let ((reg (pop registers)))
+                      (assert (eql destination reg)))
+                    (when optional-index
+                      (funcall function destination nil optional-index)))
+                   (t
+                    (when destination
+                      (check-type destination ir:virtual-register)
+                      (funcall function destination stack-index optional-index))
+                    (incf stack-index)))))
+      (dolist (arg (ir:argument-setup-required instruction))
+        (setup arg nil))
+      (loop for arg in (ir:argument-setup-optional instruction)
+            for i from (length (ir:argument-setup-required instruction))
+            do (setup arg i)))))
 
 (defun preserve-ssa-values (allocator)
   ;; First keep values already in callee-saved registers. Use remaining

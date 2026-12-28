@@ -81,6 +81,7 @@
                          :count count-reg
                          :required required-regs
                          :optional optional-regs
+                         :rest-p (not (null rest-reg))
                          :rest rest-reg))
     ;; Bind arguments to registers.
     (flet ((frob-arg (variable register)

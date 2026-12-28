@@ -793,6 +793,7 @@
            #:argument-setup-count
            #:argument-setup-required
            #:argument-setup-optional
+           #:argument-setup-rest-p
            #:argument-setup-rest
 
            #:bind-local-instruction
@@ -992,6 +993,7 @@
            #:target-return-register
            #:target-funcall-register
            #:target-count-register
+           #:map-argument-setup
            #:valid-physical-registers-for-kind
            #:instruction-clobbers
            #:instruction-inputs-read-before-outputs-written-p

@@ -7,27 +7,30 @@
    (%count :initarg :count :accessor argument-setup-count)
    (%required :initarg :required :accessor argument-setup-required)
    (%optional :initarg :optional :accessor argument-setup-optional)
+   (%rest-p :initarg :rest-p :accessor argument-setup-rest-p)
    (%rest :initarg :rest :accessor argument-setup-rest)))
 
 (defmethod instruction-inputs ((instruction argument-setup-instruction))
   (list))
 
 (defmethod instruction-outputs ((instruction argument-setup-instruction))
-  (append (list (argument-setup-closure instruction)
-                (argument-setup-count instruction))
-          (argument-setup-required instruction)
-          (argument-setup-optional instruction)
-          (if (argument-setup-rest instruction)
-              (list (argument-setup-rest instruction))
-              (list))))
+  (delete nil
+          (list*
+           (argument-setup-closure instruction)
+           (argument-setup-count instruction)
+           (append
+            (argument-setup-required instruction)
+            (argument-setup-optional instruction)
+            (list (argument-setup-rest instruction))))))
 
 (defmethod replace-all-registers ((instruction argument-setup-instruction) substitution-function)
-  (setf (argument-setup-closure instruction) (funcall substitution-function (argument-setup-closure instruction)))
-  (setf (argument-setup-count instruction) (funcall substitution-function (argument-setup-count instruction)))
-  (setf (argument-setup-required instruction) (mapcar substitution-function (argument-setup-required instruction)))
-  (setf (argument-setup-optional instruction) (mapcar substitution-function (argument-setup-optional instruction)))
-  (when (argument-setup-rest instruction)
-    (setf (argument-setup-rest instruction) (funcall substitution-function (argument-setup-rest instruction)))))
+  (flet ((replace-one (reg)
+           (and reg (funcall substitution-function reg))))
+    (setf (argument-setup-closure instruction) (replace-one (argument-setup-closure instruction)))
+    (setf (argument-setup-count instruction) (replace-one (argument-setup-count instruction)))
+    (setf (argument-setup-required instruction) (mapcar #'replace-one (argument-setup-required instruction)))
+    (setf (argument-setup-optional instruction) (mapcar #'replace-one (argument-setup-optional instruction)))
+    (setf (argument-setup-rest instruction) (replace-one (argument-setup-rest instruction)))))
 
 (defmethod print-instruction ((instruction argument-setup-instruction))
   (format t "   ~S~%"
@@ -35,7 +38,8 @@
                             ,(argument-setup-count instruction)
                             ,(argument-setup-required instruction)
                             ,(argument-setup-optional instruction)
-                            ,(argument-setup-rest instruction))))
+                            ,@(when (argument-setup-rest-p instruction)
+                                (list '&rest (argument-setup-rest instruction))))))
 
 (defclass bind-local-instruction (backend-instruction)
   ((%ast :initarg :ast :accessor bind-local-ast)

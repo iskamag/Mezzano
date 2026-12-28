@@ -42,9 +42,9 @@
 (defun emit-gc-info (&rest metadata)
   (emit `(:gc :frame :layout ,*current-frame-layout* ,@metadata)))
 
-(defgeneric lap-prepass (backend-function instruction uses defs)
-  (:method (backend-function instruction uses defs) nil))
-(defgeneric emit-lap (backend-function instruction uses defs))
+(defgeneric lap-prepass (backend-function instruction)
+  (:method (backend-function instruction) nil))
+(defgeneric emit-lap (backend-function instruction))
 
 (defvar *target*)
 
@@ -166,183 +166,120 @@
   (emit-stack-op 'lap:str reg slot temp))
 
 (defmethod ir:perform-target-lap-generation (backend-function debug-map spill-locations stack-layout (*target* c:arm64-target))
-  (multiple-value-bind (uses defs)
-      (ir::build-use/def-maps backend-function)
-    (multiple-value-bind (*stack-layout* *spill-locations* environment-slot)
-        (compute-stack-layout backend-function spill-locations stack-layout)
-      (let ((*saved-multiple-values* (make-hash-table :test 'eq))
-            (*dx-root-visibility* (make-hash-table :test 'eq))
-            (*prepass-data* (make-hash-table :test 'eq))
-            (*current-frame-layout* nil)
-            (*labels* (make-hash-table :test 'eq))
-            (uses-callee-save-regs '()))
-        (ir:do-instructions (inst-or-label backend-function)
-          (when (or (typep inst-or-label 'ir:begin-nlx-instruction)
-                    (member :x13 (ir:instruction-inputs inst-or-label))
-                    (member :x13 (ir:instruction-outputs inst-or-label)))
-            (pushnew :x13 uses-callee-save-regs))
-          (when (or (typep inst-or-label 'ir:begin-nlx-instruction)
-                    (member :x14 (ir:instruction-inputs inst-or-label))
-                    (member :x14 (ir:instruction-outputs inst-or-label)))
-            (pushnew :x14 uses-callee-save-regs))
-          (cond ((typep inst-or-label 'ir:label)
-                 (setf (gethash inst-or-label *labels*) (mezzano.lap:make-label)))
-                (t
-                 (lap-prepass backend-function inst-or-label uses defs))))
-        (let ((*emitted-lap* '())
-              (previous-debug-layout :absent)
-              (*callee-save-loc* (loop for reg in uses-callee-save-regs
-                                       collect (cons reg (allocate-stack-slots 1))))
-              (*current-frame-layout* (coerce (loop
-                                                 for elt across *stack-layout*
-                                                 collect (if (not (eql elt :value))
-                                                             0
-                                                             1))
-                                              'simple-bit-vector))
-              (*literals* (make-array 8 :adjustable t :fill-pointer 0))
-              (*literals/128* (make-array 8 :adjustable t :fill-pointer 0))
-              (mv-flow (ir::multiple-value-flow backend-function *target*)))
-          ;; Create stack frame.
-          (emit 'entry-point
-                `(:debug ,(loop for (reg . slot) in *callee-save-loc*
-                                collect (list reg slot :value :hidden t)))
-                `(:gc :no-frame :incoming-arguments :rcx :layout #*)
-                `(lap:stp :x29 :x30 (:pre :sp -16))
-                `(:gc :no-frame :incoming-arguments :rcx :layout #*00)
-                `(lap:add :x29 :sp :xzr)
-                `(:gc :frame :incoming-arguments :rcx))
-          (let ((stack-size (length *current-frame-layout*)))
-            (when (oddp stack-size)
-              (incf stack-size))
-            (when (not (zerop stack-size))
-              (cond ((> (* stack-size 8) 4095)
-                     (load-literal :x9 (* stack-size 8))
-                     (emit `(lap:sub :sp :sp :x9)))
-                    (t
-                     (emit `(lap:sub :sp :sp ,(* stack-size 8))))))
-            (loop
-               for i from 0
-               for elt across *current-frame-layout*
-               for (callee-save-reg) = (rassoc i *callee-save-loc*)
-               do (cond (callee-save-reg
-                         (emit-stack-store callee-save-reg i))
-                        ((not (zerop elt))
-                         (emit-stack-store :x26 i)))))
-          (emit-gc-info :incoming-arguments :rcx)
-          (ir:do-instructions (inst-or-label backend-function)
-            (let ((debug-layout (gethash inst-or-label debug-map '())))
-              (unless (equal previous-debug-layout debug-layout)
-                (emit-debug-info debug-layout *spill-locations*)
-                (setf previous-debug-layout debug-layout)))
-            (cond ((typep inst-or-label 'ir:label)
-                   (push (gethash inst-or-label *labels*) *emitted-lap*))
+  (multiple-value-bind (*stack-layout* *spill-locations* environment-slot)
+      (compute-stack-layout backend-function spill-locations stack-layout)
+    (let ((*saved-multiple-values* (make-hash-table :test 'eq))
+          (*dx-root-visibility* (make-hash-table :test 'eq))
+          (*prepass-data* (make-hash-table :test 'eq))
+          (*current-frame-layout* nil)
+          (*labels* (make-hash-table :test 'eq))
+          (uses-callee-save-regs '()))
+      (ir:do-instructions (inst-or-label backend-function)
+        (when (or (typep inst-or-label 'ir:begin-nlx-instruction)
+                  (member :x13 (ir:instruction-inputs inst-or-label))
+                  (member :x13 (ir:instruction-outputs inst-or-label)))
+          (pushnew :x13 uses-callee-save-regs))
+        (when (or (typep inst-or-label 'ir:begin-nlx-instruction)
+                  (member :x14 (ir:instruction-inputs inst-or-label))
+                  (member :x14 (ir:instruction-outputs inst-or-label)))
+          (pushnew :x14 uses-callee-save-regs))
+        (cond ((typep inst-or-label 'ir:label)
+               (setf (gethash inst-or-label *labels*) (mezzano.lap:make-label)))
+              (t
+               (lap-prepass backend-function inst-or-label))))
+      (let ((*emitted-lap* '())
+            (previous-debug-layout :absent)
+            (*callee-save-loc* (loop for reg in uses-callee-save-regs
+                                     collect (cons reg (allocate-stack-slots 1))))
+            (*current-frame-layout* (coerce (loop
+                                              for elt across *stack-layout*
+                                              collect (if (not (eql elt :value))
+                                                          0
+                                                          1))
+                                            'simple-bit-vector))
+            (*literals* (make-array 8 :adjustable t :fill-pointer 0))
+            (*literals/128* (make-array 8 :adjustable t :fill-pointer 0))
+            (mv-flow (ir::multiple-value-flow backend-function *target*)))
+        ;; Create stack frame.
+        (emit 'entry-point
+              `(:debug ,(loop for (reg . slot) in *callee-save-loc*
+                              collect (list reg slot :value :hidden t)))
+              `(:gc :no-frame :incoming-arguments :rcx :layout #*)
+              `(lap:stp :x29 :x30 (:pre :sp -16))
+              `(:gc :no-frame :incoming-arguments :rcx :layout #*00)
+              `(lap:add :x29 :sp :xzr)
+              `(:gc :frame :incoming-arguments :rcx))
+        (let ((stack-size (length *current-frame-layout*)))
+          (when (oddp stack-size)
+            (incf stack-size))
+          (when (not (zerop stack-size))
+            (cond ((> (* stack-size 8) 4095)
+                   (load-literal :x9 (* stack-size 8))
+                   (emit `(lap:sub :sp :sp :x9)))
                   (t
-                   (when (not (eql inst-or-label (ir:first-instruction backend-function)))
-                     (if (eql (gethash inst-or-label mv-flow) :multiple)
-                         (emit-gc-info :multiple-values 0)
-                         (emit-gc-info)))
-                   (emit-lap backend-function inst-or-label uses defs))))
-          (emit '(:align 16)
-                'literal-pool/128)
-          (loop for value across *literals/128* do
-               (emit `(:d64/le ,(ldb (byte 64 0) value))
-                     `(:d64/le ,(ldb (byte 64 64) value))))
-          (emit 'literal-pool)
-          (loop for value across *literals* do
-               (emit `(:d64/le ,value)))
-          (values (reverse *emitted-lap*)
-                  environment-slot))))))
+                   (emit `(lap:sub :sp :sp ,(* stack-size 8))))))
+          (loop
+            for i from 0
+            for elt across *current-frame-layout*
+            for (callee-save-reg) = (rassoc i *callee-save-loc*)
+            do (cond (callee-save-reg
+                      (emit-stack-store callee-save-reg i))
+                     ((not (zerop elt))
+                      (emit-stack-store :x26 i)))))
+        (emit-gc-info :incoming-arguments :rcx)
+        (ir:do-instructions (inst-or-label backend-function)
+          (let ((debug-layout (gethash inst-or-label debug-map '())))
+            (unless (equal previous-debug-layout debug-layout)
+              (emit-debug-info debug-layout *spill-locations*)
+              (setf previous-debug-layout debug-layout)))
+          (cond ((typep inst-or-label 'ir:label)
+                 (push (gethash inst-or-label *labels*) *emitted-lap*))
+                (t
+                 (when (not (eql inst-or-label (ir:first-instruction backend-function)))
+                   (if (eql (gethash inst-or-label mv-flow) :multiple)
+                       (emit-gc-info :multiple-values 0)
+                       (emit-gc-info)))
+                 (emit-lap backend-function inst-or-label))))
+        (emit '(:align 16)
+              'literal-pool/128)
+        (loop for value across *literals/128* do
+          (emit `(:d64/le ,(ldb (byte 64 0) value))
+                `(:d64/le ,(ldb (byte 64 64) value))))
+        (emit 'literal-pool)
+        (loop for value across *literals* do
+          (emit `(:d64/le ,value)))
+        (values (reverse *emitted-lap*)
+                environment-slot)))))
 
-(defmethod lap-prepass (backend-function (instruction ir:argument-setup-instruction) uses defs)
+(defmethod lap-prepass (backend-function (instruction ir:argument-setup-instruction))
   (when (ir:argument-setup-rest instruction)
     (setf (gethash instruction *prepass-data*) (allocate-stack-slots 1))))
 
-
-;;  '((:eq  :ne lap:b.eq lap:csel.eq)
-;;    (:ne  :eq lap:b.ne lap:csel.ne)
-;;    (:cs  :cc lap:b.cs lap:csel.cs)
-;;    (:cc  :cs lap:b.cc lap:csel.cc)
-;;    (:mi  :pl lap:b.mi lap:csel.mi)
-;;    (:pl  :mi lap:b.pl lap:csel.pl)
-;;    (:vs  :vc lap:b.vs lap:csel.vs)
-;;    (:vc  :vs lap:b.vc lap:csel.vc)
-;;    (:hi  :ls lap:b.hi lap:csel.hi)
-;;    (:ls  :hi lap:b.ls lap:csel.ls)
-;;    (:ge  :lt lap:b.ge lap:csel.ge)
-;;    (:lt  :ge lap:b.lt lap:csel.lt)
-;;    (:gt  :le lap:b.gt lap:csel.gt)
-;;    (:le  :ge lap:b.le lap:csel.le))
-;; nl = ge
-;; na = ls
-
-(defmethod emit-lap (backend-function (instruction ir:argument-setup-instruction) uses defs)
-  (emit-argument-check backend-function instruction)
+(defmethod emit-lap (backend-function (instruction ir:argument-setup-instruction))
+  (unless (zerop (getf (fe::ast-optimize (ir::ast backend-function)) 'safety 3))
+    (emit-argument-check backend-function instruction))
   ;; Spill count.
-  (flet ((usedp (reg)
-           (or (typep reg 'mezzano.compiler.backend.register-allocator::physical-register)
-               (not (endp (gethash reg uses)))
-               (gethash reg *spill-locations*)))
-         (store-arg (source reg-or-stack)
-           (if (typep reg-or-stack 'ir:virtual-register)
-               (emit-stack-store source (vreg-stack-slot reg-or-stack))
-               (emit `(lap:mov ,reg-or-stack ,source)))))
-    (when (usedp (ir:argument-setup-count instruction))
-      (store-arg :x5 (ir:argument-setup-count instruction)))
-    ;; Arguments are delivered in registers, and then on the caller's stack.
-    ;; Stack arguments are currently copied from the caller's stack into the
-    ;; callee's stack, however this could be avoided for required arguments
-    ;; via the incoming-arguments gc mechanism. This does not apply to optional
-    ;; arguments as they may or may not exist on the caller's stack.
-    (let ((register-args '(:x0 :x1 :x2 :x3 :x4))
-          (stack-argument-index 0))
-      ;; Stack &required args.
-      (loop
-         for req in (ir:argument-setup-required instruction)
-         do (cond (register-args
-                   (assert (eql req (pop register-args))))
-                  ((typep req 'ir:virtual-register)
-                   (when (usedp req)
-                     (emit `(lap:ldr :x7 (:x29 ,(* (+ stack-argument-index 2) 8))))
-                     (emit-stack-store :x7 (vreg-stack-slot req)))
-                   (incf stack-argument-index))
-                  (t
-                   (emit `(lap:ldr ,req (:x29 ,(* (+ stack-argument-index 2) 8))))
-                   (incf stack-argument-index))))
-      ;; &optional processing.
-      (loop
-         for i from (length (ir:argument-setup-required instruction))
-         for opt in (ir:argument-setup-optional instruction)
-         do
-           (when (usedp opt)
-             (emit `(lap:subs :xzr :x5 ,(ash i sys.int::+n-fixnum-bits+))))
-           (cond (register-args
-                  (assert (eql opt (pop register-args)))
-                  ;; Load into register.
-                  (emit `(lap:csel.le ,opt :x26 ,opt)))
-                 ;; Load from stack.
-                 ((typep opt 'ir:virtual-register)
-                  (when (usedp opt)
-                    (let ((over (gensym "OVER")))
-                      ;; Skip the load and store when not present, the stack slot will have been filled with NIL
-                      ;; during frame init.
-                      (emit `(lap:b.le ,over)
-                            `(lap:ldr :x7 (:x29 ,(* (+ stack-argument-index 2) 8))))
-                      (emit-stack-store :x7 (vreg-stack-slot opt))
-                      (emit over)))
-                  (incf stack-argument-index))
-                 (t
-                  (let ((over (gensym "OVER")))
-                    (emit `(lap:mov ,opt :x26))
-                    (emit `(lap:b.le ,over)
-                          `(lap:ldr ,opt (:x29 ,(* (+ stack-argument-index 2) 8))))
-                    (emit over))
-                  (incf stack-argument-index)))))
-    ;; &rest generation.
-    (when (and (ir:argument-setup-rest instruction)
-               (usedp (ir:argument-setup-rest instruction)))
-      ;; Only emit when used.
-      (emit-dx-rest-list instruction)
-      (store-arg :x7 (ir:argument-setup-rest instruction)))))
+  (when (ir:argument-setup-count instruction)
+    (emit-stack-store :x5 (vreg-stack-slot (ir:argument-setup-count instruction))))
+  (ra:map-argument-setup
+   (lambda (destination stack-index optional-index)
+     (when optional-index
+       (emit `(lap:subs :xzr :x5 ,(ir::fixnum-to-raw optional-index))))
+     (cond (stack-index
+            ;; An absent optional argument already has NIL from frame initialization.
+            (let ((over (and optional-index (gensym "OVER"))))
+              (when over
+                (emit `(lap:b.le ,over)))
+              (emit `(lap:ldr :x7 (:x29 ,(* (+ stack-index 2) 8))))
+              (emit-stack-store :x7 (vreg-stack-slot destination))
+              (when over
+                (emit over))))
+           (t
+            (emit `(lap:csel.le ,destination :x26 ,destination)))))
+   instruction *target*)
+  (when (ir:argument-setup-rest instruction)
+    (emit-dx-rest-list instruction)
+    (emit-stack-store :x7 (vreg-stack-slot (ir:argument-setup-rest instruction)))))
 
 (defun emit-argument-check (backend-function instruction)
   ;; Check the argument count.
@@ -370,7 +307,7 @@
                    args-ok)
              (emit-gc-info :incoming-arguments :rcx)))
       ;; FIXME: Support more than 2047 arguments (subs immediate limit).
-      (cond ((ir:argument-setup-rest instruction)
+      (cond ((ir:argument-setup-rest-p instruction)
              ;; If there are no required parameters, then don't generate a lower-bound check.
              (when (ir:argument-setup-required instruction)
                ;; Minimum number of arguments.
@@ -485,7 +422,7 @@
     ;; Code above jumps directly here with NIL in R13 when there are no arguments.
     (emit rest-list-done)))
 
-(defmethod emit-lap (backend-function (instruction ir:move-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:move-instruction))
   (ecase (lap::register-class (ir:move-destination instruction))
     (:gpr-64
      (ecase (lap::register-class (ir:move-source instruction))
@@ -516,7 +453,7 @@
        (:gpr-64
         (emit `(lap:fmov ,(ir:move-destination instruction) ,(lap::convert-width (ir:move-source instruction) 64))))))))
 
-(defmethod lap-prepass (backend-function (instruction ir:swap-instruction) uses defs)
+(defmethod lap-prepass (backend-function (instruction ir:swap-instruction))
   (when (and (member (ir:swap-rhs instruction)
                      (ra:valid-physical-registers-for-kind :value *target*))
              (not (gethash :swap-slot *prepass-data*)))
@@ -526,7 +463,7 @@
     (setf (gethash :swap-slot-vector *prepass-data*)
           (1+ (allocate-stack-slots 2 :livep nil :aligned t)))))
 
-(defmethod emit-lap (backend-function (instruction ir:swap-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:swap-instruction))
   (let ((lhs (ir:swap-lhs instruction))
         (rhs (ir:swap-rhs instruction)))
     (when (not (eql lhs rhs))
@@ -548,7 +485,7 @@
            (emit `(lap:orr.v :16b ,lhs ,rhs ,rhs))
            (emit-stack-load rhs slot)))))))
 
-(defmethod emit-lap (backend-function (instruction ir:spill-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:spill-instruction))
   (ecase (ir:virtual-register-kind (ir:spill-destination instruction))
     ((:value :integer)
      (ecase (lap::register-class (ir:spill-source instruction))
@@ -580,7 +517,7 @@
         (emit-stack-store (ir:spill-source instruction)
                           (vreg-stack-slot (ir:spill-destination instruction))))))))
 
-(defmethod emit-lap (backend-function (instruction ir:fill-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:fill-instruction))
   (ecase (ir:virtual-register-kind (ir:fill-source instruction))
     ((:value :integer)
      (ecase (lap::register-class (ir:fill-destination instruction))
@@ -612,7 +549,7 @@
         (emit-stack-load (ir:fill-destination instruction)
                          (vreg-stack-slot (ir:fill-source instruction))))))))
 
-(defmethod emit-lap (backend-function (instruction arm64-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction arm64-instruction))
   (when (arm64-instruction-prefix instruction)
     (emit (arm64-instruction-prefix instruction)))
   (let ((real-operands (loop
@@ -650,13 +587,13 @@
            (when (not (eql next false-target))
              (emit (list 'lap:b (resolve-label false-target))))))))
 
-(defmethod emit-lap (backend-function (instruction arm64-branch-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction arm64-branch-instruction))
   (emit-branch backend-function instruction
                (arm64-instruction-opcode instruction)
                (arm64-branch-true-target instruction)
                (arm64-branch-false-target instruction)))
 
-(defmethod emit-lap (backend-function (instruction ir:constant-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:constant-instruction))
   (let ((value (ir:constant-value instruction))
         (dest (ir:constant-destination instruction)))
     (cond ((typep value 'ir:backend-function)
@@ -670,7 +607,7 @@
           (t
            (emit `(lap:ldr ,dest (:constant ,value)))))))
 
-(defmethod emit-lap (backend-function (instruction ir:return-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:return-instruction))
   (load-literal :x5 (ir::fixnum-to-raw 1))
   (loop for (reg . slot) in *callee-save-loc*
         do (emit-stack-load reg slot))
@@ -681,7 +618,7 @@
         `(:gc :no-frame :multiple-values 0)
         `(lap:ret)))
 
-(defmethod emit-lap (backend-function (instruction ir:return-multiple-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:return-multiple-instruction))
   (loop for (reg . slot) in *callee-save-loc*
         do (emit-stack-load reg slot))
   (emit `(lap:add :sp :x29 0)
@@ -691,15 +628,15 @@
         `(:gc :no-frame :multiple-values 0)
         `(lap:ret)))
 
-(defmethod emit-lap (backend-function (instruction ir:unreachable-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:unreachable-instruction))
   (emit `(lap:brk 42)))
 
-(defmethod emit-lap (backend-function (instruction ir:jump-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:jump-instruction))
   (when (not (eql (ir:next-instruction backend-function instruction)
                   (ir:jump-target instruction)))
     (emit `(lap:b ,(resolve-label (ir:jump-target instruction))))))
 
-(defmethod emit-lap (backend-function (instruction ir:switch-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:switch-instruction))
   (let ((jump-table (gensym)))
     (emit `(lap:adr :x9 ,jump-table)
           `(lap:add :x10 :xzr ,(ir:switch-value instruction) :lsl ,(1- (integer-length (/ 8 (ash 1 sys.int::+n-fixnum-bits+)))))
@@ -711,7 +648,7 @@
        for target in (ir:switch-targets instruction)
        do (emit `(:d64/le (- ,(resolve-label target) ,jump-table))))))
 
-(defmethod emit-lap (backend-function (instruction ir:branch-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:branch-instruction))
   (emit `(lap:subs :xzr ,(ir:branch-value instruction) :x26))
   (emit-branch backend-function instruction
                'lap:b.ne
@@ -746,18 +683,18 @@
     (when (not (zerop n-stack-args))
       (emit `(lap:add :sp :sp ,(* n-stack-args 8))))))
 
-(defmethod emit-lap (backend-function (instruction ir:call-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:call-instruction))
   (call-argument-setup (ir:call-arguments instruction))
   (emit `(lap:named-call ,(ir:call-function instruction)))
   (call-argument-teardown (ir:call-arguments instruction)))
 
-(defmethod emit-lap (backend-function (instruction ir:call-multiple-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:call-multiple-instruction))
   (call-argument-setup (ir:call-arguments instruction))
   (emit `(lap:named-call ,(ir:call-function instruction)))
   (emit-gc-info :multiple-values 0)
   (call-argument-teardown (ir:call-arguments instruction)))
 
-(defmethod emit-lap (backend-function (instruction ir:tail-call-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:tail-call-instruction))
   (call-argument-setup (ir:call-arguments instruction))
   (loop for (reg . slot) in *callee-save-loc*
         do (emit-stack-load reg slot))
@@ -778,7 +715,7 @@
                `(:gc :no-frame :multiple-values 0)
                `(lap:ret)))))
 
-(defmethod emit-lap (backend-function (instruction ir:tail-funcall-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:tail-funcall-instruction))
   (call-argument-setup (ir:call-arguments instruction))
   (loop for (reg . slot) in *callee-save-loc*
         do (emit-stack-load reg slot))
@@ -800,23 +737,23 @@
                `(:gc :no-frame :multiple-values 0)
                `(lap:ret)))))
 
-(defmethod emit-lap (backend-function (instruction ir:funcall-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:funcall-instruction))
   (call-argument-setup (ir:call-arguments instruction))
   (emit-object-load :x9 :x6 :slot sys.int::+function-entry-point+)
   (emit `(lap:blr :x9))
   (call-argument-teardown (ir:call-arguments instruction)))
 
-(defmethod emit-lap (backend-function (instruction ir:funcall-multiple-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:funcall-multiple-instruction))
   (call-argument-setup (ir:call-arguments instruction))
   (emit-object-load :x9 :x6 :slot sys.int::+function-entry-point+)
   (emit `(lap:blr :x9))
   (emit-gc-info :multiple-values 0)
   (call-argument-teardown (ir:call-arguments instruction)))
 
-(defmethod lap-prepass (backend-function (instruction ir:multiple-value-funcall-multiple-instruction) uses defs)
+(defmethod lap-prepass (backend-function (instruction ir:multiple-value-funcall-multiple-instruction))
   (setf (gethash instruction *prepass-data*) (allocate-stack-slots 1 :livep nil)))
 
-(defmethod emit-lap (backend-function (instruction ir:multiple-value-funcall-multiple-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:multiple-value-funcall-multiple-instruction))
   (let ((stack-pointer-save-area (gethash instruction *prepass-data*)))
     (emit `(lap:add :x9 :sp 0))
     (emit-stack-store :x9 stack-pointer-save-area)
@@ -862,10 +799,10 @@
     (emit-stack-load :x9 stack-pointer-save-area)
     (emit `(lap:add :sp :x9 0))))
 
-(defmethod lap-prepass (backend-function (instruction ir:multiple-value-funcall-instruction) uses defs)
+(defmethod lap-prepass (backend-function (instruction ir:multiple-value-funcall-instruction))
   (setf (gethash instruction *prepass-data*) (allocate-stack-slots 1 :livep nil)))
 
-(defmethod emit-lap (backend-function (instruction ir:multiple-value-funcall-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:multiple-value-funcall-instruction))
   (let ((stack-pointer-save-area (gethash instruction *prepass-data*)))
     (emit `(lap:add :x9 :sp 0))
     (emit-stack-store :x9 stack-pointer-save-area)
@@ -911,10 +848,10 @@
     (emit-stack-load :x9 stack-pointer-save-area)
     (emit `(lap:add :sp :x9 0))))
 
-(defmethod lap-prepass (backend-function (instruction ir:begin-nlx-instruction) uses defs)
+(defmethod lap-prepass (backend-function (instruction ir:begin-nlx-instruction))
   (setf (gethash instruction *prepass-data*) (allocate-stack-slots 4 :livep nil)))
 
-(defmethod emit-lap (backend-function (instruction ir:begin-nlx-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:begin-nlx-instruction))
   (let ((control-info (gethash instruction *prepass-data*))
         (jump-table (gensym))
         (over (gensym)))
@@ -936,7 +873,7 @@
       (emit `(:d64/le (- ,(resolve-label target) ,jump-table))))
     (emit over)))
 
-(defmethod emit-lap (backend-function (instruction ir:finish-nlx-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:finish-nlx-instruction))
   )
 
 (defun emit-nlx-entry (region multiple-values-p)
@@ -960,10 +897,10 @@
         `(lap:add :sp :x10 :xzr)
         `(lap:ldr :x29 (:x9 24))))
 
-(defmethod emit-lap (backend-function (instruction ir:nlx-entry-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:nlx-entry-instruction))
   (emit-nlx-entry (ir:nlx-region instruction) nil))
 
-(defmethod emit-lap (backend-function (instruction ir:nlx-entry-multiple-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:nlx-entry-multiple-instruction))
   (emit-nlx-entry (ir:nlx-region instruction) t))
 
 (defun emit-invoke-nlx (instruction)
@@ -973,14 +910,14 @@
         `(lap:add :x10 :x10 :x11)
         `(lap:br :x10)))
 
-(defmethod emit-lap (backend-function (instruction ir:invoke-nlx-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:invoke-nlx-instruction))
   (emit-invoke-nlx instruction))
 
-(defmethod emit-lap (backend-function (instruction ir:invoke-nlx-multiple-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:invoke-nlx-multiple-instruction))
   (emit-invoke-nlx instruction))
 
 ;; FIXME: Don't recompute contours for each save instruction.
-(defmethod lap-prepass (backend-function (instruction ir:save-multiple-instruction) uses defs)
+(defmethod lap-prepass (backend-function (instruction ir:save-multiple-instruction))
   (let ((contours (ir::dynamic-contours backend-function)))
     ;; Allocate dx-root & stack pointer save slots
     (let ((dx-root (allocate-stack-slots 1))
@@ -991,7 +928,7 @@
         (when (typep region 'ir:begin-nlx-instruction)
           (push dx-root (gethash region *dx-root-visibility*)))))))
 
-(defmethod emit-lap (backend-function (instruction ir:save-multiple-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:save-multiple-instruction))
   (let* ((save-data (gethash instruction *saved-multiple-values*))
          (sv-save-area (car save-data))
          (saved-stack-pointer (cdr save-data))
@@ -1051,7 +988,7 @@
     ;; Finished saving values.
     (emit save-done)))
 
-(defmethod emit-lap (backend-function (instruction ir:restore-multiple-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:restore-multiple-instruction))
   (let* ((save-data (gethash (ir:restore-multiple-context instruction) *saved-multiple-values*))
          (sv-save-area (car save-data))
          (saved-stack-pointer (cdr save-data)))
@@ -1068,7 +1005,7 @@
     (emit-stack-load :x9 saved-stack-pointer)
     (emit `(lap:add :sp :x9 :xzr))))
 
-(defmethod emit-lap (backend-function (instruction ir:forget-multiple-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:forget-multiple-instruction))
   (let* ((save-data (gethash (ir:forget-multiple-context instruction) *saved-multiple-values*))
          (sv-save-area (car save-data))
          (saved-stack-pointer (cdr save-data)))
@@ -1077,7 +1014,7 @@
     (emit-stack-load :x9 saved-stack-pointer)
     (emit `(lap:add :sp :x9 :xzr))))
 
-(defmethod emit-lap (backend-function (instruction ir:multiple-value-bind-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:multiple-value-bind-instruction))
   ;; We can be a bit clever here. If there are zero values returned, then x0 is guaranteed to
   ;; contain nil already (for the single value return convention), so we can skip that.
   (loop
@@ -1107,7 +1044,7 @@
                                            (- i 5)))
                 (emit over))))))
 
-(defmethod emit-lap (backend-function (instruction ir:values-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:values-instruction))
   (cond ((endp (ir:values-values instruction))
          (emit `(lap:orr :x0 :xzr :x26))
          (load-literal :x5 0))
@@ -1126,10 +1063,10 @@
               (emit `(lap:add :x5 :x5 ,(ir::fixnum-to-raw 1)))
               (emit-gc-info :multiple-values 0)))))
 
-(defmethod lap-prepass (backend-function (instruction ir:push-special-stack-instruction) uses defs)
+(defmethod lap-prepass (backend-function (instruction ir:push-special-stack-instruction))
   (setf (gethash instruction *prepass-data*) (allocate-stack-slots 4 :aligned t)))
 
-(defmethod emit-lap (backend-function (instruction ir:push-special-stack-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:push-special-stack-instruction))
   (let ((slots (gethash instruction *prepass-data*))
         (frame-reg (ir:push-special-stack-frame instruction)))
     ;; Store header.
@@ -1150,14 +1087,14 @@
     ;; Push.
     (emit-object-store frame-reg :x28 :slot mezzano.supervisor::+thread-special-stack-pointer+)))
 
-(defmethod emit-lap (backend-function (instruction ir:flush-binding-cache-entry-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:flush-binding-cache-entry-instruction))
   (emit `(lap:add :x9 :xzr ,(ir:flush-binding-cache-entry-symbol instruction) :lsr 1)
         `(lap:and :x9 :x9 ,(ash (1- mezzano.supervisor::+thread-symbol-cache-size+) 3)))
   ;; Store the new binding stack entry into the cache entry.
   (emit `(lap:add :x9 :x9 ,(object-slot-displacement mezzano.supervisor::+thread-symbol-cache+))
         `(lap:str ,(ir:flush-binding-cache-entry-new-value instruction) (:x28 :x9))))
 
-(defmethod emit-lap (backend-function (instruction ir:unbind-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:unbind-instruction))
   ;; Top entry in the binding stack is a special variable binding.
   ;; It's a symbol and the current value.
   (emit-object-load :x6 :x28 :slot mezzano.supervisor::+thread-special-stack-pointer+)
@@ -1178,7 +1115,7 @@
     (emit `(lap:str :x10 (:x28 :x9)))
     (emit after-flush)))
 
-(defmethod emit-lap (backend-function (instruction ir:disestablish-block-or-tagbody-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:disestablish-block-or-tagbody-instruction))
   ;; Top entry in the binding stack is a block or tagbody entry.
   ;; It's a environment simple-vector & an offset.
   ;; Pop the stack & set env[offset] = NIL.
@@ -1191,7 +1128,7 @@
   (emit-object-load :x6 :x6 :slot 0)
   (emit-object-store :x6 :x28 :slot mezzano.supervisor::+thread-special-stack-pointer+))
 
-(defmethod emit-lap (backend-function (instruction ir:disestablish-unwind-protect-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:disestablish-unwind-protect-instruction))
   ;; Top entry in the binding stack is an unwind-protect entry.
   ;; It's a function and environment object.
   ;; Pop the stack & call the function with the environment object.
@@ -1205,10 +1142,10 @@
   (emit-object-load :x9 :x7 :slot sys.int::+function-entry-point+)
   (emit `(lap:blr :x9)))
 
-(defmethod lap-prepass (backend-function (instruction ir:make-dx-simple-vector-instruction) uses defs)
+(defmethod lap-prepass (backend-function (instruction ir:make-dx-simple-vector-instruction))
   (setf (gethash instruction *prepass-data*) (allocate-stack-slots (1+ (ir:make-dx-simple-vector-size instruction)) :aligned t)))
 
-(defmethod emit-lap (backend-function (instruction ir:make-dx-simple-vector-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:make-dx-simple-vector-instruction))
   (let* ((slots (gethash instruction *prepass-data*))
          (size (ir:make-dx-simple-vector-size instruction))
          (words (1+ size)))
@@ -1222,7 +1159,7 @@
                          sys.int::+tag-object+))
     (emit `(lap:add ,(ir:make-dx-simple-vector-result instruction) :x29 :x9))))
 
-(defmethod lap-prepass (backend-function (instruction ir:make-dx-typed-vector-instruction) uses defs)
+(defmethod lap-prepass (backend-function (instruction ir:make-dx-typed-vector-instruction))
   (setf (gethash instruction *prepass-data*)
         (allocate-stack-slots
          (1+ (mezzano.compiler.backend.x86-64::size-dx-typed-vector instruction))
@@ -1231,7 +1168,7 @@
                       (ir:make-dx-typed-vector-type instruction))
                      't))))
 
-(defmethod emit-lap (backend-function (instruction ir:make-dx-typed-vector-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:make-dx-typed-vector-instruction))
   (let* ((slots (gethash instruction *prepass-data*))
          (size (mezzano.compiler.backend.x86-64::size-dx-typed-vector instruction))
          (words (1+ size)))
@@ -1253,20 +1190,20 @@
       (dotimes (i size)
         (emit-stack-store :xzr (+ slots words -2 (- i)))))))
 
-(defmethod lap-prepass (backend-function (instruction ir:make-dx-cons-instruction) uses defs)
+(defmethod lap-prepass (backend-function (instruction ir:make-dx-cons-instruction))
   (setf (gethash instruction *prepass-data*) (allocate-stack-slots 2 :aligned t)))
 
-(defmethod emit-lap (backend-function (instruction ir:make-dx-cons-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:make-dx-cons-instruction))
   (let* ((slots (gethash instruction *prepass-data*)))
     ;; Generate pointer.
     (load-literal :x9 (+ (control-stack-frame-offset (+ slots 2 -1))
                          sys.int::+tag-cons+))
     (emit `(lap:add ,(ir:make-dx-cons-result instruction) :x29 :x9))))
 
-(defmethod lap-prepass (backend-function (instruction ir:make-dx-closure-instruction) uses defs)
+(defmethod lap-prepass (backend-function (instruction ir:make-dx-closure-instruction))
   (setf (gethash instruction *prepass-data*) (allocate-stack-slots 4 :aligned t)))
 
-(defmethod emit-lap (backend-function (instruction ir:make-dx-closure-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:make-dx-closure-instruction))
   (let ((slots (gethash instruction *prepass-data*)))
     ;; Closure tag and size.
     (load-literal :x9 (logior (ash 3 sys.int::+object-data-shift+)
@@ -1284,13 +1221,13 @@
                          sys.int::+tag-object+))
     (emit `(lap:add ,(ir:make-dx-closure-result instruction) :x29 :x9))))
 
-(defmethod emit-lap (backend-function (instruction ir:box-fixnum-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:box-fixnum-instruction))
   (emit `(lap:add ,(ir:box-destination instruction) :xzr ,(ir:box-source instruction) :lsl ,sys.int::+n-fixnum-bits+)))
 
-(defmethod emit-lap (backend-function (instruction ir:unbox-fixnum-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:unbox-fixnum-instruction))
   (emit `(lap:add ,(ir:unbox-destination instruction) :xzr ,(ir:unbox-source instruction) :asr ,sys.int::+n-fixnum-bits+)))
 
-(defmethod emit-lap (backend-function (instruction ir:unbox-unsigned-byte-64-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:unbox-unsigned-byte-64-instruction))
   (let ((bignum-path (gensym))
         (out (gensym)))
     (emit `(lap:tbnz ,(ir:unbox-source instruction) 0 ,bignum-path)
@@ -1300,7 +1237,7 @@
     (emit-object-load (ir:unbox-destination instruction) (ir:unbox-source instruction) :slot 0)
     (emit out)))
 
-(defmethod emit-lap (backend-function (instruction ir:unbox-signed-byte-64-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:unbox-signed-byte-64-instruction))
   (let ((bignum-path (gensym))
         (out (gensym)))
     (emit `(lap:tbnz ,(ir:unbox-source instruction) 0 ,bignum-path)
@@ -1311,7 +1248,7 @@
     (emit out)))
 
 ;; TODO: Do this without a temporary integer register.
-(defmethod emit-lap (backend-function (instruction ir:box-single-float-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:box-single-float-instruction))
   (ecase (lap::register-class (ir:box-source instruction))
     (:gpr-64
      (emit `(lap:orr :x9 :xzr ,(ir:box-source instruction))))
@@ -1323,7 +1260,7 @@
                                                                       sys.int::+immediate-tag+
                                                                       0)))))
 
-(defmethod emit-lap (backend-function (instruction ir:unbox-single-float-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:unbox-single-float-instruction))
   (ecase (lap::register-class (ir:unbox-destination instruction))
     (:gpr-64
      (emit `(lap:add ,(ir:unbox-destination instruction) :xzr ,(ir:unbox-source instruction) :lsr 32)))
@@ -1331,22 +1268,22 @@
      (emit `(lap:add :x9 :xzr ,(ir:unbox-source instruction) :lsr 32))
      (emit `(lap:fmov ,(lap::convert-width (ir:unbox-destination instruction) 32) :w9)))))
 
-(defmethod emit-lap (backend-function (instruction ir:unbox-double-float-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:unbox-double-float-instruction))
   (emit-object-load (lap::convert-width (ir:unbox-destination instruction) 64)
                     (ir:unbox-source instruction)))
 
-(defmethod emit-lap (backend-function (instruction unbox-advsimd-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction unbox-advsimd-instruction))
   (emit-object-load (lap::convert-width (ir:unbox-destination instruction) 128)
                     (ir:unbox-source instruction)
                     :slot 1))
 
-(defmethod emit-lap (backend-function (instruction ir:debug-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:debug-instruction))
   nil)
 
-(defmethod emit-lap (backend-function (instruction ir:spice-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction ir:spice-instruction))
   nil)
 
-(defmethod emit-lap (backend-function (instruction arm64-atomic-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction arm64-atomic-instruction))
   ;; Convert to unboxed integer (scaled appropriately), with tag adjustment.
   (emit `(lap:add :x9 :xzr ,(arm64-atomic-index instruction) :lsl ,(- 3 sys.int::+n-fixnum-bits+))
         `(lap:sub :x9 :x9 (- (object-slot-displacement 0))))
@@ -1405,7 +1342,7 @@
 
 ;; TODO: This also generates the result value, that could be done directly in %cas-object
 ;; to generate a predicate result.
-(defmethod emit-lap (backend-function (instruction arm64-cas-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction arm64-cas-instruction))
   (let ((op (pick-cas-op (arm64-cas-success-order instruction)
                          (arm64-cas-failure-order instruction))))
     ;; Convert to unboxed integer (scaled appropriately), with tag adjustment.
@@ -1431,7 +1368,7 @@
     (emit `(lap:subs :xzr ,(arm64-cas-current-value instruction) ,(arm64-cas-old-value instruction))
           `(lap:csel.eq ,(arm64-cas-result instruction) ,(arm64-cas-result instruction) :x26))))
 
-(defmethod emit-lap (backend-function (instruction arm64-casp-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction arm64-casp-instruction))
   (let ((op (nth-value 1 (pick-cas-op (arm64-cas-success-order instruction)
                                       (arm64-cas-failure-order instruction)))))
     ;; Convert to unboxed integer (scaled appropriately), with tag adjustment.
@@ -1458,7 +1395,7 @@
           `(lap:csel.eq ,(arm64-cas-result instruction) ,(arm64-cas-result instruction) :x26))))
 
 ;; Needed because this is a two-address op that writes the input old value register
-(defmethod emit-lap (backend-function (instruction arm64-cas-mem-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction arm64-cas-mem-instruction))
   (let* ((fundamental-op (pick-cas-op (arm64-cas-success-order instruction)
                                       (arm64-cas-failure-order instruction)))
          (width (arm64-cas-mem-width instruction))
@@ -1472,7 +1409,7 @@
                 (lap::convert-width (arm64-cas-new-value instruction) conversion-width)
                 (list (arm64-cas-mem-address instruction))))))
 
-(defmethod emit-lap (backend-function (instruction arm64-ld/st-multiple-instruction) uses defs)
+(defmethod emit-lap (backend-function (instruction arm64-ld/st-multiple-instruction))
   ;; Convert to unboxed integer (scaled appropriately), with tag adjustment.
   (ecase (arm64-ld/st-multiple-scale instruction)
     (1
