@@ -275,7 +275,9 @@
 (defun match-transform-argument (transform-type argument)
   (cond ((eql transform-type 't))
         ((typep argument 'ast-the)
-         (match-transform-type transform-type (the-type argument)))
+         ;; A VALUES assertion can make (NOT INTEGER) match an integer primary value.
+         (and (not (values-type-p (the-type argument)))
+              (match-transform-type transform-type (the-type argument))))
         ((typep argument 'ast-quote)
          (typep (value argument) transform-type))
         ;; The inliner sees ASH before the simplifier converts it to

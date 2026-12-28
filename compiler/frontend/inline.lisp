@@ -136,11 +136,17 @@
   (il-call form architecture 't))
 
 (defun il-call (form architecture result-type)
+  ;; Let the arithmetic transform see the mask before inlining the operands.
+  (when (eql (name form) 'sys.int::binary-logand)
+    (simp-logand form))
   (il-implicit-progn (arguments form) architecture)
   (let ((inlined-form (expand-inline-function form (name form) (arguments form) result-type architecture)))
     (cond (inlined-form
            (change-made)
-           (il-form inlined-form architecture))
+           ;; Give constant propagation a chance to fold the LDB mask.
+           (if (eql (name form) 'ldb)
+               inlined-form
+               (il-form inlined-form architecture)))
           (t form))))
 
 (defmethod il-form ((form lexical-variable) architecture)

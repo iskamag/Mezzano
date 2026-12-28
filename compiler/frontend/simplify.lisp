@@ -814,7 +814,7 @@ Returns NIL if there is no THE form.")
   (cond ((and (eql (list-length (arguments form)) 2)
               (or (and (typep (second (arguments form)) 'ast-the)
                        (match-optimize-settings form '((= safety 0) (= speed 3)))
-                       (compiler-valid-type-equal-p (ast-the-type (second (arguments form))) '(eql 0)))
+                       (match-transform-argument '(eql 0) (second (arguments form))))
                   (and (quoted-form-p (second (arguments form)))
                        (eql (value (second (arguments form))) 0))))
          ;; (ash value 0) => (progn (type-check value integer) value)
@@ -871,20 +871,34 @@ Returns NIL if there is no THE form.")
 (defparameter *mod-n-arithmetic-functions*
   '(sys.int::binary-+ sys.int::binary--
     sys.int::binary-* sys.int::%truncate rem
-    sys.int::binary-logior sys.int::binary-logxor sys.int::binary-logand
-    mezzano.runtime::left-shift
-    mezzano.runtime::%fixnum-left-shift
-    c::%fast-ub32-left-shift))
+    sys.int::binary-logior sys.int::binary-logxor sys.int::binary-logand))
 
-(defun unwrap-progn (form)
-  (loop
-     while (and (typep form 'ast-progn)
-                (ast-forms form))
-     do (setf form (first (last (ast-forms form))))
-     finally (return form)))
+(defun mod-n-operand (form type)
+  (typecase form
+    (ast-the
+     ;; A strict subtype check also prevents inserting the same THE again.
+     (when (and (not (values-type-p (the-type form)))
+                (compiler-valid-subtypep type (the-type form))
+                (compiler-valid-not-subtypep (the-type form) type))
+       (mod-n-operand (value form) type)))
+    (ast-progn (mod-n-operand (first (last (forms form))) type))
+    (ast-call form)))
+
+(defun mod-n-the (type form)
+  ;; LOGAND needs the type on the PROGN and the inliner needs it on the final call.
+  (setf form (unwrap-the form))
+  (when (typep form 'ast-progn)
+    (let ((tail (last (forms form))))
+      (setf (first tail) (mod-n-the type (first tail)))))
+  (ast `(the ,type ,form) form))
+
+(defun mod-n-transform-permitted-p (form)
+  (and (local-inlining-permitted-p form)
+       (match-optimize-settings form '((= safety 0) (= speed 3)))))
 
 (defun mod-n-transform-candidate-p (value mask mask-type)
-  ;; Mask must be a known positive power-of-two minus 1 fixnum.
+  ;; The mask must be a positive constant of the form 2^n - 1.
+  (setf mask (unwrap-the mask))
   (when (not (and (typep mask 'ast-quote)
                   (typep (ast-value mask) mask-type)
                   (> (ast-value mask) 0)
@@ -892,32 +906,43 @@ Returns NIL if there is no THE form.")
                                  (1+ (ast-value mask))))))
     (return-from mod-n-transform-candidate-p
       nil))
-  (let ((value (unwrap-progn value)))
-    (when (and (typep value 'ast-call)
-               (eql (name value) 'sys.int::%truncate)
-               (eql (length (arguments value)) 2)
-               (match-transform-argument 'float (first (arguments value)))
-               (match-transform-argument '(eql 1) (second (arguments value))))
-      ;; Conversion from float to integer.
+  (let ((value (mod-n-operand value mask-type)))
+    ;; A call that cannot be transformed can return a bignum.
+    (unless (and value (mod-n-transform-permitted-p value))
+      (return-from mod-n-transform-candidate-p nil))
+    ;; Machine shifts use only the low six bits of the count.
+    (when (member (name value) '(mezzano.runtime::left-shift mezzano.runtime::%fixnum-left-shift))
       (return-from mod-n-transform-candidate-p
-        t))
-    (when (or (and (typep value 'ast-call)
-                   (member (name value) '(mezzano.simd.x86-64:mmx-vector-value mezzano.simd.x86-64::%mmx-vector-value))
+        (and (eql (length (arguments value)) 2)
+             (or (eql mask-type 'fixnum)
+                 (eql (name value) 'mezzano.runtime::left-shift))
+             (match-transform-argument mask-type (first (arguments value)))
+             (match-transform-argument '(unsigned-byte 6) (second (arguments value))))))
+    (when (and (eql (name value) 'sys.int::%truncate)
+               (eql (length (arguments value)) 2)
+               (or (match-transform-argument 'single-float (first (arguments value)))
+                   (match-transform-argument 'double-float (first (arguments value))))
+               (match-transform-argument '(eql 1) (second (arguments value))))
+      ;; An out-of-range float conversion can lose the low bits.
+      (return-from mod-n-transform-candidate-p
+        (and (eql mask-type 'fixnum)
+             (match-transform-argument '(real #.most-negative-fixnum #.most-positive-fixnum)
+                                       (first (arguments value))))))
+    (when (or (and (or (eql (name value) 'mezzano.simd.x86-64:mmx-vector-value)
+                       (and (eql (name value) 'mezzano.simd.x86-64::%mmx-vector-value)
+                            (equal mask-type '(unsigned-byte 64))))
                    (eql (length (arguments value)) 1)
                    (match-transform-argument 'mezzano.simd.x86-64:mmx-vector (first (arguments value))))
-              (and (typep value 'ast-call)
-                   (member (name value) '(mezzano.simd.x86-64:sse-vector-value mezzano.simd.x86-64::%sse-vector-value))
+              (and (member (name value) '(mezzano.simd.x86-64:sse-vector-value
+                                          mezzano.simd.x86-64::%sse-vector-value))
+                   (local-inlining-permitted-p value 'mezzano.simd.x86-64::%sse-vector-value)
                    (eql (length (arguments value)) 1)
                    (match-transform-argument 'mezzano.simd.x86-64:sse-vector (first (arguments value)))))
-      ;; Conversion from mmx/sse--vector to integer.
+      ;; Conversion from an MMX or SSE vector to an integer.
       (return-from mod-n-transform-candidate-p
         t))
-    ;; The value must be a call to one of the arithmetic functions.
-    ;; Both sides must be fixnums. This will cause the fixnum arithmetic
-    ;; transforms to fire, and the calls to be transformed to their
-    ;; fixnum-appropriate functions.
-    (when (not (and (typep value 'ast-call)
-                    (member (name value) *mod-n-arithmetic-functions*)
+    ;; Both operands must match the arithmetic transform.
+    (when (not (and (member (name value) *mod-n-arithmetic-functions*)
                     (eql (length (arguments value)) 2)
                     (match-transform-argument mask-type (first (arguments value)))
                     (match-transform-argument mask-type (second (arguments value)))))
@@ -933,37 +958,40 @@ Returns NIL if there is no THE form.")
 ;;; This relies on the arithmetic function being transformed to a function
 ;;; that really does only produce a fixnum result.
 (defun simp-logand (form)
+  (unless (and (eql (length (arguments form)) 2)
+               (mod-n-transform-permitted-p form))
+    (return-from simp-logand form))
   (let ((lhs (first (arguments form)))
         (rhs (second (arguments form))))
     (cond ((mod-n-transform-candidate-p rhs lhs 'fixnum)
            ;; Insert appropriate THE form.
            (change-made)
-           (setf (second (arguments form)) (ast `(the fixnum ,rhs)
-                                                rhs)))
+           (setf (second (arguments form)) (mod-n-the 'fixnum rhs)))
           ((mod-n-transform-candidate-p lhs rhs 'fixnum)
            ;; Insert appropriate THE form.
            (change-made)
-           (setf (first (arguments form)) (ast `(the fixnum ,lhs)
-                                               lhs)))
+           (setf (first (arguments form)) (mod-n-the 'fixnum lhs)))
           ((mod-n-transform-candidate-p rhs lhs '(unsigned-byte 64))
            ;; Insert appropriate THE form.
            (change-made)
-           (setf (second (arguments form)) (ast `(the (unsigned-byte 64) ,rhs)
-                                                rhs)))
+           (setf (second (arguments form)) (mod-n-the '(unsigned-byte 64) rhs)))
           ((mod-n-transform-candidate-p lhs rhs '(unsigned-byte 64))
            ;; Insert appropriate THE form.
            (change-made)
-           (setf (first (arguments form)) (ast `(the (unsigned-byte 64) ,lhs)
-                                               lhs))))
+           (setf (first (arguments form)) (mod-n-the '(unsigned-byte 64) lhs))))
     form))
 
 (defun simp-zero-extend (form width)
   (let ((value (first (arguments form))))
+    (when (or (not (local-inlining-permitted-p form))
+              (and (typep value 'ast-call)
+                   (not (mod-n-transform-permitted-p value))))
+      (return-from simp-zero-extend form))
     (cond ((and (typep value 'ast-call)
                 (eql (name value) 'mezzano.runtime::left-shift)
                 (eql width 64)
-                ;; assumes shift count is in range
-                (match-optimize-settings form '((= safety 0) (= speed 3))))
+                (eql (length (arguments value)) 2)
+                (match-transform-argument '(unsigned-byte 6) (second (arguments value))))
            (change-made)
            (ast `(the (unsigned-byte 64)
                       (call c::%ub64-left-shift-in-limits
@@ -971,33 +999,14 @@ Returns NIL if there is no THE form.")
                             ,(second (arguments value))))
                 value))
           ((and (typep value 'ast-call)
-                (eql (name value) 'mezzano.runtime::right-shift)
-                (eql width 64)
-                ;; assumes shift count is in range
-                (match-optimize-settings form '((= safety 0) (= speed 3))))
-           (change-made)
-           (ast `(the (unsigned-byte 64)
-                      (call mezzano.runtime::%ub64-right-shift-in-limits
-                            ,(first (arguments value))
-                            ,(second (arguments value))))
-                value))
-          ((and (typep value 'ast-the)
-                (typep (ast-value value) 'ast-call)
-                (eql (name (ast-value value)) 'mezzano.runtime::right-shift)
-                (eql width 64)
-                ;; assumes shift count is in range
-                (match-optimize-settings form '((= safety 0) (= speed 3))))
-           (change-made)
-           (ast `(the (unsigned-byte 64)
-                      (call mezzano.runtime::%ub64-right-shift-in-limits
-                            ,(first (arguments (ast-value value)))
-                            ,(second (arguments (ast-value value)))))
-                value))
-          ((and (typep value 'ast-call)
                 (eql (name value) 'sys.int::%truncate)
+                (eql (length (arguments value)) 2)
                 (eql width 64)
                 (match-transform-argument '(signed-byte 64) (first (arguments value)))
-                (match-transform-argument '(signed-byte 64) (second (arguments value))))
+                (match-transform-argument '(signed-byte 64) (second (arguments value)))
+                ;; IDIV traps on the one quotient that does not fit.
+                (or (match-transform-argument '(not (eql #x-8000000000000000)) (first (arguments value)))
+                    (match-transform-argument '(not (eql -1)) (second (arguments value)))))
            (change-made)
            (ast `(the (unsigned-byte 64)
                       (call c::%zero-extend-64
@@ -1008,6 +1017,7 @@ Returns NIL if there is no THE form.")
                 value))
           ((and (typep value 'ast-call)
                 (eql (name value) 'sys.int::%truncate)
+                (eql (length (arguments value)) 2)
                 (eql width 64)
                 (match-transform-argument '(unsigned-byte 64) (first (arguments value)))
                 (match-transform-argument '(unsigned-byte 64) (second (arguments value))))
@@ -1017,15 +1027,15 @@ Returns NIL if there is no THE form.")
                             ,(first (arguments value))
                             ,(second (arguments value))))
                 value))
-          ((mod-n-transform-candidate-p value
-                                        (ast `',(1- (ash 1 width)))
-                                        `(unsigned-byte ,width))
-           ;; Insert appropriate THE form.
-           (change-made)
-           (setf (first (arguments form)) (ast `(the (unsigned-byte ,width) ,value)
-                                               value))
-           form)
-          (form))))
+          (t
+           ;; Use the machine result type even if the mask is narrower.
+           (let ((mask (ast `',(1- (ash 1 width)))))
+             (dolist (type '(fixnum (unsigned-byte 64)))
+               (when (mod-n-transform-candidate-p value mask type)
+                 (change-made)
+                 (setf (first (arguments form)) (mod-n-the type value))
+                 (return))))
+           form))))
 
 (defun simp-array-rank (form)
   (let* ((array (first (arguments form)))
@@ -1161,9 +1171,8 @@ First return value is a list of elements, second is the final dotted component (
            (simp-form form))
           (t form))))
 
-(defun local-inlining-permitted-p (form)
-  ;; This call can be inlined it has not been locally declared notline.
-  (not (eql (second (assoc (ast-name form) (ast-inline-declarations form) :test #'equal)) 'notinline)))
+(defun local-inlining-permitted-p (form &optional (name (ast-name form)))
+  (not (eql (second (assoc name (ast-inline-declarations form) :test #'equal)) 'notinline)))
 
 (defun struct-slot-accessor-name (slot-def fn-namespace)
   (let ((accessor (mezzano.runtime::location-type-accessor
