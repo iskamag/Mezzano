@@ -46,6 +46,7 @@
 (defconstant +boot-information-efi-system-table+                 1344)
 (defconstant +boot-information-fdt-address+                      1352)
 (defconstant +boot-information-block-map+                        1360)
+(defconstant +boot-information-ap-trampoline+                    1368)
 
 (defconstant +boot-option-force-read-only+ #x01)
 (defconstant +boot-option-freestanding+ #x02)
@@ -183,6 +184,7 @@
     (initialize-paging-system)
     (when (not (boot-option +boot-option-no-smp+))
       (boot-secondary-cpus))
+    (platform-resume-profiling)
     (cond (first-run-p
            (setf *post-boot-worker-thread* (make-thread #'post-boot-worker :name "Post-boot worker thread")
                  *boot-hook-lock* (make-mutex "Boot Hook Lock")

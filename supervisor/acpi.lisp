@@ -194,10 +194,9 @@
        t))))
 
 (defun acpi-parse-rsdp (rsdp-address)
-  (map-physical-memory-early (align-down rsdp-address +4k-page-size+)
-                             (align-up (1+ (logand rsdp-address #xFFF))
-                                       +4k-page-size+)
-                             "ACPI")
+  (when (not (map-physical-range-early rsdp-address 36 "ACPI" :write-back))
+    (debug-print-line "RSDP outside physical map: " rsdp-address)
+    (return-from acpi-parse-rsdp nil))
   ;; Check signature.
   (loop
      with sig = "RSD PTR "
@@ -215,10 +214,13 @@
         (revision (physical-memref-unsigned-byte-8 (+ rsdp-address +acpi-rsdp-revision-offset+) 0)))
     (when (>= revision 2)
       (let ((length (physical-memref-unsigned-byte-32 (+ rsdp-address +acpi-rsdp-length-offset+) 0)))
-        (cond ((acpi-checksum-range rsdp-address length)
-               (setf xsdt-address (physical-memref-unsigned-byte-64 (+ rsdp-address +acpi-rsdp-xsdt-address-offset+) 0)))
-              (t
-               (debug-print-line "RSDP failed extended checksum?")))))
+        (when (and (<= 36 length +4k-page-size+)
+                   (or (<= length 36)
+                       (map-physical-range-early rsdp-address length "ACPI" :write-back)))
+          (cond ((acpi-checksum-range rsdp-address length)
+                 (setf xsdt-address (physical-memref-unsigned-byte-64 (+ rsdp-address +acpi-rsdp-xsdt-address-offset+) 0)))
+                (t
+                 (debug-print-line "RSDP failed extended checksum?"))))))
     ;; Read OEMID. (FIXME: Read as string here, not a vector of bytes.)
     (let ((oemid (sys.int::make-simple-vector 6 :wired)))
       (dotimes (i 6)
@@ -234,7 +236,8 @@
     (map-physical-memory-early (align-down address +4k-page-size+)
                                (- (align-up length-end +4k-page-size+)
                                   (align-down address +4k-page-size+))
-                               "ACPI")
+                               "ACPI"
+                               :write-back)
     ;; Read length and map the entire table in.
     (let* ((length (physical-memref-unsigned-byte-32
                     (+ address
@@ -246,7 +249,8 @@
       (map-physical-memory-early (align-down address +4k-page-size+)
                                  (- (align-up end +4k-page-size+)
                                     (align-down address +4k-page-size+))
-                                 "ACPI"))))
+                                 "ACPI"
+                                 :write-back))))
 
 (defun acpi-read-generic-address-structure (address)
   (make-acpi-generic-address
@@ -515,6 +519,14 @@
          (read-acpi-table-header header)
          header)))))
 
+(defconstant +acpi-rsdp-guid-2-0+
+  #(#x71 #xE8 #x68 #x88 #xF1 #xE4 #xD3 #x11
+    #xBC #x22 #x00 #x80 #xC7 #x3C #x88 #x81))
+
+(defconstant +acpi-rsdp-guid-1-0+
+  #(#x30 #x2D #x9D #xEB #x88 #x2D #xD3 #x11
+    #x9A #x16 #x00 #x90 #x27 #x3F #xC1 #x4D))
+
 (defun acpi-rsdp-address ()
   ;; Fetch the RSDP address from somewhere.
   (let ((provided-rsdp (sys.int::memref-unsigned-byte-64
@@ -522,12 +534,13 @@
     (or (if (zerop provided-rsdp)
             nil
             provided-rsdp)
-        ;; Search the EFI system table.
-        (efi-get-configuration-table #(#x30 #x2D #x9D #xEB #x88 #x2D #xD3 #x11
-                                       #x9A #x16 #x00 #x90 #x27 #x3F #xC1 #x4D)))))
+        ;; Search the EFI system table (ACPI 2.0 first, then ACPI 1.0).
+        (efi-get-configuration-table +acpi-rsdp-guid-2-0+)
+        (efi-get-configuration-table +acpi-rsdp-guid-1-0+))))
 
 (defun initialize-acpi ()
   (setf *acpi* nil)
+  (reset-acpi-aml)
   (let ((rsdp-address (acpi-rsdp-address)))
     (when (not rsdp-address)
       (debug-print-line "No ACPI RSDP.")
@@ -538,9 +551,15 @@
         (return-from initialize-acpi))
       (debug-print-line "RSDP: " (acpi-rsdp-oemid rsdp) " " (acpi-rsdp-revision rsdp) " " (acpi-rsdp-rsdt-address rsdp) " " (acpi-rsdp-xsdt-address rsdp))
       (multiple-value-bind (root-header table-addresses)
-          (if (acpi-rsdp-xsdt-address rsdp)
-              (read-acpi-xsdt (acpi-rsdp-xsdt-address rsdp))
-              (read-acpi-rsdt (acpi-rsdp-rsdt-address rsdp)))
+          (cond ((and (acpi-rsdp-xsdt-address rsdp)
+                      (not (zerop (acpi-rsdp-xsdt-address rsdp))))
+                 (read-acpi-xsdt (acpi-rsdp-xsdt-address rsdp)))
+                ((and (acpi-rsdp-rsdt-address rsdp)
+                      (not (zerop (acpi-rsdp-rsdt-address rsdp))))
+                 (read-acpi-rsdt (acpi-rsdp-rsdt-address rsdp)))
+                (t
+                 (debug-print-line "ACPI RSDP has neither XSDT nor RSDT.")
+                 (return-from initialize-acpi)))
         (declare (ignore root-header))
         (debug-print-line "Read " (sys.int::simple-vector-length table-addresses) " tables.")
         (let ((tables (sys.int::make-simple-vector (sys.int::simple-vector-length table-addresses)
@@ -550,7 +569,8 @@
             (let ((header (make-acpi-table-header :address (svref table-addresses i))))
               (read-acpi-table-header header)
               (debug-print-line " Table " i " " (svref tables i) " " (acpi-table-header-signature header))))
-          (setf *acpi* tables))))))
+          (setf *acpi* tables)
+          (initialize-acpi-aml))))))
 
 (defun acpi-get-table (predicate)
   (cond

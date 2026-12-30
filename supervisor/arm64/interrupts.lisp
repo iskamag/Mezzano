@@ -249,3 +249,14 @@
 
 (defun %serror-elx-handler (interrupt-frame)
   (unhandled-interrupt interrupt-frame "serror-elx"))
+
+(defun msi-supported-p ()
+  nil)
+
+(defun allocate-msi-vector (&key cpu)
+  (declare (ignore cpu))
+  nil)
+
+(defun free-msi-vector (vector)
+  (declare (ignore vector))
+  (values))

@@ -52,9 +52,10 @@ directly or via the buffer array) will signal a DMA-BUFFER-EXPIRED error."
   (assert (not (and persistent 32-bit))
           (persistent 32-bit)
           "32-bit-only persistent dma-buffers are not supported.")
-  (assert (eql cache-mode :write-back)
-          (cache-mode)
-          "Non-write-back cache modes not implemented.")
+  (check-memory-type cache-mode)
+  (when (and persistent (not (eql cache-mode :write-back)))
+    (error "Persistent DMA buffers only support :write-back cache mode, not ~S."
+           cache-mode))
   (check-type length (integer 0))
   (with-snapshot-inhibited ()
     (let* ((aligned-length (align-up (if (zerop length) 1 length) #x1000))
@@ -132,12 +133,15 @@ associated memory eventually."
   (eql (dma-buffer-n-sg-entries dma-buffer) 1))
 
 (defun dma-buffer-cache-flush (dma-buffer &optional (start 0) end)
-  "Ensure that CPU caches are coherent with system memory for this DMA buffer."
-  (declare (ignore start end)) ; flush the entire buffer for now.
+  "Ensure that prior CPU writes to DMA-BUFFER are visible to the device.
+Call before handing the buffer to a device. The entire buffer is flushed;
+START and END are currently ignored."
+  (declare (ignore start end))
   (ecase (dma-buffer-cache-mode dma-buffer)
-    ((:write-back :write-through :write-combining)
-     ;; TODO: do this properly. Use CLFLUSH, etc.
-     (dma-write-barrier))
+    ((:write-back :write-through)
+     (write-fence))
+    (:write-combining
+     (write-combining-fence))
     (:uncached))
   (values))
 
@@ -228,7 +232,9 @@ This function allocates. The :AREA argument determines where the list is allocat
     (setf (svref sg-vec i) (get-page-physical-address (+ virtual-address (* i #x1000))))))
 
 (defun map-persistent-sg-vec (virtual-address sg-vec cache-mode)
-  (assert (eql cache-mode :write-back))
+  (when (not (eql cache-mode :write-back))
+    (error "Persistent DMA buffers only support :write-back cache mode, not ~S."
+           cache-mode))
   (when (not (allocate-memory-range
               virtual-address
               (* (sys.int::simple-vector-length sg-vec)

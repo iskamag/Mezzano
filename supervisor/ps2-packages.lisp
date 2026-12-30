@@ -26,7 +26,8 @@
            #:read-auxiliary
            #:+command-device-reset+
            #:device-write-auxiliary
-           #:register-data-read-when-available))
+           #:register-data-read-when-available
+           #:data-buffer-flush))
 
 (defpackage :mezzano.supervisor.ps/2-keyboard
   (:documentation "A driver for PS/2 keyboards.")
@@ -41,6 +42,7 @@
   (:local-nicknames (:sup :mezzano.supervisor)
                     (:i8042 :mezzano.supervisor.intel-8042))
   (:export #:initialize
+           #:reset
            #:intellimouse-attached-p))
 
 ;;; ps2-packages.lisp ends here

@@ -1180,32 +1180,154 @@ It will put the thread to sleep, while it waits for the page."
     (restore-page-fault-ist ist-state)
     (%reschedule-via-interrupt interrupt-frame)))
 
-(defun map-physical-memory-in-pager (base size name)
-  (declare (ignore name))
+;;; Conflict details from the last failed physical map operation.
+;;; Kept in globals so the pager paths never allocate.
+(sys.int::defglobal *physical-map-conflict-address*)
+(sys.int::defglobal *physical-map-conflict-existing*)
+
+(defun map-physical-memory-in-pager (base size cache-mode)
+  "Ensure the physical map range [BASE, BASE + SIZE) has CACHE-MODE.
+Returns :OK, or :CONFLICT without changing anything if any page is already
+mapped with a different effective memory type. On :CONFLICT,
+*PHYSICAL-MAP-CONFLICT-ADDRESS* and *PHYSICAL-MAP-CONFLICT-EXISTING* describe
+the offending page."
   ;; Page alignment required.
   (ensure (page-aligned-p base))
   (ensure (page-aligned-p size))
-  (with-rw-lock-write (*vm-lock*)
-    (dotimes (i (truncate size #x1000))
-      (let ((pte (get-pte-for-address (convert-to-pmap-address (+ base (* i #x1000))))))
-        (when (not (page-present-p pte 0))
-          (setf (page-table-entry pte 0) (make-pte (+ (truncate base #x1000) i)
-                                                   :writable t
-                                                   :wired t
-                                                   :cache-mode :uncached)))))))
+  (let ((effective (effective-memory-type cache-mode))
+        (pages (truncate size #x1000)))
+    (with-rw-lock-write (*vm-lock*)
+      ;; Check the whole range before installing anything.
+      (dotimes (i pages)
+        (let* ((phys (+ base (* i #x1000)))
+               (pte (get-pte-for-address (convert-to-pmap-address phys))))
+          (when (page-present-p pte 0)
+            (let ((existing (pte-memattr (page-table-entry pte 0))))
+              (unless (eql existing effective)
+                (setf *physical-map-conflict-address* phys
+                      *physical-map-conflict-existing* existing)
+                (return-from map-physical-memory-in-pager :conflict))))))
+      (dotimes (i pages)
+        (let* ((phys (+ base (* i #x1000)))
+               (pte (get-pte-for-address (convert-to-pmap-address phys))))
+          (when (not (page-present-p pte 0))
+            (setf (page-table-entry pte 0) (make-pte (+ (truncate base #x1000) i)
+                                                     :writable t
+                                                     :wired t
+                                                     :cache-mode cache-mode)))))
+      :ok)))
 
-(defun map-physical-memory-early (base size name)
+(defun set-physical-range-cache-mode-in-pager (base size cache-mode)
+  "Change the memory type of an existing physical map range.
+Returns the previous effective memory type, :MIXED, or :ABSENT with the
+unmapped page address in *PHYSICAL-MAP-CONFLICT-ADDRESS*."
+  (ensure (page-aligned-p base))
+  (ensure (page-aligned-p size))
+  (let ((effective (effective-memory-type cache-mode))
+        (pages (truncate size #x1000)))
+    (with-rw-lock-write (*vm-lock*)
+      (dotimes (i pages)
+        (let* ((phys (+ base (* i #x1000)))
+               (pte (get-pte-for-address (convert-to-pmap-address phys))))
+          (unless (page-present-p pte 0)
+            (setf *physical-map-conflict-address* phys)
+            (return-from set-physical-range-cache-mode-in-pager :absent))))
+      (let ((old-mode nil)
+            (old-mode-set nil))
+        (dotimes (i pages)
+          (let* ((phys (+ base (* i #x1000)))
+                 (pte (get-pte-for-address (convert-to-pmap-address phys)))
+                 (old (pte-memattr (page-table-entry pte 0))))
+            (cond ((not old-mode-set)
+                   (setf old-mode old
+                         old-mode-set t))
+                  ((not (eql old old-mode))
+                   (setf old-mode :mixed)))
+            (unless (eql old effective)
+              (update-pte-cache-mode pte cache-mode))))
+        (begin-tlb-shootdown)
+        (tlb-shootdown-range (convert-to-pmap-address base) size)
+        (finish-tlb-shootdown)
+        old-mode))))
+
+(defun map-physical-memory-early (base size name cache-mode)
   ;; TODO: Check that this really is being called early.
   ;; Page alignment required.
   (assert (page-aligned-p base))
   (assert (page-aligned-p size))
-  (map-physical-memory-in-pager base size name))
+  (check-memory-type cache-mode)
+  (let ((result (map-physical-memory-in-pager base size cache-mode)))
+    (when (eql result :conflict)
+      ;; No heap allocation here, this can run during early boot.
+      (panic "Memory type conflict for " name " at physical address "
+             *physical-map-conflict-address* ": requested " cache-mode
+             ", existing " *physical-map-conflict-existing*))
+    result))
 
-(defun map-physical-memory (base size name)
+(defun map-physical-range-early (address size name cache-mode)
+  "Map the pages covering [ADDRESS, ADDRESS + SIZE) during early boot if they
+lie inside the physical map. Returns true if the range was mapped."
+  (check-memory-type cache-mode)
+  (when (plusp size)
+    (let* ((base (align-down address +4k-page-size+))
+           (end (align-up (+ address size) +4k-page-size+))
+           (pmap-size (- +physical-map-end+ +physical-map-base+)))
+      (when (and (< base pmap-size)
+                 (<= end pmap-size)
+                 (> end base))
+        (map-physical-memory-early base (- end base) name cache-mode)
+        t))))
+
+(defun map-physical-memory (base size name cache-mode)
   ;; Page alignment required.
   (assert (page-aligned-p base))
   (assert (page-aligned-p size))
-  (pager-rpc 'map-physical-memory-in-pager base size name))
+  (check-memory-type cache-mode)
+  (let ((result (pager-rpc 'map-physical-memory-in-pager base size cache-mode)))
+    (when (eql result :conflict)
+      (error "Memory type conflict for ~A at physical address ~X (~X bytes): requested ~S, existing ~S."
+             name *physical-map-conflict-address* size cache-mode
+             *physical-map-conflict-existing*))
+    result))
+
+(defun map-physical-range (address size name cache-mode)
+  "Map the pages covering [ADDRESS, ADDRESS + SIZE).
+Uses the pager when it is running, otherwise maps directly, as early boot
+code runs with the rest of the world stopped."
+  (check-memory-type cache-mode)
+  (when (plusp size)
+    (let* ((base (align-down address +4k-page-size+))
+           (end (align-up (+ address size) +4k-page-size+)))
+      (cond (*paging-disk*
+             (map-physical-memory base (- end base) name cache-mode))
+            (t
+             (map-physical-memory-early base (- end base) name cache-mode))))))
+
+(defun set-physical-range-cache-mode (address size name cache-mode)
+  "Change the cache mode of the existing physical mapping covering
+[ADDRESS, ADDRESS + SIZE). Shoots down the TLB for the range.
+Returns the previous effective memory type, or :MIXED if the range had
+different types on different pages."
+  (check-memory-type cache-mode)
+  (when (plusp size)
+    (let* ((base (align-down address +4k-page-size+))
+           (end (align-up (+ address size) +4k-page-size+))
+           (result (pager-rpc 'set-physical-range-cache-mode-in-pager
+                              base (- end base) cache-mode)))
+      (when (eql result :absent)
+        (error "No physical mapping for ~A at physical address ~X."
+               name *physical-map-conflict-address*))
+      result)))
+
+(defun physical-address-memory-type (address)
+  "Return the effective memory type of the physical page containing ADDRESS
+in the physical map, or NIL if it is not mapped."
+  (with-rw-lock-read (*vm-lock*)
+    (let ((pte (get-pte-for-address (convert-to-pmap-address
+                                      (align-down address +4k-page-size+))
+                                    nil)))
+      (when (and pte (page-present-p pte 0))
+        (pte-memattr (page-table-entry pte 0))))))
 
 (defun pager-invoke (function arg _arg3)
   (declare (ignore _arg3))
@@ -1272,7 +1394,8 @@ It will put the thread to sleep, while it waits for the page."
        (panic "Missing pte for wired page " wired-page))
      (update-pte pte
                  :dirty t)))
-  (flush-tlb))
+  (flush-tlb)
+  (initialize-physical-regions))
 
 ;;; When true, the system will panic if a thread touches a truely unmapped page.
 ;;; When false, the system will continue on and leave the thread in limbo.

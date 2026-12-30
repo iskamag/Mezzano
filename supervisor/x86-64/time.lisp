@@ -1,47 +1,249 @@
 (in-package :mezzano.supervisor)
 
-(defconstant +pit-irq+ 0)
-
 (sys.int::defglobal *rtc-lock*)
-
-(sys.int::defglobal *pit-tick-rate* 0)
-
-(sys.int::defglobal *run-time-advance*)
 
 (sys.int::defglobal *cpu-speed*)
 
-;; http://wiki.osdev.org/Programmable_Interval_Timer
-(defun configure-pit-tick-rate (hz)
-  (let ((divisor (min #x10000 (truncate 1193180 hz))))
-    (setf *pit-tick-rate* (/ 1.0 hz)
-          *run-time-advance* (truncate (* *pit-tick-rate*
-                                          internal-time-units-per-second)))
-    ;; Channel 0. lobyte/hibyte. Square wave generator. Not BCD.
-    (setf (sys.int::io-port/8 #x43) #x36)
-    ;; Write low & high bytes to channel 0.
-    (setf (sys.int::io-port/8 #x40) (ldb (byte 8 0) divisor)
-          (sys.int::io-port/8 #x40) (ldb (byte 8 8) divisor))))
+(defconstant +acpi-pm-timer-hz+ 3579545)
+(defconstant +acpi-pm-timer-mask+ #xFFFFFF)
+(defconstant +acpi-pm-calibration-ticks+ 35795) ; ~10 ms
+(defconstant +acpi-fadt-flag-hw-reduced-acpi+ #x100000)
 
-(defun wait-for-next-pit-tick (current-time)
-  (loop for time = (get-internal-run-time)
-        until (not (eql time current-time))
-        finally (return time)))
+;; Continuous lockless monotonic TSC clock state (reset unconditionally on every boot).
+(sys.int::defglobal *tsc-clock-active* nil)
+(sys.int::defglobal *tsc-boot-base-lo* 0)
+(sys.int::defglobal *tsc-boot-base-hi* 0)
+(sys.int::defglobal *run-time-boot-base* 0)
+(sys.int::defglobal *tsc-us-mul* 0)
+(sys.int::defglobal *tsc-cycles-per-us-q32* 0)
 
-(defun calibrate-smoothed (sample)
-  (let ((estimate (funcall sample)))
-    (dotimes (i 5 estimate)
-      (setf estimate (/ (+ estimate (funcall sample)) 2)))))
+(sys.int::define-lap-function %rdtsc-split (())
+  "Read serialized 64-bit TSC as (values lo32 hi32) fixnums without boxing bignums."
+  (:gc :no-frame :layout #*0)
+  (sys.lap-x86:lfence)
+  (sys.lap-x86:rdtsc)
+  (sys.lap-x86:shl64 :rax #.sys.int::+n-fixnum-bits+)
+  (sys.lap-x86:mov64 :r8 :rax)
+  (sys.lap-x86:shl64 :rdx #.sys.int::+n-fixnum-bits+)
+  (sys.lap-x86:mov64 :r9 :rdx)
+  (sys.lap-x86:mov32 :ecx #.(ash 2 #.sys.int::+n-fixnum-bits+))
+  (sys.lap-x86:ret))
 
-(defun calibrate-tsc-1 ()
-  (let* ((start-time (wait-for-next-pit-tick (get-internal-run-time)))
-         (start-cycle (sys.int::tsc))
-         (end-time (wait-for-next-pit-tick start-time))
-         (cycles (- (sys.int::tsc) start-cycle))
-         (seconds (/ (float (- end-time start-time)) internal-time-units-per-second)))
-    (/ (float cycles) seconds)))
+(sys.int::define-lap-function %tsc-delta-fixnum ((base-lo base-hi))
+  "Return serialized wrapping (rdtsc - base) clamped to [0, 2^61-1] as a fixnum.
+Raw unboxed values live strictly in non-GC registers (:rax :rcx :rdx :rsi :rdi)."
+  (:gc :no-frame :layout #*0)
+  (sys.lap-x86:lfence)
+  (sys.lap-x86:rdtsc)
+  (sys.lap-x86:shl64 :rdx 32)
+  (sys.lap-x86:or64 :rax :rdx)
+  (sys.lap-x86:mov64 :rcx :r8)
+  (sys.lap-x86:shr64 :rcx #.sys.int::+n-fixnum-bits+)
+  (sys.lap-x86:mov64 :rsi :r9)
+  (sys.lap-x86:shr64 :rsi #.sys.int::+n-fixnum-bits+)
+  (sys.lap-x86:shl64 :rsi 32)
+  (sys.lap-x86:or64 :rcx :rsi)
+  (sys.lap-x86:sub64 :rax :rcx)
+  (sys.lap-x86:test64 :rax :rax)
+  (sys.lap-x86:jle ZERO)
+  (sys.lap-x86:mov64 :rsi #x1FFFFFFFFFFFFFFF)
+  (sys.lap-x86:cmp64 :rax :rsi)
+  (sys.lap-x86:jbe IN-RANGE)
+  (sys.lap-x86:mov64 :rax :rsi)
+  IN-RANGE
+  (sys.lap-x86:shl64 :rax #.sys.int::+n-fixnum-bits+)
+  (sys.lap-x86:mov64 :r8 :rax)
+  (sys.lap-x86:mov32 :ecx #.(ash 1 #.sys.int::+n-fixnum-bits+))
+  (sys.lap-x86:ret)
+  ZERO
+  (sys.lap-x86:xor64 :r8 :r8)
+  (sys.lap-x86:mov32 :ecx #.(ash 1 #.sys.int::+n-fixnum-bits+))
+  (sys.lap-x86:ret))
 
-(defun calibrate-tsc ()
-  (setf *cpu-speed* (floor (calibrate-smoothed #'calibrate-tsc-1))))
+(sys.int::define-lap-function %tsc-elapsed-us ((base-lo base-hi mul))
+  "Compute ((rdtsc - base) * mul) >> 32 in full 128-bit arithmetic.
+Lockless, GC-safe (raw integers only in :rax/:rcx/:rdx/:rsi), and interrupt-safe:
+never allocates bignums, handles 64-bit TSC wraparound, and stays fixnum-safe >80 yrs."
+  (:gc :no-frame :layout #*0)
+  (sys.lap-x86:lfence)
+  (sys.lap-x86:rdtsc)
+  (sys.lap-x86:shl64 :rdx 32)
+  (sys.lap-x86:or64 :rax :rdx)
+  (sys.lap-x86:mov64 :rcx :r8)
+  (sys.lap-x86:shr64 :rcx #.sys.int::+n-fixnum-bits+)
+  (sys.lap-x86:mov64 :rsi :r9)
+  (sys.lap-x86:shr64 :rsi #.sys.int::+n-fixnum-bits+)
+  (sys.lap-x86:shl64 :rsi 32)
+  (sys.lap-x86:or64 :rcx :rsi)
+  (sys.lap-x86:sub64 :rax :rcx)
+  (sys.lap-x86:test64 :rax :rax)
+  (sys.lap-x86:jle ZERO)
+  (sys.lap-x86:mov64 :rcx :r10)
+  (sys.lap-x86:shr64 :rcx #.sys.int::+n-fixnum-bits+)
+  (sys.lap-x86:mul64 :rcx)
+  (sys.lap-x86:shrd64 :rax :rdx 32)
+  (sys.lap-x86:shl64 :rax #.sys.int::+n-fixnum-bits+)
+  (sys.lap-x86:mov64 :r8 :rax)
+  (sys.lap-x86:mov32 :ecx #.(ash 1 #.sys.int::+n-fixnum-bits+))
+  (sys.lap-x86:ret)
+  ZERO
+  (sys.lap-x86:xor64 :r8 :r8)
+  (sys.lap-x86:mov32 :ecx #.(ash 1 #.sys.int::+n-fixnum-bits+))
+  (sys.lap-x86:ret))
+
+(sys.int::define-lap-function %arm-tsc-deadline-us ((rem-us cycles-per-us-q32))
+  "Arm IA32_TSC_DEADLINE (MSR 0x6E0) to rdtsc + ((rem-us * cycles-per-us-q32) >> 32).
+Zero allocations, GC-safe (raw integers only in :rax/:rcx/:rdx/:rsi), full 64-bit wrap."
+  (:gc :no-frame :layout #*0)
+  (sys.lap-x86:lfence)
+  (sys.lap-x86:rdtsc)
+  (sys.lap-x86:shl64 :rdx 32)
+  (sys.lap-x86:or64 :rax :rdx)
+  (sys.lap-x86:mov64 :rsi :rax) ; rsi = now-tsc (non-GC scratch register!)
+  (sys.lap-x86:mov64 :rax :r8)
+  (sys.lap-x86:shr64 :rax #.sys.int::+n-fixnum-bits+)
+  (sys.lap-x86:mov64 :rcx :r9)
+  (sys.lap-x86:shr64 :rcx #.sys.int::+n-fixnum-bits+)
+  (sys.lap-x86:mul64 :rcx)
+  (sys.lap-x86:shrd64 :rax :rdx 32)
+  (sys.lap-x86:add64 :rax :rsi)
+  ;; Saturate on 64-bit carry: IA32_TSC_DEADLINE compares unsigned TSC >= MSR,
+  ;; so wrapping past 2^64 would fire an immediate IRQ storm.
+  (sys.lap-x86:jnc CHECK-ZERO)
+  (sys.lap-x86:mov64 :rax -1)
+  CHECK-ZERO
+  ;; Never write 0 (which disarms TSC-Deadline mode).
+  (sys.lap-x86:test64 :rax :rax)
+  (sys.lap-x86:jnz WRITE-MSR)
+  (sys.lap-x86:mov32 :eax 1)
+  WRITE-MSR
+  (sys.lap-x86:mov64 :rdx :rax)
+  (sys.lap-x86:shr64 :rdx 32)
+  (sys.lap-x86:mov32 :ecx #.+msr-ia32-tsc-deadline+)
+  (sys.lap-x86:wrmsr)
+  (sys.lap-x86:mov64 :r8 :r14)
+  (sys.lap-x86:xor32 :ecx :ecx)
+  (sys.lap-x86:ret))
+
+(sys.int::define-lap-function %disarm-tsc-deadline (())
+  "Disarm IA32_TSC_DEADLINE (MSR 0x6E0) by writing 0."
+  (:gc :no-frame :layout #*0)
+  (sys.lap-x86:xor32 :eax :eax)
+  (sys.lap-x86:xor32 :edx :edx)
+  (sys.lap-x86:mov32 :ecx #.+msr-ia32-tsc-deadline+)
+  (sys.lap-x86:wrmsr)
+  (sys.lap-x86:mov64 :r8 :r14)
+  (sys.lap-x86:xor32 :ecx :ecx)
+  (sys.lap-x86:ret))
+
+(defun initialize-platform-time-early ()
+  (setf *tsc-clock-active* nil
+        *tsc-boot-base-lo* 0
+        *tsc-boot-base-hi* 0
+        *run-time-boot-base* 0
+        *tsc-us-mul* 0
+        *tsc-cycles-per-us-q32* 0
+        *last-light-decay-time* 0
+        *timer-wheel-enabled* nil
+        *lapic-tsc-deadline-mode* nil
+        *profile-owner-cpu* nil
+        *bsp-timer-rearm-pending* nil)
+  (when (boundp '*bsp-cpu*)
+    (setf (x86-64-cpu-lapic-timer-active *bsp-cpu*) nil
+          (x86-64-cpu-preemption-deadline *bsp-cpu*) nil
+          (x86-64-cpu-timer-wheel-deadline *bsp-cpu*) nil
+          (x86-64-cpu-housekeeping-deadline *bsp-cpu*) nil
+          (x86-64-cpu-profile-deadline *bsp-cpu*) nil)))
+
+(defun platform-internal-run-time ()
+  (cond (*tsc-clock-active*
+         (+ *run-time-boot-base*
+            (%tsc-elapsed-us *tsc-boot-base-lo*
+                             *tsc-boot-base-hi*
+                             *tsc-us-mul*)))
+        (t *run-time*)))
+
+(defun silence-legacy-pit ()
+  "Silence any firmware-armed 8254 PIT channel 0 on non-HW-reduced ACPI systems."
+  (let* ((fadt (acpi-get-table 'acpi-fadt-table-p))
+         (flags (and fadt (acpi-fadt-table-flags fadt))))
+    (when (or (not flags)
+              (not (logtest flags +acpi-fadt-flag-hw-reduced-acpi+)))
+      ;; Mode 0 (interrupt on terminal count) without loading a count stops channel 0.
+      (setf (sys.int::io-port/8 #x43) #x30))))
+
+(defun acpi-pm-timer-port ()
+  "Return the ACPI FADT PM Timer 16-bit I/O port (X_PM_TMR_BLK preferred per ACPI 5.2.9), or NIL."
+  (let ((fadt (acpi-get-table 'acpi-fadt-table-p)))
+    (when fadt
+      (when (>= (acpi-table-header-revision fadt) 2)
+        (let ((xblk (acpi-fadt-table-x-pm-tmr-blk fadt)))
+          (when (and xblk
+                     (eql (acpi-generic-address-address-space-id xblk) 1)
+                     (acpi-generic-address-address xblk)
+                     (<= 1 (acpi-generic-address-address xblk) #xFFFC))
+            (return-from acpi-pm-timer-port (acpi-generic-address-address xblk)))))
+      (let ((blk (acpi-fadt-table-pm-tmr-blk fadt)))
+        (when (and blk
+                   (<= 1 blk #xFFFC)
+                   (eql (acpi-fadt-table-pm-tmr-len fadt) 4))
+          blk)))))
+
+(defun median-of-5 (a b c d e)
+  "Zero-allocation median of 5 integers."
+  (when (> a b) (rotatef a b))
+  (when (> d e) (rotatef d e))
+  (when (> a c) (rotatef a c))
+  (when (> b c) (rotatef b c))
+  (when (> a d) (rotatef a d))
+  (when (> c d) (rotatef c d))
+  (when (> b e) (rotatef b e))
+  (when (> b c) (rotatef b c))
+  (when (> c d) (rotatef c d))
+  c)
+
+(defun calibrate-tsc-and-lapic-pm-1 (pm-port)
+  "Measure TSC and LAPIC timer frequencies jointly over ~10 ms using ACPI PM Timer."
+  (multiple-value-bind (tsc-cycles lapic-cycles pm-delta)
+      (safe-without-interrupts (pm-port)
+        (let ((pm0 (sys.int::io-port/32 pm-port))
+              (last-delta 0)
+              (stuck-spins 0)
+              (end-delta 0))
+          (multiple-value-bind (tsc0-lo tsc0-hi) (%rdtsc-split)
+            (setf (lapic-reg +lapic-reg-timer-initial-count+) #xFFFFFFFF)
+            (loop
+               (let ((delta (logand (- (sys.int::io-port/32 pm-port) pm0)
+                                    +acpi-pm-timer-mask+)))
+                 (when (>= delta +acpi-pm-calibration-ticks+)
+                   (setf end-delta delta)
+                   (return))
+                 (cond ((eql delta last-delta)
+                        (incf stuck-spins)
+                        (when (> stuck-spins 1000000)
+                          (setf (lapic-reg +lapic-reg-timer-initial-count+) 0)
+                          (panic "ACPI PM timer at port " pm-port " is stuck at delta " delta)))
+                       (t
+                        (setf last-delta delta
+                              stuck-spins 0))))
+               (sys.int::cpu-relax))
+            (let ((lapic-cur (lapic-reg +lapic-reg-timer-current-count+))
+                  (tsc-cycles (%tsc-delta-fixnum tsc0-lo tsc0-hi)))
+              (setf (lapic-reg +lapic-reg-timer-initial-count+) 0)
+              (values tsc-cycles (- #xFFFFFFFF lapic-cur) end-delta)))))
+    ;; Perform frequency division with interrupts enabled (guaranteed pm-delta >= 35795).
+    (values (truncate (* tsc-cycles +acpi-pm-timer-hz+) pm-delta)
+            (truncate (* lapic-cycles +acpi-pm-timer-hz+) pm-delta))))
+
+(defun calibrate-tsc-and-lapic (pm-port)
+  "Calibrate TSC and LAPIC frequencies in 50 ms via median of five 10 ms PM Timer windows."
+  (multiple-value-bind (t0 l0) (calibrate-tsc-and-lapic-pm-1 pm-port)
+    (multiple-value-bind (t1 l1) (calibrate-tsc-and-lapic-pm-1 pm-port)
+      (multiple-value-bind (t2 l2) (calibrate-tsc-and-lapic-pm-1 pm-port)
+        (multiple-value-bind (t3 l3) (calibrate-tsc-and-lapic-pm-1 pm-port)
+          (multiple-value-bind (t4 l4) (calibrate-tsc-and-lapic-pm-1 pm-port)
+            (setf *cpu-speed* (median-of-5 t0 t1 t2 t3 t4)
+                  *lapic-timer-calibration* (median-of-5 l0 l1 l2 l3 l4))))))))
 
 (defun high-precision-time-units-to-internal-time-units (tsc-time)
   (if (boundp '*cpu-speed*)
@@ -65,19 +267,45 @@ HIGH-PRECISION-TIME-UNITS-TO-INTERNAL-TIME-UNITS."
 (defun initialize-platform-time ()
   (when (not (boundp '*rtc-lock*))
     (setf *rtc-lock* (place-spinlock-initializer)))
-  (configure-pit-tick-rate 100)
-  (irq-attach (platform-irq +pit-irq+)
-              'pit-irq-handler
-              'pit
-              :exclusive t)
-  (calibrate-tsc)
-  (lapic-timer-calibrate))
-
-(defun pit-irq-handler (interrupt-frame irq)
-  (declare (ignore irq))
-  (beat-heartbeat *run-time-advance*)
-  (profile-sample interrupt-frame)
-  :completed)
+  (silence-legacy-pit)
+  (let ((pm-port (acpi-pm-timer-port)))
+    (when (not pm-port)
+      (panic "ACPI PM timer (FADT PM_TMR_BLK) not found; cannot calibrate TSC/LAPIC."))
+    (calibrate-tsc-and-lapic pm-port)
+    (when (or (<= *cpu-speed* 1000000)
+              (<= *lapic-timer-calibration* 10000))
+      (panic "Invalid TSC/LAPIC calibration: TSC=" *cpu-speed* " LAPIC=" *lapic-timer-calibration*))
+    (let* ((tsc-dl-p (lapic-tsc-deadline-supported-p))
+           (mul (max 1 (truncate (+ (* internal-time-units-per-second (ash 1 32))
+                                    (ash *cpu-speed* -1))
+                                 *cpu-speed*)))
+           (q (truncate *cpu-speed* internal-time-units-per-second))
+           (r (rem *cpu-speed* internal-time-units-per-second))
+           (cyc-per-us-q32 (+ (ash q 32)
+                              (truncate (+ (ash r 32) (ash internal-time-units-per-second -1))
+                                        internal-time-units-per-second))))
+      (safe-without-interrupts (tsc-dl-p mul cyc-per-us-q32)
+        (when tsc-dl-p
+          (lapic-enable-tsc-deadline-on-local-cpu)
+          (setf *lapic-tsc-deadline-mode* t))
+        (multiple-value-bind (base-lo base-hi) (%rdtsc-split)
+          (setf *tsc-us-mul* mul
+                *tsc-cycles-per-us-q32* cyc-per-us-q32
+                *tsc-boot-base-lo* base-lo
+                *tsc-boot-base-hi* base-hi
+                *run-time-boot-base* *run-time*
+                *last-light-decay-time* *run-time*
+                *tsc-clock-active* t
+                *timer-wheel-enabled* t))
+        (platform-rearm-local-timer-wheel)
+        ;; Resume decaying status lights across warm snapshot restore.
+        ;; (Profiling resumes via PLATFORM-RESUME-PROFILING after AP bring-up.)
+        (when (lights-decaying-p)
+          (platform-request-housekeeping 20000)))
+      (debug-print-line "Using lockless monotonic TSC (" *cpu-speed* " Hz) and per-CPU "
+                        (if tsc-dl-p "TSC-Deadline" "one-shot LAPIC")
+                        " timers (LAPIC " *lapic-timer-calibration*
+                        " Hz, ACPI PM port " pm-port ")."))))
 
 ;; RTC IO ports.
 (defconstant +rtc-index-io-reg+ #x70)

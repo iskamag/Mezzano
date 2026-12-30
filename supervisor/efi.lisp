@@ -41,11 +41,16 @@
 (defconstant +efi-configuration-table-entry-size+ 24)
 
 (sys.int::defglobal *efi-system-table*)
+(sys.int::defglobal *efi-configuration-table*)
+(sys.int::defglobal *efi-n-configuration-table-entries*)
+
+(defconstant +efi-system-table-size+ 120
+  "Size of the EFI_SYSTEM_TABLE structure.")
 
 (defun efi-get-configuration-table (guid)
-  (when *efi-system-table*
-    (let ((config-table (physical-memref-unsigned-byte-64 (+ *efi-system-table* +efi-system-table-configuration-table+)))
-          (n-config-table-entries (physical-memref-unsigned-byte-64 (+ *efi-system-table* +efi-system-table-number-of-table-entries+))))
+  (when *efi-configuration-table*
+    (let ((config-table *efi-configuration-table*)
+          (n-config-table-entries *efi-n-configuration-table-entries*))
       (dotimes (i n-config-table-entries nil)
         (flet ((guid (idx)
                  (physical-memref-unsigned-byte-8 (+ config-table
@@ -56,18 +61,22 @@
           (when (dotimes (j 16 t)
                   (when (not (eql (svref guid j) (guid j)))
                     (return nil)))
-            (debug-print-line "Found at index " i)
-            (return (physical-memref-unsigned-byte-64 (+ config-table
-                                                         (* i +efi-configuration-table-entry-size+)
-                                                         +efi-configuration-table-vendor-table+)))))))))
+            (let ((table (physical-memref-unsigned-byte-64
+                          (+ config-table
+                             (* i +efi-configuration-table-entry-size+)
+                             +efi-configuration-table-vendor-table+))))
+              (debug-print-line "Found at index " i)
+              (return (if (zerop table) nil table)))))))))
 
 (defun initialize-efi ()
+  (setf *efi-system-table* nil
+        *efi-configuration-table* nil
+        *efi-n-configuration-table-entries* 0)
   (let ((sys-table (sys.int::memref-unsigned-byte-64
                     (+ *boot-information-page* +boot-information-efi-system-table+))))
-    (setf *efi-system-table* (if (zerop sys-table)
-                                 nil
-                                 sys-table))
-    (when *efi-system-table*
+    (when (and (not (zerop sys-table))
+               (map-physical-range-early sys-table +efi-system-table-size+ "EFI" :write-back))
+      (setf *efi-system-table* sys-table)
       (debug-print-line "Booted from EFI, system table at " *efi-system-table*)
       (let ((config-table (physical-memref-unsigned-byte-64 (+ *efi-system-table* +efi-system-table-configuration-table+)))
             (n-config-table-entries (physical-memref-unsigned-byte-64 (+ *efi-system-table* +efi-system-table-number-of-table-entries+))))
@@ -75,19 +84,26 @@
         (debug-print-line "  Firmware revision: " (physical-memref-unsigned-byte-32 (+ *efi-system-table* +efi-system-table-firmware-revision+)))
         (debug-print-line "  Runtime services: " (physical-memref-unsigned-byte-64 (+ *efi-system-table* +efi-system-table-runtime-services+)))
         (debug-print-line "  Configuration table: " config-table "  (" n-config-table-entries " entries)")
-        (dotimes (i n-config-table-entries)
-          (flet ((guid (idx)
-                   (physical-memref-unsigned-byte-8 (+ config-table
-                                                        (* i +efi-configuration-table-entry-size+)
-                                                        +efi-configuration-table-vendor-guid+)
-                                                    idx)))
-            (declare (dynamic-extent #'guid))
-            (debug-print-line "    Entry " i ": "
-                              (guid 0) ":" (guid 1) ":" (guid 2) ":" (guid 3) ":"
-                              (guid 4) ":" (guid 5) ":" (guid 6) ":" (guid 7) ":"
-                              (guid 8) ":" (guid 9) ":" (guid 10) ":" (guid 11) ":"
-                              (guid 12) ":" (guid 13) ":" (guid 14) ":" (guid 15)
-                              " @ " (physical-memref-unsigned-byte-64 (+ config-table
-                                                                         (* i +efi-configuration-table-entry-size+)
-                                                                         +efi-configuration-table-vendor-table+)))))
-))))
+        (when (and (not (zerop config-table))
+                   (plusp n-config-table-entries)
+                   (map-physical-range-early config-table
+                                             (* n-config-table-entries +efi-configuration-table-entry-size+)
+                                             "EFI"
+                                             :write-back))
+          (setf *efi-configuration-table* config-table
+                *efi-n-configuration-table-entries* n-config-table-entries)
+          (dotimes (i n-config-table-entries)
+            (flet ((guid (idx)
+                     (physical-memref-unsigned-byte-8 (+ config-table
+                                                         (* i +efi-configuration-table-entry-size+)
+                                                         +efi-configuration-table-vendor-guid+)
+                                                      idx)))
+              (declare (dynamic-extent #'guid))
+              (debug-print-line "    Entry " i ": "
+                                (guid 0) ":" (guid 1) ":" (guid 2) ":" (guid 3) ":"
+                                (guid 4) ":" (guid 5) ":" (guid 6) ":" (guid 7) ":"
+                                (guid 8) ":" (guid 9) ":" (guid 10) ":" (guid 11) ":"
+                                (guid 12) ":" (guid 13) ":" (guid 14) ":" (guid 15)
+                                " @ " (physical-memref-unsigned-byte-64 (+ config-table
+                                                                           (* i +efi-configuration-table-entry-size+)
+                                                                           +efi-configuration-table-vendor-table+))))))))))

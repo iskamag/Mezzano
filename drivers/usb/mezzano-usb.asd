@@ -65,6 +65,11 @@
   :depends-on ("mezzano-usb")
   :components ((:file "ehci-intel")))
 
+(defsystem "mezzano-usb/xhci"
+  :description "xHCI keyboard and mouse input"
+  :depends-on ("mezzano-usb/class-drivers")
+  :components ((:file "xhci")))
+
 #+nil ;; currently no vendor specific drivers
 (defsystem "mezzano-usb/vendor-drivers"
   :description "Vendor specific drivers"

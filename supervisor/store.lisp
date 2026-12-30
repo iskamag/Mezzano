@@ -431,7 +431,8 @@
            (setf used-block-list (sys.int::memref-t current-page 510))
            (setf (sys.int::memref-unsigned-byte-64 current-page 510) 0
                  (sys.int::memref-unsigned-byte-64 current-page 511) last-block)
-           (snapshot-write-disk current-block current-page)
+           (when (not (snapshot-write-disk current-block current-page))
+             (panic "Unable to write snapshot freelist"))
            (setf last-block current-block)))
       ;; And unfree the deferred pages.
       (do ((range *store-deferred-freelist-head* (freelist-metadata-next range)))

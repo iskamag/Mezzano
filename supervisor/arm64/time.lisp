@@ -6,6 +6,42 @@
 
 (sys.int::defglobal *rtc-adjust*)
 
+(defun initialize-platform-time-early ()
+  nil)
+
+(defun platform-attach-boot-timer-queue (queue)
+  (declare (ignore queue))
+  nil)
+
+(defun platform-local-timer-queue ()
+  *active-timers*)
+
+(defun platform-dump-active-timers ()
+  (when (boundp '*active-timers*)
+    (dump-timer-queue *active-timers*)))
+
+(defun platform-prepare-timers-for-snapshot ()
+  nil)
+
+(defun platform-internal-run-time ()
+  *run-time*)
+
+(defun platform-rearm-local-timer-wheel ()
+  nil)
+
+(defun platform-request-housekeeping (interval-us)
+  (declare (ignore interval-us))
+  nil)
+
+(defun platform-request-profiling ()
+  nil)
+
+(defun platform-stop-profiling ()
+  nil)
+
+(defun platform-resume-profiling ()
+  nil)
+
 (defun generic-timer-irq-handler (interrupt-frame irq)
   (declare (ignore irq))
   (setf (%cntv-tval-el0) *generic-timer-reset-value*)

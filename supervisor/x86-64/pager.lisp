@@ -8,9 +8,13 @@
 (defconstant +x86-64-pte-accessed+       #x020)
 (defconstant +x86-64-pte-dirty+          #x040)
 (defconstant +x86-64-pte-page-size+      #x080)
+(defconstant +x86-64-pte-pat+            #x080
+  "PAT bit; aliases the page-size bit in 4 KiB leaf entries.")
 (defconstant +x86-64-pte-global+         #x100)
 (defconstant +x86-64-pte-copy-on-write+  #x400)
 (defconstant +x86-64-pte-address-mask+   #x000FFFFFFFFFF000)
+(defconstant +x86-64-pte-memattr-mask+   #x098
+  "Write-through, cache-disabled, and PAT bits.")
 
 (defun flush-tlb ()
   ;; Reloading CR3 on x86oids causes all TLBs to be marked invalid.
@@ -88,6 +92,75 @@
 (defun pte-physical-address (pte)
   (logand pte +x86-64-pte-address-mask+))
 
+;;; Memory type conversion.
+;;; The PTE attribute bits select a PAT MSR slot:
+;;;   slot = (PAT << 2) | (PCD << 1) | PWT
+;;; Slot contents are programmed by MEMATTR-INITIALIZE-CPU.
+(defun effective-memory-type (type)
+  "Return the hardware memory type TYPE is implemented as on this CPU."
+  (check-memory-type type))
+
+(defun memattr-pte-bits (type)
+  "Convert TYPE to x86-64 PTE cache attribute bits."
+  (ecase (effective-memory-type type)
+    (:write-back 0)
+    (:write-through +x86-64-pte-write-through+)
+    (:write-combining +x86-64-pte-pat+)
+    (:uncached +x86-64-pte-cache-disabled+)))
+
+(defconstant +x86-64-pte-huge-pat+ #x1000
+  "PAT bit in 2 MiB PDE and 1 GiB PDPTE leaf entries.")
+
+(defun pte-memattr (entry &optional huge-p)
+  "Decode x86-64 PTE cache attribute bits into an effective memory type.
+When HUGE-P is true, reads the PAT bit from bit 12 (+x86-64-pte-huge-pat+)
+instead of bit 7 (+x86-64-pte-pat+). Returns NIL for non-canonical encodings."
+  (let* ((pat-bit (if huge-p +x86-64-pte-huge-pat+ +x86-64-pte-pat+))
+         (pwt (logtest entry +x86-64-pte-write-through+))
+         (pcd (logtest entry +x86-64-pte-cache-disabled+))
+         (pat (logtest entry pat-bit)))
+    (cond ((and (not pat) (not pcd) (not pwt)) :write-back)
+          ((and (not pat) (not pcd) pwt)       :write-through)
+          ((and (not pat) pcd (not pwt))       :uncached)
+          ((and pat (not pcd) (not pwt))       :write-combining)
+          (t nil))))
+
+(defun pmap-page-memattr (phys)
+  "Return the effective memory type of PHYS in the direct physical map, or NIL if unmapped.
+Handles 1 GiB PDPTE, 2 MiB PDE, and 4 KiB PTE leaf entries cleanly."
+  (let* ((addr (convert-to-pmap-address phys))
+         (cr3 (convert-to-pmap-address (logand (sys.int::%cr3) (lognot #xFFF))))
+         (l4 (page-table-entry cr3 (address-l4-bits addr))))
+    (when (not (pte-page-present-p l4))
+      (return-from pmap-page-memattr nil))
+    (let* ((pdp (convert-to-pmap-address (logand l4 +x86-64-pte-address-mask+)))
+           (l3 (page-table-entry pdp (address-l3-bits addr))))
+      (when (not (pte-page-present-p l3))
+        (return-from pmap-page-memattr nil))
+      (when (logtest l3 +x86-64-pte-page-size+)
+        (return-from pmap-page-memattr (pte-memattr l3 t)))
+      (let* ((pdir (convert-to-pmap-address (logand l3 +x86-64-pte-address-mask+)))
+             (l2 (page-table-entry pdir (address-l2-bits addr))))
+        (when (not (pte-page-present-p l2))
+          (return-from pmap-page-memattr nil))
+        (when (logtest l2 +x86-64-pte-page-size+)
+          (return-from pmap-page-memattr (pte-memattr l2 t)))
+        (let* ((pt (convert-to-pmap-address (logand l2 +x86-64-pte-address-mask+)))
+               (l1 (page-table-entry pt (address-l1-bits addr))))
+          (when (pte-page-present-p l1)
+            (pte-memattr l1 nil)))))))
+
+(defun update-pte-cache-mode (pte cache-mode)
+  "Update the cache attribute bits of the PTE at PTE, preserving all other bits.
+Returns the new PTE value. The caller must shoot down the TLB."
+  (let ((bits (memattr-pte-bits cache-mode)))
+    (loop
+       (let* ((old (page-table-entry pte 0))
+              (new (logior (logand old (lognot +x86-64-pte-memattr-mask+))
+                           bits)))
+         (when (eql (sys.int::cas (page-table-entry pte) old new) old)
+           (return new))))))
+
 (declaim (inline update-pte-bits))
 (defun update-pte-bits (entry writable writablep dirty dirtyp)
   (when writablep
@@ -111,22 +184,24 @@
   (let ((new-entry (update-pte-bits pte-value writable writablep dirty dirtyp)))
     (eql (sys.int::cas (page-table-entry pte) pte-value new-entry) pte-value)))
 
-(defun make-pte (frame &key writable (present t) wired dirty copy-on-write (cache-mode :normal))
-  (declare (ignore wired cache-mode))
-  (logior (ash frame 12)
-          (if present
-              +x86-64-pte-present+
-              0)
-          (if writable
-              +x86-64-pte-write+
-              0)
-          (if dirty
-              (logior +x86-64-pte-dirty+
-                      +x86-64-pte-accessed+)
-              0)
-          (if copy-on-write
-              +x86-64-pte-copy-on-write+
-              0)))
+(defun make-pte (frame &key writable (present t) wired dirty copy-on-write (cache-mode :write-back))
+  (declare (ignore wired))
+  (let ((attr-bits (memattr-pte-bits cache-mode)))
+    (logior (ash frame 12)
+            (if present
+                (logior +x86-64-pte-present+
+                        attr-bits)
+                0)
+            (if writable
+                +x86-64-pte-write+
+                0)
+            (if dirty
+                (logior +x86-64-pte-dirty+
+                        +x86-64-pte-accessed+)
+                0)
+            (if copy-on-write
+                +x86-64-pte-copy-on-write+
+                0))))
 
 (defun map-ptes-pml2 (pml2 pml2e start end fn)
   (let ((entry (page-table-entry pml2 pml2e)))

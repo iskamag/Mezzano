@@ -44,7 +44,8 @@ Can be :TOP to position them at the top of the screen, :BOTTOM to position them 
                   (5 :r8g8b8))))
     (map-physical-memory-early (logand phys (lognot #xFFF))
                                (logand (+ (* height pitch) (logand phys #xFFF) #xFFF) (lognot #xFFF))
-                               "System Framebuffer")
+                               "System Framebuffer"
+                               :write-combining)
     (video-set-framebuffer phys width height pitch layout)))
 
 (defun framebuffer-dummy-damage (x y w h in-unsafe-context-p)
@@ -295,6 +296,7 @@ If the framebuffer is invalid, the caller should fetch the current framebuffer a
 (sys.int::defglobal *light-decay-time* (truncate internal-time-units-per-second 8)
   "Time a light should stay on for after being turned off.
 An integer, measured in internal time units.")
+(sys.int::defglobal *last-light-decay-time* 0)
 (sys.int::defglobal *lights* '())
 
 (defun decay-light (light dt)
@@ -306,18 +308,52 @@ An integer, measured in internal time units.")
               (t
                (sys.int::cas (light-state light) current-state new-state)))))))
 
+(defun lights-decaying-p ()
+  (when (boundp '*lights*)
+    (dolist (light *lights* nil)
+      (when (integerp (light-state light))
+        (return t)))))
+
 (defun decay-lights (dt)
   (when (boundp '*lights*)
     (loop
        for light in *lights*
        do (decay-light light dt))))
 
+(defun decay-lights-at (now)
+  "Atomically advance light decay to NOW without double-decaying across CPUs."
+  (loop
+     (let ((prev *last-light-decay-time*))
+       (when (<= now prev)
+         (return))
+       (when (eql (sys.int::cas (sys.int::symbol-global-value '*last-light-decay-time*)
+                                prev now)
+                  prev)
+         (decay-lights (- now prev))
+         (return)))))
+
+(defun advance-light-decay-baseline (now)
+  "Forward-only atomic update of *LAST-LIGHT-DECAY-TIME* so preempted vCPUs cannot regress it."
+  (loop
+     (let ((prev *last-light-decay-time*))
+       (when (<= now prev)
+         (return))
+       (when (eql (sys.int::cas (sys.int::symbol-global-value '*last-light-decay-time*)
+                                prev now)
+                  prev)
+         (return)))))
+
 (defun set-light (light state)
-  (setf (light-state light) (if state
-                                t
-                                (if (boundp '*light-decay-time*)
-                                    *light-decay-time*
-                                    0)))
+  (let ((was-decaying (and (not state) (lights-decaying-p))))
+    (when (and (not state) (not was-decaying) (boundp '*last-light-decay-time*))
+      (advance-light-decay-baseline (get-internal-run-time)))
+    (setf (light-state light) (if state
+                                  t
+                                  (if (boundp '*light-decay-time*)
+                                      *light-decay-time*
+                                      0)))
+    (when (not state)
+      (platform-request-housekeeping 20000)))
   (when (and *current-framebuffer*
              *light-position*)
     (let* ((light-offset (* (light-index light) 32))

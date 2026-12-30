@@ -1,0 +1,32 @@
+#!/bin/bash
+# Prepare a copy of a warmed MBuild disk for removable UEFI boot.
+# Leave kboot in normal paging mode. Requires mtools.
+set -euo pipefail
+
+if [[ $# != 2 || ! -f $1 || -e $2 || -L $2 ]]; then
+    echo "Usage: $0 warmed-image new-image" >&2
+    exit 1
+fi
+
+# MBuild places the ESP at sector 2048 and the Lisp image at sector 8192.
+if [[ $(od -An -tx1 -j454 -N4 -- "$1" | tr -d ' ') != 00080000 ||
+      $(od -An -tx1 -j486 -N4 -- "$1" | tr -d ' ') != 00200000 ||
+      $(od -An -tx1 -j510 -N2 -- "$1" | tr -d ' ') != 55aa ]]; then
+    echo "Expected an MBuild disk with the standard partition layout" >&2
+    exit 1
+fi
+
+esp="$1@@1048576"
+mdir -i "$esp" ::/EFI/BOOT/BOOTX64.EFI >/dev/null
+entry=$(mtype -i "$esp" ::/EFI/BOOT/kboot.cfg | grep '^[[:space:]]*mezzano ' | head -1)
+if [[ $entry != *'mezzano "hd0,2"' ]]; then
+    echo "Expected a normal paging boot entry for hd0,2" >&2
+    exit 1
+fi
+
+tmp=$(mktemp -d -- "$(dirname -- "$2")/.usb-image.XXXXXX")
+trap 'rm -f -- "$tmp/image"; rmdir -- "$tmp"' EXIT
+cp --sparse=always -- "$1" "$tmp/image"
+# Flag the FAT partition as an EFI system partition in the MBR.
+printf '\357' | dd of="$tmp/image" bs=1 seek=450 conv=notrunc status=none
+ln -T -- "$tmp/image" "$2"

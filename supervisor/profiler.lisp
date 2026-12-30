@@ -121,13 +121,16 @@
           *profile-buffer-tail* 0))
   (setf *profile-thread* thread)
   (setf *profile-sample-during-gc* sample-during-gc)
-  (setf *enable-profiling* t))
+  (setf *enable-profiling* t)
+  (platform-request-profiling)
+  t)
 
 (defun stop-profiling ()
   "Stop sampling and retrieve the sample buffer."
   (assert *enable-profiling* ()
           "Profiling not started.")
   (setf *enable-profiling* nil)
+  (platform-stop-profiling)
   (setf *profile-thread* nil)
   (let* ((n-entries (if (< *profile-buffer-head* *profile-buffer-tail*)
                         (+ (- (length *profile-buffer*) *profile-buffer-tail*)

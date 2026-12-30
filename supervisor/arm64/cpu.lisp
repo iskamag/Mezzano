@@ -8,6 +8,46 @@
 (sys.int::defglobal *n-up-cpus*)
 (sys.int::defglobal *cpus*)
 
+;;; MAIR layout. Must match the early boot asm in %%PE-BOOTSTRAP.
+(defconstant +arm64-mair-slot-write-back+      0)
+(defconstant +arm64-mair-slot-write-through+   1)
+(defconstant +arm64-mair-slot-device+          2)
+(defconstant +arm64-mair-slot-write-combining+ 3)
+(defconstant +arm64-mair-slot-encodings+
+  ;; Slot 0..7: Normal WB, Normal WT, Device-nGnRnE, Normal NC, then Device.
+  '(#xFF #xAA #x00 #x44 #x00 #x00 #x00 #x00))
+
+(defun arm64-mair-value ()
+  (let ((value 0)
+        (slot 0))
+    (dolist (encoding +arm64-mair-slot-encodings+ value)
+      (setf value (logior value (ash encoding (* slot 8))))
+      (incf slot))))
+
+(sys.int::define-lap-function %write-mair-el1 ((value))
+  (:gc :no-frame :layout #*)
+  (mezzano.lap.arm64:add :x9 :xzr :x0 :asr #.sys.int::+n-fixnum-bits+)
+  (mezzano.lap.arm64:msr :mair-el1 :x9)
+  (mezzano.lap.arm64:isb)
+  (mezzano.lap.arm64:ret))
+
+(sys.int::define-lap-function %read-mair-el1 (())
+  (:gc :no-frame :layout #*)
+  (mezzano.lap.arm64:mrs :x0 :mair-el1)
+  (mezzano.lap.arm64:add :x0 :xzr :x0 :lsl #.sys.int::+n-fixnum-bits+)
+  (mezzano.lap.arm64:ret))
+
+(defun memattr-initialize-cpu ()
+  "Program this CPU's memory attribute state."
+  (%write-mair-el1 (arm64-mair-value))
+  (values))
+
+(defun memattr-table ()
+  "Return the MAIR contents as an alist of (slot . encoding) pairs."
+  (let ((value (%read-mair-el1)))
+    (loop for slot below 8
+          collect (cons slot (ldb (byte 8 (* slot 8)) value)))))
+
 (defstruct (arm64-cpu
             (:area :wired)
             (:include cpu)
@@ -22,6 +62,7 @@
   (gic-target-mask 0 :type (unsigned-byte 8)))
 
 (defun initialize-boot-cpu ()
+  (memattr-initialize-cpu)
   (setf (arm64-cpu-self *bsp-cpu*) *bsp-cpu*)
   (setf (arm64-cpu-state *bsp-cpu*) :online)
   (setf (cpu-idle-p *bsp-cpu*) nil)
@@ -229,11 +270,15 @@
   (declare (ignore interrupt-frame))
   (loop (%arch-panic-stop)))
 
-(defun send-wakeup-ipi-to-cpu (cpu)
+(defun wake-idle-cpu (cpu)
   (send-ipi (arm64-cpu-gic-target-mask cpu) +wakeup-sgi-id+))
 
 (defun broadcast-wakeup-ipi ()
   (broadcast-ipi +wakeup-sgi-id+))
+
+(defun cpu-idle-wait ()
+  (%wait-for-interrupt)
+  (%disable-interrupts))
 
 (sys.int::defglobal *non-quiescent-cpus-remaining*)
 (declaim (type fixnum *non-quiescent-cpus-remaining*))
@@ -489,12 +534,11 @@ Protected by the world stop lock."
   (mezzano.lap.arm64:tlbi.vmalle1)
   (mezzano.lap.arm64:isb)
   (mezzano.lap.arm64:dsb.sy)
-  ;; Initialize Memory Attribute Indirection Register
-  ;; Must match the ARM64_MAIR_foo_MEMORY defines in arm64/mmu.h
-  ;; Index 0 configured as normal cachable memory.
-  ;; Index 1 configured as normal write-through memory. (??)
-  ;; Index 2 configured as Device-nGnRnE memory.
-  (mezzano.lap.arm64:mov :x9 #x00AAFF)
+  ;; Initialize Memory Attribute Indirection Register.
+  ;; Must match +ARM64-MAIR-SLOT-ENCODINGS+ in ARM64/CPU.LISP.
+  ;; 0: Normal write-back, 1: Normal write-through,
+  ;; 2: Device-nGnRnE, 3: Normal non-cacheable.
+  (mezzano.lap.arm64:mov :x9 #x0000004400AAFF)
   (mezzano.lap.arm64:msr :mair-el1 :x9)
   ;; Initialize TCR_EL1
   (mezzano.lap.arm64:mov :x9 #.(logior

@@ -61,8 +61,12 @@ can be reprotected.")
   (cons-fast-path-hits 0)
   (general-allocation-count 0)
   (general-fast-path-hits 0)
+  ;; IDLE-P is also the MONITOR/MWAIT wakeup word on x86-64; pad it away from
+  ;; neighboring slots so writes there cannot cause spurious MWAIT wakeups.
+  (idle-pad-before 0 :fixed-vector 8 :type (unsigned-byte 64))
   ;; True when this CPU is running its idle thread; updated under *GLOBAL-THREAD-LOCK*.
-  (idle-p nil))
+  (idle-p nil)
+  (idle-pad-after 0 :fixed-vector 8 :type (unsigned-byte 64)))
 
 (defstruct (thread
              (:area :wired)
@@ -355,13 +359,13 @@ when all eligible remote CPUs are busy."
               (eql (thread-priority thread) :supervisor))
       (when (not (eql self-cpu *bsp-cpu*))
         (setf (cpu-idle-p *bsp-cpu*) nil)
-        (send-wakeup-ipi-to-cpu *bsp-cpu*))
+        (wake-idle-cpu *bsp-cpu*))
       (return-from wake-cpu-for-thread))
     (dolist (cpu *cpus*)
       (when (and (not (eql cpu self-cpu))
                  (cpu-idle-p cpu))
         (setf (cpu-idle-p cpu) nil)
-        (send-wakeup-ipi-to-cpu cpu)
+        (wake-idle-cpu cpu)
         (return-from wake-cpu-for-thread))))
   (broadcast-wakeup-ipi))
 
@@ -662,10 +666,9 @@ not and WAIT-P is false."
                   (%%switch-to-thread-via-wired-stack self sp fp next))
                 (%disable-interrupts)
                 (decrement-n-running-cpus))
-               (t ;; Wait for an interrupt.
+               (t ;; Wait for an interrupt or wakeup.
                 (release-global-thread-lock)
-                (%wait-for-interrupt)
-                (%disable-interrupts)))))))
+                (cpu-idle-wait)))))))
 
 (defun increment-n-running-cpus ()
   (let ((prev (sys.int::atomic-incf *n-running-cpus*)))

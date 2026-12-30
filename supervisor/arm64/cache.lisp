@@ -90,6 +90,10 @@
   (%dsb.oshst)
   (%isb))
 
+(defun sys.int::write-combining-fence ()
+  (%dsb.oshst)
+  (%isb))
+
 (defun clean-and-invalidate-cache-range (base length)
   "Write back dirty cache lines and invalidate them."
   ;; Make sure we align base/end to the cache-line boundary so we get everything.

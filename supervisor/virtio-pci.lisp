@@ -13,6 +13,8 @@
 
 (virtio:define-virtio-transport virtio-pci-transport)
 
+(defconstant +virtio-msi-no-vector+ #xFFFF)
+
 (defstruct (virtio-pci-device
              (:include virtio:virtio-device)
              (:area :wired))
@@ -22,7 +24,8 @@
   notify-off-multiplier
   isr-cfg
   device-cfg
-  pci-cfg)
+  pci-cfg
+  msix)
 
 ;;; Virtio PCI capabilities.
 (defconstant +virtio-pci-cap-common-cfg+ 1)
@@ -205,10 +208,47 @@
 
 (defun virtio-pci-transport-enable-queue (device queue)
   (setf (virtio-pci-common-cfg-queue-select device) queue)
+  (when (virtio-pci-device-msix device)
+    (setf (virtio-pci-common-cfg-queue-msix-vector device) 0))
   (setf (virtio-pci-common-cfg-queue-enable device) 1))
 
 (defun (setf virtio-pci-transport-queue-select) (queue device)
   (setf (virtio-pci-common-cfg-queue-select device) queue))
+
+(defun virtio-pci-transport-attach-msix (device handler)
+  (let* ((pci-dev (virtio-pci-device-pci-device device))
+         (msix (pci:pci-enable-msix pci-dev)))
+    (when (not msix)
+      (return-from virtio-pci-transport-attach-msix nil))
+    (multiple-value-bind (att irq vector)
+        (pci:pci-configure-msix-vector msix 0 handler device)
+      (declare (ignore irq))
+      (when (not att)
+        (pci:pci-disable-msix msix :enable-legacy-interrupt t)
+        (return-from virtio-pci-transport-attach-msix nil))
+      (setf (virtio-pci-common-cfg-msix-config device) 0)
+      (when (eql (virtio-pci-common-cfg-msix-config device) +virtio-msi-no-vector+)
+        (pci:pci-disable-msix msix :enable-legacy-interrupt t)
+        (return-from virtio-pci-transport-attach-msix nil))
+      (let ((vqs (virtio:virtio-device-virtqueues device)))
+        (when vqs
+          (dotimes (q (length vqs))
+            (when (svref vqs q)
+              (setf (virtio-pci-common-cfg-queue-select device) q
+                    (virtio-pci-common-cfg-queue-msix-vector device) 0)
+              (when (eql (virtio-pci-common-cfg-queue-msix-vector device) +virtio-msi-no-vector+)
+                (pci:pci-disable-msix msix :enable-legacy-interrupt t)
+                (return-from virtio-pci-transport-attach-msix nil))))))
+      (setf (virtio-pci-device-msix device) msix)
+      (sup:debug-print-line "VirtIO-PCI v1.0 enabled MSI-X vector " vector " for DID " (virtio:virtio-device-did device))
+      vector)))
+
+(defun virtio-pci-transport-detach-msix (device)
+  (let ((msix (virtio-pci-device-msix device)))
+    (when msix
+      (setf (virtio-pci-device-msix device) nil)
+      (pci:pci-disable-msix msix)))
+  nil)
 
 ;;;; Legacy PCI transport.
 
@@ -218,7 +258,9 @@
              (:include virtio:virtio-device)
              (:area :wired))
   pci-device
-  header)
+  header
+  msix
+  (device-specific-offset 20))
 
 ;;; Registers in the PCI virtio header.
 (defconstant +virtio-legacy-pci-device-features+ 0
@@ -237,8 +279,14 @@
   "Device status, 8 bits.")
 (defconstant +virtio-legacy-pci-isr-status+ 19
   "ISR status, 8 bits.")
+(defconstant +virtio-legacy-pci-msix-config+ 20
+  "MSI-X configuration vector (present when MSI-X is enabled), 16 bits.")
+(defconstant +virtio-legacy-pci-msix-queue+ 22
+  "MSI-X queue vector (present when MSI-X is enabled), 16 bits.")
 (defconstant +virtio-legacy-pci-device-specific+ 20
-  "Start of device-specific fields.")
+  "Start of device-specific fields without MSI-X.")
+(defconstant +virtio-legacy-pci-device-specific-msix+ 24
+  "Start of device-specific fields with MSI-X enabled.")
 
 (macrolet ((accessor (name offset how)
              `(progn
@@ -273,28 +321,37 @@
         (t (error "feature bit ~D out of range" bit))))
 
 (defun virtio-legacy-pci-transport-device-specific-header/8 (device offset)
-  "Access the device-specific portion of the header, skpping the MSI-X fields if required."
-  (pci:pci-io-region/8 (virtio-legacy-pci-device-header device) (+ +virtio-legacy-pci-device-specific+ offset)))
+  "Access the device-specific portion of the header, skipping the MSI-X fields if required."
+  (pci:pci-io-region/8 (virtio-legacy-pci-device-header device)
+                       (+ (virtio-legacy-pci-device-device-specific-offset device) offset)))
 
 (defun (setf virtio-legacy-pci-transport-device-specific-header/8) (value device offset)
-  "Access the device-specific portion of the header, skpping the MSI-X fields if required."
-  (setf (pci:pci-io-region/8 (virtio-legacy-pci-device-header device) (+ +virtio-legacy-pci-device-specific+ offset)) value))
+  "Access the device-specific portion of the header, skipping the MSI-X fields if required."
+  (setf (pci:pci-io-region/8 (virtio-legacy-pci-device-header device)
+                             (+ (virtio-legacy-pci-device-device-specific-offset device) offset))
+        value))
 
 (defun virtio-legacy-pci-transport-device-specific-header/16 (device offset)
-  "Access the device-specific portion of the header, skpping the MSI-X fields if required."
-  (pci:pci-io-region/16 (virtio-legacy-pci-device-header device) (+ +virtio-legacy-pci-device-specific+ offset)))
+  "Access the device-specific portion of the header, skipping the MSI-X fields if required."
+  (pci:pci-io-region/16 (virtio-legacy-pci-device-header device)
+                        (+ (virtio-legacy-pci-device-device-specific-offset device) offset)))
 
 (defun (setf virtio-legacy-pci-transport-device-specific-header/16) (value device offset)
-  "Access the device-specific portion of the header, skpping the MSI-X fields if required."
-  (setf (pci:pci-io-region/16 (virtio-legacy-pci-device-header device) (+ +virtio-legacy-pci-device-specific+ offset)) value))
+  "Access the device-specific portion of the header, skipping the MSI-X fields if required."
+  (setf (pci:pci-io-region/16 (virtio-legacy-pci-device-header device)
+                              (+ (virtio-legacy-pci-device-device-specific-offset device) offset))
+        value))
 
 (defun virtio-legacy-pci-transport-device-specific-header/32 (device offset)
-  "Access the device-specific portion of the header, skpping the MSI-X fields if required."
-  (pci:pci-io-region/32 (virtio-legacy-pci-device-header device) (+ +virtio-legacy-pci-device-specific+ offset)))
+  "Access the device-specific portion of the header, skipping the MSI-X fields if required."
+  (pci:pci-io-region/32 (virtio-legacy-pci-device-header device)
+                        (+ (virtio-legacy-pci-device-device-specific-offset device) offset)))
 
 (defun (setf virtio-legacy-pci-transport-device-specific-header/32) (value device offset)
-  "Access the device-specific portion of the header, skpping the MSI-X fields if required."
-  (setf (pci:pci-io-region/32 (virtio-legacy-pci-device-header device) (+ +virtio-legacy-pci-device-specific+ offset)) value))
+  "Access the device-specific portion of the header, skipping the MSI-X fields if required."
+  (setf (pci:pci-io-region/32 (virtio-legacy-pci-device-header device)
+                              (+ (virtio-legacy-pci-device-device-specific-offset device) offset))
+        value))
 
 (defun virtio-legacy-pci-transport-kick (dev vq-id)
   "Notify the device that new buffers have been added to VQ-ID."
@@ -316,7 +373,49 @@
   address)
 
 (defun virtio-legacy-pci-transport-enable-queue (device queue)
-  (declare (ignore device queue))
+  (when (virtio-legacy-pci-device-msix device)
+    (setf (virtio-legacy-pci-transport-queue-select device) queue
+          (pci:pci-io-region/16 (virtio-legacy-pci-device-header device)
+                                +virtio-legacy-pci-msix-queue+)
+          0))
+  nil)
+
+(defun virtio-legacy-pci-transport-attach-msix (device handler)
+  (let* ((pci-dev (virtio-legacy-pci-device-pci-device device))
+         (header (virtio-legacy-pci-device-header device))
+         (msix (pci:pci-enable-msix pci-dev)))
+    (when (not msix)
+      (return-from virtio-legacy-pci-transport-attach-msix nil))
+    (multiple-value-bind (att irq vector)
+        (pci:pci-configure-msix-vector msix 0 handler device)
+      (declare (ignore irq))
+      (when (not att)
+        (pci:pci-disable-msix msix :enable-legacy-interrupt t)
+        (return-from virtio-legacy-pci-transport-attach-msix nil))
+      (setf (pci:pci-io-region/16 header +virtio-legacy-pci-msix-config+) 0)
+      (when (eql (pci:pci-io-region/16 header +virtio-legacy-pci-msix-config+) +virtio-msi-no-vector+)
+        (pci:pci-disable-msix msix :enable-legacy-interrupt t)
+        (return-from virtio-legacy-pci-transport-attach-msix nil))
+      (let ((vqs (virtio:virtio-device-virtqueues device)))
+        (when vqs
+          (dotimes (q (length vqs))
+            (when (svref vqs q)
+              (setf (virtio-legacy-pci-transport-queue-select device) q
+                    (pci:pci-io-region/16 header +virtio-legacy-pci-msix-queue+) 0)
+              (when (eql (pci:pci-io-region/16 header +virtio-legacy-pci-msix-queue+) +virtio-msi-no-vector+)
+                (pci:pci-disable-msix msix :enable-legacy-interrupt t)
+                (return-from virtio-legacy-pci-transport-attach-msix nil))))))
+      (setf (virtio-legacy-pci-device-msix device) msix
+            (virtio-legacy-pci-device-device-specific-offset device) +virtio-legacy-pci-device-specific-msix+)
+      (sup:debug-print-line "VirtIO-PCI legacy enabled MSI-X vector " vector " for DID " (virtio:virtio-device-did device))
+      vector)))
+
+(defun virtio-legacy-pci-transport-detach-msix (device)
+  (let ((msix (virtio-legacy-pci-device-msix device)))
+    (when msix
+      (setf (virtio-legacy-pci-device-msix device) nil
+            (virtio-legacy-pci-device-device-specific-offset device) +virtio-legacy-pci-device-specific+)
+      (pci:pci-disable-msix msix)))
   nil)
 
 (defun pci::virtio-pci-register (location)
@@ -324,7 +423,7 @@
          ;; This is a legacy or transitional device
          ;; TODO: Operate transitional devices in normal mode.
          ;; TODO: Test the VIRTIO_F_VERSION_1 feature.
-         (let* ((legacy-header (pci:pci-bar location 0))
+         (let* ((legacy-header (pci:pci-io-region location 0))
                 (dev (make-virtio-legacy-pci-device
                       :pci-device location
                       :header legacy-header
@@ -341,7 +440,9 @@
                 (notify-cfg (virtio-pci-read-cap location +virtio-pci-cap-notify-cfg+))
                 (isr-cfg (virtio-pci-read-cap location +virtio-pci-cap-isr-cfg+))
                 (device-cfg (virtio-pci-read-cap location +virtio-pci-cap-device-cfg+))
-                (pci-cfg (virtio-pci-read-cap location +virtio-pci-cap-pci-cfg+))
+                ;; PCI_CFG is an indirect access window in PCI configuration
+                ;; space. Its BAR and offset fields are selected by the driver.
+                (pci-cfg (pci:pci-get-vendor-capability location +virtio-pci-cap-pci-cfg+))
                 (dev (make-virtio-pci-device
                       :pci-device location
                       :common-cfg common-cfg
