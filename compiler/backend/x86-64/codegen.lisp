@@ -8,6 +8,7 @@
 (defvar *saved-multiple-values*)
 (defvar *dx-root-visibility*)
 (defvar *current-frame-layout*)
+(defvar *callee-save-loc*)
 (defvar *prepass-data*)
 (defvar *labels*)
 (defvar *literals*)
@@ -34,7 +35,10 @@
     (push i *emitted-lap*)))
 
 (defun emit-debug-info (info spill-locations)
-  (emit `(:debug ,(loop
+  (emit `(:debug ,(append
+                   (loop for (reg . slot) in *callee-save-loc*
+                         collect (list reg slot :value :hidden t))
+                   (loop
                      for (variable location repr) in info
                      collect (list* (fe:lexical-variable-name variable)
                                     (if (typep location 'ir:virtual-register)
@@ -45,7 +49,7 @@
                                     (if (getf (fe:lexical-variable-plist variable)
                                               'fe::hide-from-debug-info)
                                         (list :hidden t)
-                                        ()))))))
+                                        ())))))))
 
 (defun emit-gc-info (&rest metadata)
   (emit `(:gc :frame :layout ,*current-frame-layout* ,@metadata)))
@@ -91,10 +95,13 @@
     (dotimes (i count)
       (vector-push-extend (if livep :value :raw) *stack-layout*))))
 
-(defun effective-address (vreg)
-  (check-type vreg ir:virtual-register)
-  `(:stack ,(or (gethash vreg *spill-locations*)
-                (error "Missing stack slot for vreg ~S" vreg))))
+(defun effective-address (reg)
+  (cond ((keywordp reg)
+         reg)
+        (t
+         (check-type reg ir:virtual-register)
+         `(:stack ,(or (gethash reg *spill-locations*)
+                       (error "Missing stack slot for vreg ~S" reg))))))
 
 (defun fetch-literal (value)
   (let ((pos (or (position value *literals*)
@@ -113,13 +120,21 @@
           (*dx-root-visibility* (make-hash-table :test 'eq))
           (*prepass-data* (make-hash-table :test 'eq))
           (*current-frame-layout* nil)
-          (*labels* (make-hash-table :test 'eq)))
+          (*labels* (make-hash-table :test 'eq))
+          (uses-r15-p nil))
       (ir:do-instructions (inst-or-label backend-function)
+        ;; NLX skips intervening epilogues, so preserve incoming R15 at targets.
+        (when (or (typep inst-or-label 'ir:begin-nlx-instruction)
+                  (member :r15 (ir:instruction-inputs inst-or-label))
+                  (member :r15 (ir:instruction-outputs inst-or-label)))
+          (setf uses-r15-p t))
         (cond ((typep inst-or-label 'ir:label)
                (setf (gethash inst-or-label *labels*) (mezzano.lap:make-label)))
               (t
                (lap-prepass backend-function inst-or-label))))
       (let ((*emitted-lap* '())
+            (*callee-save-loc* (when uses-r15-p
+                                 (list (cons :r15 (allocate-stack-slots 1)))))
             (previous-debug-layout :absent)
             (*current-frame-layout* (coerce (loop
                                               for elt across *stack-layout*
@@ -132,7 +147,8 @@
             (mv-flow (ir::multiple-value-flow backend-function *target*)))
         ;; Create stack frame.
         (emit 'entry-point
-              `(:debug ())
+              `(:debug ,(loop for (reg . slot) in *callee-save-loc*
+                              collect (list reg slot :value :hidden t)))
               `(:gc :no-frame :incoming-arguments :rcx :layout #*0)
               `(lap:push :rbp)
               `(:gc :no-frame :incoming-arguments :rcx :layout #*00)
@@ -146,8 +162,11 @@
           (loop
             for i from 0
             for elt across *current-frame-layout*
-            do (when (not (zerop elt))
-                 (emit `(lap:mov64 (:stack ,i) :r14)))))
+            for (callee-save-reg) = (rassoc i *callee-save-loc*)
+            do (cond (callee-save-reg
+                      (emit `(lap:mov64 (:stack ,i) ,callee-save-reg)))
+                     ((not (zerop elt))
+                      (emit `(lap:mov64 (:stack ,i) :r14))))))
         (emit-gc-info :incoming-arguments :rcx)
         (ir:do-instructions (inst-or-label backend-function)
           (let ((debug-layout (gethash inst-or-label debug-map '())))
@@ -484,9 +503,9 @@
   (emit `(lap:mov64 :rbx ,(preg-or-ea (x86-cmpxchg16b-new-1 instruction))))
   (emit `(lap:mov64 :rax ,(preg-or-ea (x86-cmpxchg16b-old-1 instruction))))
   (emit-gc-info :extra-registers :rax)
-  (emit `(lap:mov64 :rcx ,(preg-or-ea (x86-cmpxchg16b-new-2 instruction))))
+  (emit `(lap:mov64 :rcx ,(effective-address (x86-cmpxchg16b-new-2 instruction))))
   (emit-gc-info :extra-registers :rax-rcx)
-  (emit `(lap:mov64 :rdx ,(preg-or-ea (x86-cmpxchg16b-old-2 instruction))))
+  (emit `(lap:mov64 :rdx ,(effective-address (x86-cmpxchg16b-old-2 instruction))))
   (emit-gc-info :extra-registers :rax-rcx-rdx)
   (when (x86-instruction-prefix instruction)
     (emit (x86-instruction-prefix instruction)))
@@ -506,8 +525,8 @@
                                              0
                                              ,(x86-cmpxchg16b-index instruction)
                                              4))))))
-  (emit `(lap:mov64 ,(preg-or-ea (x86-cmpxchg16b-result-1 instruction)) :rax))
-  (emit `(lap:mov64 ,(preg-or-ea (x86-cmpxchg16b-result-2 instruction)) :rdx)))
+  (emit `(lap:mov64 ,(effective-address (x86-cmpxchg16b-result-1 instruction)) :rax))
+  (emit `(lap:mov64 ,(effective-address (x86-cmpxchg16b-result-2 instruction)) :rdx)))
 
 (defstruct predicate-instruction
   inverse jump-instruction cmov-instruction)
@@ -605,7 +624,12 @@
             (t
              (emit `(lap:mov64 ,dest (:constant ,value))))))))
 
+(defun restore-callee-save-registers ()
+  (loop for (reg . slot) in *callee-save-loc*
+        do (emit `(lap:mov64 ,reg (:stack ,slot)))))
+
 (defmethod emit-lap (backend-function (instruction ir:return-instruction))
+  (restore-callee-save-registers)
   (emit `(lap:mov32 :ecx ,(ir::fixnum-to-raw 1))
         `(lap:leave)
         ;; Don't use emit-gc-info, using a custom layout.
@@ -613,6 +637,7 @@
         `(lap:ret)))
 
 (defmethod emit-lap (backend-function (instruction ir:return-multiple-instruction))
+  (restore-callee-save-registers)
   (emit `(lap:leave)
         ;; Don't use emit-gc-info, using a custom layout.
         `(:gc :no-frame :layout #*0 :multiple-values 0)
@@ -656,8 +681,11 @@
        for arg in stack-args
        for i from 0
        do
-         (emit `(lap:mov64 :r13 ,(effective-address arg))
-               `(lap:mov64 (:rsp ,(* i 8)) :r13))
+         (cond ((keywordp arg) ; physical register
+                (emit `(lap:mov64 (:rsp ,(* i 8)) ,arg)))
+               (t
+                (emit `(lap:mov64 :r13 ,(effective-address arg))
+                      `(lap:mov64 (:rsp ,(* i 8)) :r13))))
          (emit-gc-info :pushed-values (1+ i)))
     (typecase n-args
       ((eql 0)
@@ -688,6 +716,7 @@
 
 (defmethod emit-lap (backend-function (instruction ir:tail-call-instruction))
   (call-argument-setup (ir:call-arguments instruction))
+  (restore-callee-save-registers)
   (cond ((<= (length (ir:call-arguments instruction)) 5)
          (emit `(lap:leave)
                ;; Don't use emit-gc-info, using a custom layout.
@@ -703,6 +732,7 @@
 
 (defmethod emit-lap (backend-function (instruction ir:tail-funcall-instruction))
   (call-argument-setup (ir:call-arguments instruction))
+  (restore-callee-save-registers)
   (cond ((<= (length (ir:call-arguments instruction)) 5)
          (emit `(lap:leave)
                ;; Don't use emit-gc-info, using a custom layout.
