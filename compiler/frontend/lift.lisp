@@ -355,7 +355,8 @@
     (when list-tail
       (setf list-tail (unwrap-the list-tail)))
     ;; list-body must exactly be the required arguments and list-tail must be the rest argument.
-    (when (not (and (every 'eql (lambda-information-required-args form) list-body)
+    (when (not (and (eql (length (lambda-information-required-args form)) (length list-body))
+                    (every 'eql (lambda-information-required-args form) list-body)
                     (eql list-tail (lambda-information-rest-arg form))))
       (return-from lift-apply-body nil))
     ;; Replace with the inner lambda.
