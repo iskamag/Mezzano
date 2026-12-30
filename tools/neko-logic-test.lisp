@@ -1,0 +1,107 @@
+;;;; Host-side (SBCL) sanity checks for the Neko pet logic and WAV decoder.
+;;;; Run from the Mezzano source root:
+;;;;   sbcl --noinform --disable-debugger --load tools/neko-logic-test.lisp
+
+(load (merge-pathnames "gui/neko-logic.lisp" *default-pathname-defaults*))
+
+(in-package :mezzano.gui.neko.logic)
+
+(defun check (condition description)
+  (unless condition
+    (error "Check failed: ~A" description)))
+
+(defun test-sprite-sheet ()
+  (multiple-value-bind (col row) (sprite-sheet-cell :awake)
+    (check (and (= col 7) (= row 3)) "awake cell"))
+  (multiple-value-bind (col row) (sprite-sheet-cell :up1)
+    (check (and (= col 1) (= row 2)) "up1 cell"))
+  (multiple-value-bind (col row) (sprite-sheet-cell :sleep2)
+    (check (and (= col 2) (= row 1)) "sleep2 cell"))
+  (check (eq :right1 (movement-sprite :right 0)) "right frame 0")
+  (check (eq :right2 (movement-sprite :right 1)) "right frame 1"))
+
+(defun test-directions ()
+  (check (eq :right (direction-for-vector 10 0)) "east")
+  (check (eq :left (direction-for-vector -10 0)) "west")
+  (check (eq :down (direction-for-vector 0 10)) "south")
+  (check (eq :up (direction-for-vector 0 -10)) "north")
+  (check (eq :downright (direction-for-vector 10 10)) "south-east")
+  (check (eq :upleft (direction-for-vector -10 -10)) "north-west")
+  (check (eq :upright (direction-for-vector 10 -10)) "north-east")
+  (check (eq :downleft (direction-for-vector -10 10)) "south-west")
+  ;; 22.5 degree sector boundaries, not 30 degree ones.
+  (check (eq :right (direction-for-vector 100 20)) "20 degrees is east")
+  (check (eq :downright (direction-for-vector 100 60)) "31 degrees is south-east")
+  ;; Hysteresis keeps the previous facing near a sector edge.
+  (check (eq :right (direction-for-vector 100 45 :right)) "hysteresis keeps east")
+  (check (eq :downright (direction-for-vector 100 60 :right)) "leaves east sector"))
+
+(defun test-wav ()
+  (let* ((path (merge-pathnames "gui/neko/sleep.wav" *default-pathname-defaults*))
+         (bytes (with-open-file (stream path :element-type '(unsigned-byte 8))
+                  (let ((data (make-array (file-length stream)
+                                          :element-type '(unsigned-byte 8))))
+                    (read-sequence data stream)
+                    data))))
+    (multiple-value-bind (samples rate) (wav->stereo-floats bytes)
+      (check (= rate 22050) "wav sample rate")
+      (check (evenp (length samples)) "wav stereo frames")
+      (check (> (length samples) 1000) "wav sample count"))))
+
+(defun test-idle-timing ()
+  (let ((model (make-neko-model)))
+    (set-neko-model-position model 500 400)
+    (loop repeat 10 do (update-neko-model model 1/30 500 400))
+    (check (eq :sit (neko-model-state model)) "sit at start of idle")
+    (loop repeat 50 do (update-neko-model model 1/30 500 400))
+    (check (member (neko-model-state model) '(:scratch :wash)) "grooms after sit")
+    (loop repeat 55 do (update-neko-model model 1/30 500 400))
+    (check (eq :yawn (neko-model-state model)) "yawn after grooming")
+    (loop repeat 60 do (update-neko-model model 1/30 500 400))
+    (check (eq :sleep (neko-model-state model)) "sleep after yawn")
+    (loop repeat 600 do (update-neko-model model 1/30 500 400))
+    (check (eq :sleep (neko-model-state model)) "stays asleep until cursor moves")))
+
+(defun test-model ()
+  ;; Classic polite Neko: chase cursor past wake distance, stop with breathing room, sleep.
+  (let ((model (make-neko-model)))
+    (set-neko-model-position model 500 400)
+    (set-neko-model-active-window model t 200 100 400 300 :lisp-repl nil)
+    (loop repeat 10 do (update-neko-model model 1/30 500 400))
+    (check (eq :idle (neko-model-mode model)) "idle near cursor")
+    (loop repeat 240 do (update-neko-model model 1/30 500 400))
+    (check (eq :sleep (neko-model-state model)) "idle sequence reaches sleep")
+    (check (not (neko-model-perched-p model)) "not perched on non-game window")
+    ;; Small cursor nudge inside wake-distance keeps Neko peacefully asleep.
+    (loop repeat 15 do (update-neko-model model 1/30 540 400))
+    (check (eq :sleep (neko-model-state model)) "ignores tiny cursor jiggles")
+    ;; Far cursor move wakes Neko into alert -> chase.
+    (loop repeat 30 do (update-neko-model model 1/30 900 700))
+    (check (eq :chase (neko-model-mode model)) "chases moved cursor")
+    (check (> (neko-model-x model) 500.0d0) "moves toward cursor"))
+  ;; Game windows trigger Neko's cozy top-edge sleeping perch.
+  (let ((model (make-neko-model)))
+    (set-neko-model-position model 700 600)
+    (set-neko-model-active-window model t 200 150 640 480 :quake t)
+    (loop repeat 240 do (update-neko-model model 0.1d0 500 400))
+    (check (neko-model-perched-p model) "perched on active game window")
+    (check (eq :perch (neko-model-mode model)) "mode is :perch")
+    (check (eq :sleep (neko-model-state model)) "curled up sleeping atop game window")
+    (check (< (neko-model-y model) 150.0d0) "resting above game window top edge")))
+
+(defun test-sprite-size ()
+  (let ((model (make-neko-model)))
+    (check (= 32 (neko-model-sprite-size model)) "default sprite size")
+    (set-neko-model-sprite-size model 48)
+    (set-neko-model-position model 0 0)
+    (check (= 24 (neko-model-x model)) "clamp uses scaled sprite half")
+    (set-neko-model-position model 2000 2000)
+    (check (= (- 1024 24) (neko-model-x model)) "clamp uses scaled sprite half at far edge")))
+
+(test-sprite-sheet)
+(test-directions)
+(test-wav)
+(test-idle-timing)
+(test-model)
+(test-sprite-size)
+(format t "All Neko logic tests passed.~%")

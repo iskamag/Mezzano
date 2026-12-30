@@ -108,7 +108,10 @@
                    font:*default-monospace-font*
                    font:*default-monospace-font-size*))
             (mbox (sync:make-mailbox :capacity 50)))
-        (comp:with-window (window mbox 640 700)
+        (comp:with-window (window mbox
+                                    (mezzano.gui.scale:scale-px 640)
+                                    (mezzano.gui.scale:scale-px 700)
+                                    :kind :spy)
           (let* ((framebuffer (comp:window-buffer window))
                  (frame (make-instance 'widgets:frame
                                        :framebuffer framebuffer

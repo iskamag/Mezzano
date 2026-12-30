@@ -419,7 +419,10 @@
   (with-simple-restart (abort "Close memory monitor")
     (catch 'quit
       (let ((fifo (mezzano.supervisor:make-fifo 50)))
-        (mezzano.gui.compositor:with-window (window fifo (or open-width 500) (or open-height 500))
+        (mezzano.gui.compositor:with-window (window fifo
+                                                       (mezzano.gui.scale:scale-px (or open-width 500))
+                                                       (mezzano.gui.scale:scale-px (or open-height 500))
+                                                       :kind :memory-monitor)
           (let* ((frame (make-instance 'mezzano.gui.widgets:frame
                                        :framebuffer (mezzano.gui.compositor:window-buffer window)
                                        :title "Memory monitor"

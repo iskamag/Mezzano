@@ -60,7 +60,7 @@
                     font:*default-monospace-font*
                     font:*default-monospace-font-size*))
              (mbox (sync:make-mailbox :capacity 50)))
-          (comp:with-window (window mbox 0 0)
+          (comp:with-window (window mbox 0 0 :kind :settings)
             (let* ((frame (make-instance 'widgets:frame
                                          :title "Settings"
                                          :close-button-p t

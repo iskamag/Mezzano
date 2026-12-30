@@ -113,8 +113,8 @@
 (defmethod dispatch-event (app (event mezzano.gui.compositor:resize-request-event))
   (let ((old-width (mezzano.gui.compositor:width (window app)))
         (old-height (mezzano.gui.compositor:height (window app)))
-        (new-width (max 100 (mezzano.gui.compositor:width event)))
-        (new-height (max 100 (mezzano.gui.compositor:height event))))
+        (new-width (max (mezzano.gui.scale:scale-px 100) (mezzano.gui.compositor:width event)))
+        (new-height (max (mezzano.gui.scale:scale-px 100) (mezzano.gui.compositor:height event))))
     (when (or (not (eql old-width new-width))
               (not (eql old-height new-height)))
       (let ((new-framebuffer (mezzano.gui:make-surface
@@ -263,7 +263,7 @@
                  mezzano.gui.font:*default-monospace-font*
                  mezzano.gui.font:*default-monospace-font-size*))
           (fifo (mezzano.supervisor:make-fifo 50)))
-      (mezzano.gui.compositor:with-window (window fifo (or width 640) (or height 480))
+      (mezzano.gui.compositor:with-window (window fifo (or width 640) (or height 480) :kind :filer)
         (let* ((framebuffer (mezzano.gui.compositor:window-buffer window))
                (frame (make-instance 'mezzano.gui.widgets:frame
                                      :framebuffer framebuffer
