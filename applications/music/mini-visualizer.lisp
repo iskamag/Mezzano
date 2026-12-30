@@ -1,0 +1,390 @@
+(in-package #:mezzano.gui.music-player)
+
+;;; Drawing: State 3 — 100% Full-Bleed projectM Visualizer Mode
+
+(defun draw-full-visualizer (ui surface w h)
+  (let* ((fonts (ui-fonts ui))
+         (pal (active-or-playing-palette ui))
+         (argb (book-palette-accent-rgb pal))
+         (p-item (or (playing-item ui)
+                     (let ((bk (current-book ui)))
+                       (and bk (plusp (length (book-items bk)))
+                            (aref (book-items bk)
+                                  (clamp (book-focused-idx bk) 0 (1- (length (book-items bk)))))))))
+         (playing-p (eq (music:playback-state) :playing)))
+    ;; Full edge-to-edge canvas (NO bookcase, NO spines, NO radial ring!)
+    (cond
+      ((vis:active-p)
+       (fill-rect surface 0 0 w h *c-black*)
+       (vis:blit-scaled surface 0 0 w h))
+      ((vis:starting-p)
+       (fill-vgrad surface 0 0 w h 8 14 12 4 6 6)
+       (let* ((cx (truncate w 2))
+              (cy (truncate h 2))
+              (pulse-r (+ (px 12) (round (* (px 5) (abs (sin (* (ui-anim-t ui) 3.2f0))))))))
+         (fill-diamond surface cx (- cy (px 28)) (+ pulse-r (px 5))
+                       (first argb) (second argb) (third argb) 65)
+         (fill-diamond surface cx (- cy (px 28)) pulse-r 245 196 76 235)
+         (draw-text surface cx (+ cy (px 4))
+                    "STARTING PROJECTM VISUALIZER..."
+                    (fonts-mono-bold fonts) *c-gold-bright* :align :center)
+         (draw-text surface cx (+ cy (px 26))
+                    "Compiling shaders & loading .milk presets  ·  Press V to return"
+                    (fonts-small fonts) *c-white-mute* :align :center)))
+      (t
+       ;; Clean bare-metal / unavailable VirGL notice (never crashes!)
+       (fill-vgrad surface 0 0 w h 16 8 10 6 9 8)
+       (let* ((cx (truncate w 2))
+              (cy (truncate h 2))
+              (reason (or (vis:error-message)
+                          "VirGL 3D GPU or projectm-sys is unavailable on this display."))
+              (bw (px 164)) (bh (px 28))
+              (bx (- cx (truncate bw 2)))
+              (by (+ cy (px 32)))
+              (hov (and (eql (ui-hover-kind ui) :vis-btn) (eql (ui-hover-data ui) :exit))))
+         (fill-diamond surface cx (- cy (px 40)) (px 10) 255 41 69 210)
+         (draw-text surface cx (- cy (px 18))
+                    "PROJECTM VISUALIZER UNAVAILABLE"
+                    (fonts-mono-bold fonts) *c-gold-bright* :align :center)
+         (draw-text surface cx (+ cy (px 4))
+                    (fit-text reason (fonts-body fonts) (max (px 160) (- w (px 48))))
+                    (fonts-body fonts) *c-white-soft* :align :center)
+         (fill-rect surface bx by bw bh (if hov *c-btn-active* *c-btn-bg*))
+         (stroke-rect surface bx by bw bh *c-gold* 1)
+         (draw-text-centered surface bx by bw bh "RETURN TO BOOKCASE"
+                             (fonts-small-bold fonts) *c-gold-bright*)
+         (push-hit ui :vis-btn :exit bx by bw bh))))
+    ;; Translucent bottom overlay (hide/show with H)
+    (when (ui-vis-hud-visible ui)
+      (let* ((hud-h (px 38))
+             (by (- h hud-h)))
+        (multiple-value-bind (frac total-sec pos-sec has-voice) (playback-fraction ui)
+          (declare (ignore total-sec pos-sec has-voice))
+          (fill-rect surface 0 by w hud-h *c-vis-hud*)
+          ;; Progress hairline along top of bottom overlay (interactive scrub!)
+          (fill-rect surface 0 by w (px 2) (make-colour-octets 255 255 255 42))
+          (when (plusp frac)
+            (fill-rect surface 0 by (max 1 (round (* w frac))) (px 2)
+                       (book-palette-accent-col pal)))
+          (push-hit ui :vis-seek nil 0 (- by (px 6)) w (px 14))
+          ;; Left: Play/Pause diamond + Track number & Title
+          (let* ((dx (px 20))
+                 (dy (+ by (truncate hud-h 2)))
+                 (dr (px 9)))
+            (fill-diamond surface dx dy dr (first argb) (second argb) (third argb)
+                          (if playing-p 245 120))
+            (let ((gcol (if (and playing-p (light-accent-p pal)) *c-obsidian* *c-white*)))
+              (if playing-p
+                  (draw-pause-glyph surface dx dy (px 4) gcol)
+                  (draw-play-glyph surface dx dy (px 4) gcol)))
+            (push-hit ui :play nil (- dx dr (px 6)) by (* 2 (+ dr (px 6))) hud-h))
+          ;; Right: Preset switcher [◂] Preset Name [▸] [R] [EXIT]
+          (let* ((btn-h (px 22))
+                 (btn-y (+ by (truncate (- hud-h btn-h) 2)))
+                 (gap (px 5))
+                 (exit-w (px 42))
+                 (rnd-w (px 36))
+                 (arr-w (px 22))
+                 (rx (- w (px 10))))
+            (flet ((hud-btn (id bx bw lbl)
+                     (let ((hov (and (eql (ui-hover-kind ui) :vis-btn)
+                                     (eql (ui-hover-data ui) id))))
+                       (fill-rect surface bx btn-y bw btn-h (if hov *c-vis-pill-hi* *c-vis-pill*))
+                       (stroke-rect surface bx btn-y bw btn-h
+                                    (if hov *c-gold* *c-border-soft*) 1)
+                       (draw-text-centered surface bx btn-y bw btn-h lbl
+                                           (fonts-mono-bold fonts)
+                                           (if hov *c-gold-bright* *c-white*))
+                       (push-hit ui :vis-btn id bx btn-y bw btn-h))))
+              (decf rx exit-w)
+              (hud-btn :exit rx exit-w "BOOK")
+              (decf rx (+ gap rnd-w))
+              (hud-btn :rand rx rnd-w "RND")
+              (decf rx (+ gap arr-w))
+              (hud-btn :next rx arr-w "▸")
+              (let* ((raw-preset (or (ui-vis-preset-name ui)
+                                     (if (vis:active-p) "Default Preset" "No Preset")))
+                     (preset-max (max (px 80) (min (px 240) (truncate w 3))))
+                     (preset-lbl (fit-text raw-preset (fonts-mono fonts) preset-max))
+                     (pw (+ (font:string-display-width preset-lbl (fonts-mono fonts)) (px 12))))
+                (decf rx (+ gap pw))
+                (draw-text surface (+ rx (truncate pw 2))
+                           (+ by (truncate (- hud-h (font:line-height (fonts-mono fonts))) 2))
+                           preset-lbl (fonts-mono fonts) *c-gold-bright* :align :center)
+                (decf rx (+ gap arr-w))
+                (hud-btn :prev rx arr-w "◂")
+                ;; Left track title fits cleanly in remaining space
+                (let* ((tx (px 38))
+                       (t-avail (max (px 40) (- rx tx (px 12))))
+                       (rst (and (music:radio-active-p) radio:*active-station*))
+                       (t-lbl (cond
+                                (rst (format nil "~A  ·  ~A"
+                                             (radio:radio-station-name rst)
+                                             (radio:radio-station-icy rst)))
+                                (p-item (format nil "~A  ~A"
+                                                (book-item-num-str p-item)
+                                                (book-item-display-title p-item)))
+                                (t "No track playing"))))
+                  (draw-text surface tx
+                             (+ by (truncate (- hud-h (font:line-height (fonts-body-bold fonts))) 2))
+                             (fit-text t-lbl (fonts-body-bold fonts) t-avail)
+                             (fonts-body-bold fonts) *c-white*))))))))))
+
+;;; Drawing: State 4 — Compact Pocket Cathedral Widget Mode (MINI)
+
+(defun draw-mini-widget (ui surface w h)
+  "Modern chrome-free Pocket Widget Mode (MINI) — adapts seamlessly between Astrolabe Radio
+Observatory style and Jewel Cathedral Local Album style with borderless micro-glyph controls."
+  (let* ((fonts (ui-fonts ui))
+         (radio-view-p (or (ui-radio-mode ui) (music:radio-active-p)))
+         (rst (when radio-view-p
+                (or radio:*active-station*
+                    (and (plusp (length radio:*radio-stations*))
+                         (aref radio:*radio-stations* 0)))))
+         (bk (unless rst (or (playing-book ui) (current-book ui))))
+         (pal (if bk (book-palette bk) (palette-for-index 0)))
+         (dark-txt (if rst nil (book-palette-dark-txt pal)))
+         (fg (if dark-txt *c-ivory-ink* *c-white*))
+         (fg-mute (if dark-txt *c-ivory-mute* *c-white-mute*))
+         (bg-top (if rst (radio:radio-station-bg0 rst) (book-palette-bg-top-rgb pal)))
+         (bg-bot (if rst (radio:radio-station-bg1 rst) (book-palette-bg-bot-rgb pal)))
+         (argb (if rst (radio:radio-station-tint rst) (book-palette-accent-rgb pal)))
+         (ergb (if rst '(224 234 250) (book-palette-edge-rgb pal)))
+         (accent-col (make-colour-octets (first argb) (second argb) (third argb) 255))
+         (p-item (unless rst
+                   (or (playing-item ui)
+                       (and bk (plusp (length (book-items bk)))
+                            (aref (book-items bk)
+                                  (clamp (book-focused-idx bk) 0 (1- (length (book-items bk)))))))))
+         (playing-p (eq (music:playback-state) :playing))
+         (pulse (clamp (ui-pulse ui) 0.0f0 1.0f0)))
+    ;; 1. Backdrop gradient + faded blurred artwork wash (Observatory Sky for Radio, Cathedral for Local)
+    (fill-vgrad surface 0 0 w h
+                (first bg-top) (second bg-top) (third bg-top)
+                (first bg-bot) (second bg-bot) (third bg-bot))
+    (cond
+      (rst
+       (let ((blurred (ensure-station-blurred-art ui rst)))
+         (when blurred
+           (blit-surface-cover-bilinear-tinted blurred surface 0 0 w h 52)
+           (blend-vgrad-3 surface 0 0 w h
+                          (first bg-top) (second bg-top) (third bg-top)
+                          125 85 0.5f0 140)))
+       ;; Soft Moonstone Silver hairline top & bottom
+       (fill-rect surface 0 0 w 1 (make-colour-octets 214 226 248 68))
+       (fill-rect surface 0 (1- h) w 1 (make-colour-octets 214 226 248 56)))
+      (t
+       (let ((blurred (and bk (book-blurred-cover-surface ui bk))))
+         (when blurred
+           (blit-surface-cover-bilinear-tinted
+            blurred surface 0 0 w h (if dark-txt 62 110))
+           (if dark-txt
+               (blend-vgrad-3 surface 0 0 w h 244 242 232 100 68 0.5f0 110)
+               (blend-vgrad-3 surface 0 0 w h
+                              (first bg-top) (second bg-top) (third bg-top)
+                              115 78 0.5f0 130))))
+       (fill-rect surface 0 0 w 1 *c-gold-seam*)
+       (fill-rect surface 0 (1- h) w 1 *c-gold-seam*)))
+    ;; 2. Left 84x84 Square Artwork / Astrolabe Observatory Lens Tile
+    (let* ((pad (px 10))
+           (cov-sz (max (px 48) (min (px 84) (- h (* 2 pad)))))
+           (cov-x pad)
+           (cov-y (truncate (- h cov-sz) 2)))
+      (cond
+        (rst
+         (let* ((lcx (+ cov-x (truncate cov-sz 2)))
+                (lcy (+ cov-y (truncate cov-sz 2)))
+                (tr (first argb)) (tg (second argb)) (tb (third argb))
+                (hov-p (eql (ui-hover-kind ui) :play)))
+           ;; Nocturnal glass Observatory tile with concentric orbital rings & station code
+           (fill-rect surface cov-x cov-y cov-sz cov-sz (make-colour-octets 6 10 20 185))
+           (fill-circle surface lcx lcy (* (float cov-sz 0.0f0) 0.44f0)
+                        tr tg tb (if playing-p (+ 34 (round (* pulse 42.0f0))) 22))
+           (stroke-circle surface lcx lcy (* (float cov-sz 0.0f0) 0.40f0)
+                          tr tg tb (if playing-p 170 95) 1.25f0)
+           (stroke-circle surface lcx lcy (* (float cov-sz 0.0f0) 0.27f0)
+                          224 234 250 (if hov-p 145 76) 1.0f0)
+           (draw-text-centered surface cov-x (- cov-y (px 2)) cov-sz cov-sz
+                               (radio:radio-station-code rst) (fonts-title-xl fonts)
+                               (if hov-p *c-white* (make-colour-octets 238 245 255 245)))
+           ;; Small pulsing live dot at bottom of lens tile
+           (let ((dr (if playing-p 255 170)))
+             (fill-circle surface lcx (+ cov-y cov-sz (- (px 11))) 3.0f0
+                          (if playing-p tr 185) (if playing-p tg 198) (if playing-p tb 220) dr))
+           (stroke-rect surface cov-x cov-y cov-sz cov-sz
+                        (if hov-p (make-colour-octets tr tg tb 210)
+                            (make-colour-octets 214 226 248 92))
+                        1)
+           (push-hit ui :play nil cov-x cov-y cov-sz cov-sz)))
+        (bk
+         (draw-cover-art-tile ui surface bk cov-x cov-y cov-sz cov-sz)
+         (stroke-rect surface cov-x cov-y cov-sz cov-sz *c-gold-rib* 1)
+         (push-hit ui :play nil cov-x cov-y cov-sz cov-sz)))
+      ;; 3. Center Content Column (Zero Legacy Boxed Buttons!)
+      (let* ((cx (+ cov-x cov-sz (px 12)))
+             (right-edge (- w (px 24)))
+             (cw (max (px 100) (- right-edge cx))))
+        ;; Top row: Station / Album header + sleek borderless micro-glyphs (expanding-box FULL + bold V [+ album chevrons for local])
+        (let* ((gy (px 10))
+               (box-sz (px 12))
+               (in-sz (px 6))
+               (rx right-edge)
+               (hov-f (and (eql (ui-hover-kind ui) :mini-btn) (eql (ui-hover-data ui) :full)))
+               (hov-v (and (eql (ui-hover-kind ui) :mini-btn) (eql (ui-hover-data ui) :vis)))
+               (glyph-base (if dark-txt (make-colour-octets 13 46 34 155)
+                               (make-colour-octets 235 242 255 150)))
+               (f-col (cond (hov-f (if dark-txt *c-ivory-ink* *c-white*))
+                            (rst (make-colour-octets 224 234 250 185))
+                            (t glyph-base)))
+               (v-col (cond ((ui-vis-mode ui) *c-gold-bright*)
+                            (hov-v (if dark-txt *c-ivory-ink* *c-white*))
+                            (t glyph-base))))
+          ;; Expanding-box icon (:full -> restore full window; inverse of shrinking-box MINI glyph!)
+          (decf rx box-sz)
+          (stroke-rect surface rx gy box-sz box-sz f-col 1)
+          (fill-rect surface (+ rx 1) (+ gy 1) in-sz in-sz f-col)
+          (let ((lr (if dark-txt 13 235))
+                (lg (if dark-txt 46 242))
+                (lb (if dark-txt 34 255))
+                (la (if hov-f 250 165)))
+            (draw-line-aa surface (+ rx (px 7)) (+ gy (px 7))
+                          (+ rx (- box-sz (px 2))) (+ gy (- box-sz (px 2)))
+                          lr lg lb la 1.15f0))
+          (push-hit ui :mini-btn :full (- rx (px 4)) (- gy (px 4)) (+ box-sz (px 8)) (+ box-sz (px 8)))
+          ;; Crisp bold V (:vis -> visualizer toggle)
+          (decf rx (px 20))
+          (draw-text surface rx (- gy (px 1)) "V" (fonts-mono-bold fonts) v-col)
+          (push-hit ui :mini-btn :vis (- rx (px 4)) (- gy (px 4)) (px 16) (+ box-sz (px 8)))
+          ;; Local mode only: subtle borderless album-cycle chevrons ‹ › (Radio uses bottom ◂ ▸ directly!)
+          (unless rst
+            (let ((hov-an (and (eql (ui-hover-kind ui) :mini-btn) (eql (ui-hover-data ui) :alb-next)))
+                  (hov-ap (and (eql (ui-hover-kind ui) :mini-btn) (eql (ui-hover-data ui) :alb-prev))))
+              (decf rx (px 16))
+              (draw-text surface rx (- gy (px 1)) "›" (fonts-mono-bold fonts)
+                         (if hov-an (if dark-txt *c-ivory-ink* *c-white*) glyph-base))
+              (push-hit ui :mini-btn :alb-next (- rx (px 3)) (- gy (px 4)) (px 14) (+ box-sz (px 8)))
+              (decf rx (px 14))
+              (draw-text surface rx (- gy (px 1)) "‹" (fonts-mono-bold fonts)
+                         (if hov-ap (if dark-txt *c-ivory-ink* *c-white*) glyph-base))
+              (push-hit ui :mini-btn :alb-prev (- rx (px 3)) (- gy (px 4)) (px 14) (+ box-sz (px 8)))))
+          ;; Left meta header
+          (let* ((meta (cond
+                         (rst
+                          (if (and (radio:radio-station-genre rst)
+                                   (plusp (length (radio:radio-station-genre rst))))
+                              (format nil "~A  ·  ~A"
+                                      (string-upcase (radio:radio-station-name rst))
+                                      (string-upcase (radio:radio-station-genre rst)))
+                              (format nil "ASTROLABE  ·  ~A"
+                                      (string-upcase (radio:radio-station-name rst)))))
+                         (bk (format nil "~A · ~A" (book-artist bk) (book-name bk)))
+                         (t "CATHEDRAL BOOKCASE")))
+                 (m-avail (max (px 30) (- rx cx (px 8)))))
+            (draw-text surface cx gy
+                       (fit-text meta (fonts-mono-bold fonts) m-avail)
+                       (fonts-mono-bold fonts) accent-col)))
+        ;; Middle row: Track Title (with subtle favorite replay underscore in Radio!) + LIVE/Timecode
+        (multiple-value-bind (frac total-sec pos-sec has-voice) (playback-fraction ui)
+          (declare (ignore has-voice))
+          (let* ((mid-y (px 36))
+                 (status-str (cond
+                               ((not rst) (format nil "~A / ~A" (clock-text pos-sec) (clock-text total-sec)))
+                               ((eq radio:*radio-status* :connecting) "TUNING")
+                               ((eq radio:*radio-status* :buffering) "BUFFER")
+                               ((eq radio:*radio-status* :reconnecting) "RECONN")
+                               ((eq radio:*radio-status* :error) "OFFLINE")
+                               (playing-p "● LIVE")
+                               ((eq (music:playback-state) :paused) "PAUSED")
+                               (t "READY")))
+                 (status-col (cond
+                               ((not rst) fg-mute)
+                               ((eq radio:*radio-status* :error) *c-error*)
+                               ((member radio:*radio-status* '(:connecting :buffering :reconnecting))
+                                *c-gold-bright*)
+                               (playing-p accent-col)
+                               (t (make-colour-octets 186 200 226 175))))
+                 (tc-w (font:string-display-width status-str (fonts-mono-bold fonts)))
+                 (title-avail (max (px 40) (- cw tc-w (px 10))))
+                 (raw-title (cond
+                              (rst (radio:radio-station-icy rst))
+                              (p-item (book-item-display-title p-item))
+                              (t "No tracks loaded")))
+                 (fitted-title (fit-text raw-title (fonts-body-bold fonts) title-avail)))
+            (draw-text surface cx mid-y fitted-title (fonts-body-bold fonts) fg)
+            ;; Subtle favorite replay underscore in Radio Mini
+            (when (and rst (radio:track-favorited-p raw-title))
+              (let ((tw (min title-avail (font:string-display-width fitted-title (fonts-body-bold fonts)))))
+                (fill-rect surface cx (+ mid-y (px 15)) tw 1
+                           (make-colour-octets (first argb) (second argb) (third argb) 115))))
+            (draw-text-direct-clipped surface right-edge (+ mid-y (px 1)) status-str
+                                      (fonts-mono-bold fonts) status-col
+                                      cx mid-y cw (px 22) :align :right)
+            ;; Bottom row: Borderless ◂ · Play/Pause Diamond · ▸ + Live Signal Strip (Radio) OR Scrub Hairline (Local)
+            (let* ((ctrl-y (- h (px 22)))
+                   (prev-x cx)
+                   (play-cx (+ cx (px 32)))
+                   (next-x (+ cx (px 50)))
+                   (dr (px 10))
+                   (hov-pr (and (eql (ui-hover-kind ui) :mini-btn) (eql (ui-hover-data ui) :prev)))
+                   (hov-nx (and (eql (ui-hover-kind ui) :mini-btn) (eql (ui-hover-data ui) :next)))
+                   (hov-pl (eql (ui-hover-kind ui) :play))
+                   (gcol (if (and playing-p (or rst (light-accent-p pal))) *c-obsidian*
+                             (if (and (not playing-p) dark-txt) *c-ivory-ink* *c-white*))))
+              ;; Prev (Local track OR Radio station!)
+              (draw-text-centered surface prev-x (- ctrl-y (px 10)) (px 18) (px 20)
+                                  "◂" (fonts-mono-bold fonts)
+                                  (if hov-pr (if dark-txt *c-ivory-ink* *c-white*) fg-mute))
+              (push-hit ui :mini-btn :prev prev-x (- ctrl-y (px 10)) (px 18) (px 20))
+              ;; Play/Pause Diamond
+              (fill-diamond surface play-cx ctrl-y dr (first argb) (second argb) (third argb)
+                            (cond (playing-p 255) (hov-pl 215) (t 150)))
+              (if playing-p
+                  (draw-pause-glyph surface play-cx ctrl-y (px 4) gcol)
+                  (draw-play-glyph surface play-cx ctrl-y (px 4) gcol))
+              (push-hit ui :play nil (- play-cx dr (px 4)) (- ctrl-y dr (px 4))
+                        (* 2 (+ dr (px 4))) (* 2 (+ dr (px 4))))
+              ;; Next (Local track OR Radio station!)
+              (draw-text-centered surface next-x (- ctrl-y (px 10)) (px 18) (px 20)
+                                  "▸" (fonts-mono-bold fonts)
+                                  (if hov-nx (if dark-txt *c-ivory-ink* *c-white*) fg-mute))
+              (push-hit ui :mini-btn :next next-x (- ctrl-y (px 10)) (px 18) (px 20))
+              ;; Right strip: Live telemetry line in Radio (NO broken scrub bar!), interactive scrub hairline in Local
+              (let* ((sx (+ next-x (px 24)))
+                     (sw (max (px 40) (- right-edge sx))))
+                (cond
+                  (rst
+                   (let* ((br (radio:radio-station-bitrate rst))
+                          (lis (radio:radio-station-listeners rst))
+                          (info (cond
+                                  ((and (plusp lis) (plusp br))
+                                   (format nil "~Dk · ~:D listening" br lis))
+                                  ((plusp br) (format nil "~Dk MP3" br))
+                                  (t "ICECAST LIVE")))
+                          (iw (font:string-display-width info (fonts-small fonts)))
+                          (bar-w (max (px 18) (- sw iw (px 10))))
+                          (bar-y (- ctrl-y 1)))
+                     ;; Subtle reactive live signal ribbon
+                     (fill-rect surface sx bar-y bar-w 2
+                                (make-colour-octets 214 226 248 36))
+                     (when playing-p
+                       (let ((lit (max 4 (min bar-w (round (* bar-w (+ 0.22f0 (* pulse 0.78f0))))))))
+                         (fill-rect surface sx bar-y lit 2
+                                    (make-colour-octets (first argb) (second argb) (third argb) 195))))
+                     (draw-text-direct-clipped surface right-edge (- ctrl-y (px 6)) info
+                                               (fonts-small fonts) (make-colour-octets 188 202 228 165)
+                                               sx (- ctrl-y (px 10)) sw (px 20) :align :right)))
+                  (t
+                   (let* ((sy (- ctrl-y (px 2)))
+                          (sh (px 3)))
+                     (fill-rect surface sx sy sw sh
+                                (if dark-txt (make-colour-octets 13 46 34 44)
+                                    (make-colour-octets 255 255 255 44)))
+                     (when (plusp frac)
+                       (fill-rect surface sx sy (max 1 (round (* sw frac))) sh accent-col))
+                     (push-hit ui :mini-seek nil sx (- sy (px 10)) sw (+ sh (px 20))))))))))))
+    ;; 4. Far right mini vertical mullion seismograph (calibrated bottom->top, ZERO white dots!)
+    (draw-seismograph surface (- w (px 4)) (px 10) (- h (px 10))
+                      (ui-levels ui) (ui-pulse ui)
+                      playing-p dark-txt
+                      argb ergb
+                      :bars 18 :max-amp (px 16) :bar-h 2)))
