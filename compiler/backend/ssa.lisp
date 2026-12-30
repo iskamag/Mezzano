@@ -19,31 +19,42 @@
   "Check that all virtual-register uses are dominated by their definitions.
 This only works on functions in SSA form."
   (let ((dom (mezzano.compiler.backend.dominance:compute-dominance backend-function))
-        (stack (make-array 100 :fill-pointer 0 :adjustable t)))
-    (vector-push-extend '() stack)
+        (defined (make-hash-table :test 'eq))
+        (stack (make-array 128 :fill-pointer 0 :adjustable t)))
+    (vector-push-extend :enter stack)
     (vector-push-extend (first-instruction backend-function) stack)
     (loop
        (when (eql (length stack) 0)
          (return))
-       (let ((bb (vector-pop stack))
-             (def-stack (vector-pop stack)))
-         (do ((inst bb (next-instruction backend-function inst)))
-             ((null inst))
-           (dolist (input (instruction-inputs inst))
-             (when (typep input 'virtual-register)
-               (assert (member input def-stack) (inst def-stack)
-                       "Instruction ~S uses ~S before definition."
-                       inst input)))
-           (dolist (output (instruction-outputs inst))
-             (when (typep output 'virtual-register)
-               (push output def-stack)))
-           (when (typep inst 'terminator-instruction)
-             (when (typep inst 'jump-instruction)
-               (check-jump-phis inst))
-             (return)))
-         (dolist (child (mezzano.compiler.backend.dominance:dominator-tree-children dom bb))
-           (vector-push-extend def-stack stack)
-           (vector-push-extend child stack))))))
+       (let ((item (vector-pop stack))
+             (tag (vector-pop stack)))
+         (ecase tag
+           (:exit
+            (dolist (v item)
+              (remhash v defined)))
+           (:enter
+            (let ((bb-defs '()))
+              (do ((inst item (next-instruction backend-function inst)))
+                  ((null inst))
+                (dolist (input (instruction-inputs inst))
+                  (when (typep input 'virtual-register)
+                    (assert (gethash input defined) (inst)
+                            "Instruction ~S uses ~S before definition."
+                            inst input)))
+                (dolist (output (instruction-outputs inst))
+                  (when (typep output 'virtual-register)
+                    (unless (gethash output defined)
+                      (setf (gethash output defined) t)
+                      (push output bb-defs))))
+                (when (typep inst 'terminator-instruction)
+                  (when (typep inst 'jump-instruction)
+                    (check-jump-phis inst))
+                  (return)))
+              (vector-push-extend :exit stack)
+              (vector-push-extend bb-defs stack)
+              (dolist (child (mezzano.compiler.backend.dominance:dominator-tree-children dom item))
+                (vector-push-extend :enter stack)
+                (vector-push-extend child stack)))))))))
 
 (defun check-ssa (backend-function)
   "Verify that BACKEND-FUNCTION is in SSA form.
@@ -213,6 +224,8 @@ Phi input kinds must be consistent with phi kind."
   ;; Walk the dominator tree iteratively to rename all converted locals together.
   (let ((uses (build-use/def-maps backend-function))
         (current-values (make-hash-table :test 'eq :size (max 8 (* n-converted 2))))
+        (replacements (make-hash-table :test 'eq))
+        (touched-instructions (make-hash-table :test 'eq))
         (remove-me '())
         (stack (list (first-instruction backend-function))))
     (flet ((rename-block (bb)
@@ -223,10 +236,11 @@ Phi input kinds must be consistent with phi kind."
                    (bind-local-instruction
                     (when (gethash inst converted-set)
                       (when debugp
-                        (insert-after backend-function inst
-                                      (make-instance 'debug-bind-variable-instruction
-                                                     :variable (bind-local-ast inst)
-                                                     :value (bind-local-value inst))))
+                        (let ((dbg (make-instance 'debug-bind-variable-instruction
+                                                  :variable (bind-local-ast inst)
+                                                  :value (bind-local-value inst))))
+                          (insert-after backend-function inst dbg)
+                          (setf (gethash dbg touched-instructions) t)))
                       (push (cons inst (gethash inst current-values)) saved)
                       (setf (gethash inst current-values) (bind-local-value inst))
                       (push inst remove-me)))
@@ -237,21 +251,19 @@ Phi input kinds must be consistent with phi kind."
                               (load-value (load-local-destination inst)))
                           (assert new-value (local inst)
                                   "Missing SSA value for ~S at ~S" local inst)
+                          (setf (gethash load-value replacements) new-value)
                           (dolist (u (gethash load-value uses))
-                            (replace-all-registers u
-                                                   (lambda (reg)
-                                                     (cond ((eql reg load-value)
-                                                            new-value)
-                                                           (t reg)))))
+                            (setf (gethash u touched-instructions) t))
                           (push inst remove-me)))))
                    (store-local-instruction
                     (let ((local (store-local-local inst)))
                       (when (gethash local converted-set)
                         (when debugp
-                          (insert-after backend-function inst
-                                        (make-instance 'debug-update-variable-instruction
-                                                       :variable (bind-local-ast local)
-                                                       :value (store-local-value inst))))
+                          (let ((dbg (make-instance 'debug-update-variable-instruction
+                                                    :variable (bind-local-ast local)
+                                                    :value (store-local-value inst))))
+                            (insert-after backend-function inst dbg)
+                            (setf (gethash dbg touched-instructions) t)))
                         (push (cons local (gethash local current-values)) saved)
                         (setf (gethash local current-values) (store-local-value inst))
                         (push inst remove-me))))
@@ -281,6 +293,17 @@ Phi input kinds must be consistent with phi kind."
                             (remhash (car entry) current-values))))
                      (t
                       (rename-block item)))))
+    ;; Rewrite each affected instruction once. Jump instructions carry one
+    ;; value per phi, so replacing uses separately for every load is O(N^2).
+    (flet ((resolve (reg)
+             (loop for next = (gethash reg replacements)
+                   while next
+                   do (setf reg next))
+             reg))
+      (maphash (lambda (inst value)
+                 (declare (ignore value))
+                 (replace-all-registers inst #'resolve))
+               touched-instructions))
     (dolist (inst remove-me)
       (remove-instruction backend-function inst))))
 
@@ -351,44 +374,70 @@ Phi input kinds must be consistent with phi kind."
         (ssa-convert-locals backend-function full-transforms debugp)))))
 
 (defun remove-unused-phis (backend-function)
-  (multiple-value-bind (uses defs)
-      (build-use/def-maps backend-function)
-    (declare (ignore defs))
-    (multiple-value-bind (basic-blocks bb-preds bb-succs)
-        (build-cfg backend-function)
-      (declare (ignore basic-blocks bb-succs))
-      (let ((n-removed 0))
+  (multiple-value-bind (basic-blocks bb-preds bb-succs)
+      (build-cfg backend-function)
+    (declare (ignore basic-blocks bb-succs))
+    (let ((n-removed 0)
+          (use-count (make-hash-table :test 'eq))
+          (labels-list '())
+          (terminators (make-hash-table :test 'eq)))
+      ;; Count operand occurrences exactly; repeated values in a jump's phi
+      ;; vector must each count toward liveness of the defining phi.
+      (do-instructions (inst backend-function)
+        (dolist (input (instruction-inputs inst))
+          (when (typep input 'virtual-register)
+            (incf (gethash input use-count 0)))))
+        ;; Collect labels and map each basic block to its terminator once.
         (do-instructions (inst backend-function)
           (when (typep inst 'label)
-            ;; Loop until there are no more unused phis to be removed.
-            (let ((did-something nil))
+            (push inst labels-list))
+          (when (typep inst 'terminator-instruction)
+            (let ((bb inst))
               (loop
-                 (loop
-                    for index from 0
-                    for phi in (label-phis inst)
-                    when (endp (gethash phi uses))
-                    do
-                     ;; Remove this one and start over.
-                      (dolist (pred (gethash inst bb-preds))
-                        (let ((term (basic-block-terminator backend-function pred)))
-                          (cond ((zerop index)
-                                 (setf (jump-values term) (rest (jump-values term))))
-                                (t
-                                 (let ((here (nthcdr (1- index) (jump-values term))))
-                                   (setf (cdr here) (cddr here)))))))
-                      (cond ((zerop index)
-                             (setf (label-phis inst) (rest (label-phis inst))))
-                            (t
-                             (let ((here (nthcdr (1- index) (label-phis inst))))
-                               (setf (cdr here) (cddr here)))))
-                      (incf n-removed)
-                      (setf did-something t)
-                      (return))
-                 (cond (did-something
-                        (setf did-something nil))
-                       (t
-                        (return)))))))
-        n-removed))))
+                 until (typep bb '(or label argument-setup-instruction))
+                 do (setf bb (prev-instruction backend-function bb)))
+              (setf (gethash bb terminators) inst))))
+        ;; Remove all currently-unused phis per label in batch, repeating
+        ;; until closure; removing one phi at a time is quadratic in the
+        ;; number of phis attached to each edge.
+        (loop
+           (let ((changed nil))
+             (dolist (label labels-list)
+               (let ((phis (label-phis label)))
+                 (when phis
+                   (let ((keep-positions '())
+                         (keep-phis '()))
+                     (loop for phi in phis
+                           for index from 0
+                           do (if (plusp (gethash phi use-count 0))
+                                  (progn (push index keep-positions)
+                                         (push phi keep-phis))
+                                  (setf changed t)))
+                     (let ((removed (- (length phis) (length keep-phis))))
+                       (when (plusp removed)
+                         (incf n-removed removed)
+                         (setf (label-phis label) (nreverse keep-phis))
+                         (let* ((keep (coerce (nreverse keep-positions) 'simple-vector))
+                                (keep-count (length keep)))
+                           (dolist (pred (gethash label bb-preds))
+                             (let* ((term (gethash pred terminators))
+                                    (values (jump-values term))
+                                    (new-values '())
+                                    (keep-index 0)
+                                    (index 0))
+                               (dolist (value values)
+                                 (if (and (< keep-index keep-count)
+                                          (= index (svref keep keep-index)))
+                                     (progn
+                                       (push value new-values)
+                                       (incf keep-index))
+                                     (when (typep value 'virtual-register)
+                                       (decf (gethash value use-count 0))))
+                                 (incf index))
+                               (setf (jump-values term) (nreverse new-values)))))))))))
+             (unless changed
+               (return))))
+        n-removed)))
 
 (defun compute-phi-webs (backend-function)
   (let ((phi-values (make-hash-table))

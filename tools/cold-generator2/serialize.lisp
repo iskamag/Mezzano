@@ -44,8 +44,10 @@
 ;; For the sake of sanity (so the cold-generator doesn't need to expand the
 ;; wired function area, as it grows downwards), assume that the initial
 ;; wired function area is this big.
-;; This more than enough to hold the initial functions.
-(defconstant +cold-generator-assumed-wired-function-area-size+ (* 8 1024 1024))
+;; 32 MiB gives generous headroom for full release images (wasm2cl games,
+;; Harmony, Cave Story, McCLIM, Quicklisp) since every function-reference is
+;; allocated in the fixed-size wired function area.
+(defconstant +cold-generator-assumed-wired-function-area-size+ (* 32 1024 1024))
 
 ;; Wired stack area starts at the bottom of the stack area.
 (defconstant +wired-stack-area-base+ 0)
@@ -303,10 +305,13 @@ Must not call SERIALIZE-OBJECT."))
        (setf (object-slot image value (+ sys.int::+fref-code+ 1))
              #xD4400000D61F0120)))))
 
+(defun gc-info-units (metadata-length)
+  (ceiling (+ metadata-length 4) 16))
+
 (defmethod allocate-object ((object env:cross-compiled-function) image environment)
   (let* ((total-size (+ (* (ceiling (+ (length (env:function-machine-code object)) 16) 16) 2)
                         (length (env:function-constants object))
-                        (ceiling (length (env:function-gc-metadata object)) 8)))
+                        (* 2 (gc-info-units (length (env:function-gc-metadata object))))))
          (value (allocate total-size image
                           (or (env:object-area environment object)
                               :function)
@@ -317,69 +322,78 @@ Must not call SERIALIZE-OBJECT."))
     value))
 
 (defun function-header (code-length pool-length metadata-length &optional (tag sys.int::+object-tag-function+))
-  (assert (< (ceiling (+ code-length 16) 16) (expt 2 (cross-cl:byte-size sys.int::+function-header-code-size+))))
-  (assert (< pool-length (expt 2 (cross-cl:byte-size sys.int::+function-header-pool-size+))))
-  (assert (< metadata-length (expt 2 (cross-cl:byte-size sys.int::+function-header-metadata-size+))))
-  (logior (ash tag sys.int::+object-type-shift+)
-          (ash (logior (cross-cl:dpb (ceiling (+ code-length 16) 16) sys.int::+function-header-code-size+ 0)
-                       (cross-cl:dpb pool-length sys.int::+function-header-pool-size+ 0)
-                       (cross-cl:dpb metadata-length sys.int::+function-header-metadata-size+ 0))
-               sys.int::+object-data-shift+)))
+  (let ((code-size (ceiling (+ code-length 16) 16))
+        (gc-units (gc-info-units metadata-length)))
+    (assert (< code-size (expt 2 (cross-cl:byte-size sys.int::+function-header-code-size+))))
+    (assert (< pool-length sys.int::+function-header-pool-size-limit+))
+    (assert (< gc-units (expt 2 (cross-cl:byte-size sys.int::+function-header-metadata-size+))))
+    (logior (ash tag sys.int::+object-type-shift+)
+            (ash (logior (cross-cl:dpb code-size sys.int::+function-header-code-size+ 0)
+                         (cross-cl:dpb (logand pool-length #xFFF) sys.int::+function-header-pool-size-low+ 0)
+                         (cross-cl:dpb (ash pool-length -12) sys.int::+function-header-pool-size-high+ 0)
+                         (cross-cl:dpb gc-units sys.int::+function-header-metadata-size+ 0))
+                 sys.int::+object-data-shift+))))
 
 (defmethod initialize-object ((object env:cross-compiled-function) object-value image environment)
-  ;; Copy machine code.
-  (replace-object-data-octets
-   image object-value (env:function-machine-code object)
-   ;; After the header & entry point
-   :slot 1)
-  ;; Copy constants.
-  (let ((origin (+ 1
-                   (* (ceiling (length (env:function-machine-code object)) 16) 2))))
-    (dotimes (i (length (env:function-constants object)))
-      (setf (object-slot image object-value (+ origin i))
-            (serialize-object (aref (env:function-constants object) i)
-                              image environment))))
-  ;; Copy GC metadata.
-  (replace-object-data-octets
-   image object-value (env:function-gc-metadata object)
-   ;; After the header, machine code, and constants.
-   :slot (+ 1
-            (* (ceiling (length (env:function-machine-code object)) 16) 2)
-            (length (env:function-constants object))))
-  ;; Initialize header.
-  (setf (object-slot image object-value -1)
-        (function-header (length (env:function-machine-code object))
-                         (length (env:function-constants object))
-                         (length (env:function-gc-metadata object))))
-  ;; Apply fixups.
-  (loop
-     for (target . byte-offset) in (env:function-fixups object)
-     do
-       (etypecase target
-         (symbol
-          (let ((value (serialize-object
-                        (env:find-special environment target)
-                        image environment)))
-            (dotimes (byte 4)
-              (multiple-value-bind (word byten)
-                  (truncate (+ byte-offset -16 byte) 8)
-                (setf (ldb (byte 8 (* byten 8))
-                           (object-slot image object-value (+ 1 word)))
-                      (ldb (byte 8 (* byte 8)) value))))))
-         (env:function-reference
-          (let* ((fref-val (serialize-object target image environment))
-                 (entry (object-slot-location image fref-val sys.int::+fref-code+))
-                 (absolute-origin (+ (- object-value sys.int::+tag-object+)
-                                     byte-offset
-                                     4))
-                 (value (- entry absolute-origin)))
-            (check-type value (signed-byte 32))
-            (dotimes (byte 4)
-              (multiple-value-bind (word byten)
-                  (truncate (+ byte-offset -16 byte) 8)
-                (setf (ldb (byte 8 (* byten 8))
-                           (object-slot image object-value (+ 1 word)))
-                      (ldb (byte 8 (* byte 8)) value)))))))))
+  (let* ((machine-code (env:function-machine-code object))
+         (gc-metadata (env:function-gc-metadata object))
+         (code-size (ceiling (+ (length machine-code) 16) 16))
+         (pool-base (1- (* code-size 2)))
+         (gc-units (gc-info-units (length gc-metadata))))
+    ;; Copy machine code.
+    (replace-object-data-octets
+     image object-value machine-code
+     ;; After the header & entry point
+     :slot 1)
+    ;; Copy constants.
+    (let ((origin pool-base))
+      (dotimes (i (length (env:function-constants object)))
+        (setf (object-slot image object-value (+ origin i))
+              (serialize-object (aref (env:function-constants object) i)
+                                image environment))))
+    ;; Copy GC metadata with an end terminator and padding.
+    (let ((padded (make-array (* gc-units 16) :element-type '(unsigned-byte 8) :initial-element 0)))
+      (replace padded gc-metadata)
+      (dotimes (i 4)
+        (setf (aref padded (+ (length gc-metadata) i)) #xFF))
+      (replace-object-data-octets
+       image object-value padded
+       ;; After the header, machine code, and constants.
+       :slot (+ pool-base (length (env:function-constants object)))))
+    ;; Initialize header.
+    (setf (object-slot image object-value -1)
+          (function-header (length machine-code)
+                           (length (env:function-constants object))
+                           (length gc-metadata)))
+    ;; Apply fixups.
+    (loop
+       for (target . byte-offset) in (env:function-fixups object)
+       do
+         (etypecase target
+           (symbol
+            (let ((value (serialize-object
+                          (env:find-special environment target)
+                          image environment)))
+              (dotimes (byte 4)
+                (multiple-value-bind (word byten)
+                    (truncate (+ byte-offset -16 byte) 8)
+                  (setf (ldb (byte 8 (* byten 8))
+                             (object-slot image object-value (+ 1 word)))
+                        (ldb (byte 8 (* byte 8)) value))))))
+           (env:function-reference
+            (let* ((fref-val (serialize-object target image environment))
+                   (entry (object-slot-location image fref-val sys.int::+fref-code+))
+                   (absolute-origin (+ (- object-value sys.int::+tag-object+)
+                                       byte-offset
+                                       4))
+                   (value (- entry absolute-origin)))
+              (check-type value (signed-byte 32))
+              (dotimes (byte 4)
+                (multiple-value-bind (word byten)
+                    (truncate (+ byte-offset -16 byte) 8)
+                  (setf (ldb (byte 8 (* byten 8))
+                             (object-slot image object-value (+ 1 word)))
+                        (ldb (byte 8 (* byte 8)) value))))))))))
 
 ;; TODO: Avoid recursing down lists. Customize SERIALIZE-OBJECT.
 (defmethod allocate-object ((object cons) image environment)

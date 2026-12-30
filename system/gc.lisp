@@ -490,16 +490,19 @@ This is required to make the GC interrupt safe."
                                      5)))
         (return-from scavenge-interrupt-stack-frame
           (scavenge-interrupt-stack-frame interrupt-frame-pointer cycle-kind)))
+      ;; Must check before scavenging the data registers,
+      ;; otherwise the base register will be scavenged before
+      ;; updating the linked register!
       #+arm64
       (ecase extra-registers
         ((nil))
         ((:rax)
          ;; x9 (rax) contains an interior pointer into :x1 (r9)
-         (let ((offset (- (memref-signed-byte-64 interrupt-stack-pointer 13) ; x9
-                          (memref-signed-byte-64 interrupt-stack-pointer 6)))) ; x1
+         (let ((offset (- (memref-unsigned-byte-64 interrupt-stack-pointer 13) ; x9
+                          (memref-unsigned-byte-64 interrupt-stack-pointer 6)))) ; x1
            (scavengef (memref-t interrupt-stack-pointer 6) cycle-kind)
-           (setf (memref-signed-byte-64 interrupt-stack-pointer 13)
-                 (+ (memref-signed-byte-64 interrupt-stack-pointer 6)
+           (setf (memref-unsigned-byte-64 interrupt-stack-pointer 13)
+                 (+ (memref-unsigned-byte-64 interrupt-stack-pointer 6)
                     offset)))))
       ;; Unconditionally scavenge the saved data registers.
       (scavengef (memref-t interrupt-stack-pointer 7) cycle-kind) ; r8
@@ -1125,7 +1128,7 @@ This is required to make the GC interrupt safe."
   (let* ((address (object-base-address object))
          (header (%object-header-data object))
          (mc-size (* (ldb +function-header-code-size+ header) 16))
-         (pool-size (ldb +function-header-pool-size+ header)))
+         (pool-size (function-header-pool-size header)))
     (scavenge-many (+ address mc-size) pool-size cycle-kind)))
 
 (defun scan-function-reference (object cycle-kind)
@@ -1349,8 +1352,8 @@ a pointer to the new object. Leaves a forwarding pointer in place."
          (#.+object-tag-function+
           ;; The size of a function is the sum of the MC, the GC info and the constant pool.
           (let ((sz (ceiling (+ (* (ldb +function-header-code-size+ length) 16)  ; mc size
-                                (* (ldb +function-header-pool-size+ length) 8)  ; pool size
-                                (ldb +function-header-metadata-size+ length)) ; gc-info size.
+                                (* (function-header-pool-size length) 8)  ; pool size
+                                (* (ldb +function-header-metadata-size+ length) 16)) ; gc-info size.
                              8)))
             ;; And rounded up to 4 words/32 bytes.
             (align-up sz 4)))

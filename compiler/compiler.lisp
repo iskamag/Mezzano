@@ -30,6 +30,7 @@ Currently disabled by default as it has a severe performance impact.")
                    *load-time-value-hook*
                    *optimize-restrictions*
                    *optimize-policy*
+                   mezzano.compiler.frontend::*optimization-passes*
                    mezzano.compiler.frontend::*verify-special-stack*
                    mezzano.compiler.frontend::*constprop-lambda-copy-limit*
                    *the-checks-types*

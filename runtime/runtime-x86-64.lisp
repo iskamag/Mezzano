@@ -572,24 +572,25 @@ the GC must be deferred during FILL-WORDS."
   (sys.lap-x86:lea64 :rdi (:rdi (:r8 #.(ash 1 (- sys.int::+object-type-shift+ sys.int::+n-fixnum-bits+)))))
   ;; If a garbage collection occurs, it must rewind IP back here.
   (:gc :no-frame :layout #*0 :restart t)
+  RETRY
   ;; Allocation limit for the thread
   (sys.lap-x86:gs)
   (sys.lap-x86:mov64 :r11 (:object nil #.mezzano.supervisor::+thread-tlab-limit+))
-  ;; Fetch and increment the current bump pointer.
-  (sys.lap-x86:lea64 :rbx ((:r10 8))) ; words * 8
+  ;; Load current bump pointer, compute candidate end, bounds check before committing.
   (sys.lap-x86:gs)
-  (sys.lap-x86:xadd64 (:object nil #.mezzano.supervisor::+thread-tlab-bump+) :rbx)
-  ;; RBX is old bump pointer, the address of the cons.
-  ;; Find the new bump pointer.
-  (sys.lap-x86:lea64 :rsi (:rbx (:r10 8)))
-    ;; Test against limit.
+  (sys.lap-x86:mov64 :rax (:object nil #.mezzano.supervisor::+thread-tlab-bump+))
+  ;; Find the new bump pointer (R10 is fixnum words; R10*8 = fixnum(words*8)).
+  (sys.lap-x86:lea64 :rsi (:rax (:r10 8)))
+  ;; Test against limit before mutating bump pointer (no overshoot, no LOCK stall, foothold-safe).
   (sys.lap-x86:cmp64 :rsi :r11)
   (sys.lap-x86:ja SLOW-PATH)
-  (sys.lap-x86:shr64 :rsi #.sys.int::+n-fixnum-bits+)
+  (sys.lap-x86:gs)
+  (sys.lap-x86:cmpxchg (:object nil #.mezzano.supervisor::+thread-tlab-bump+) :rsi)
+  (sys.lap-x86:jne RETRY)
+  (sys.lap-x86:mov64 :rbx :rax)
   ;; Generate the object.
   ;; Unfixnumize address. This still looks like a fixnum due to alignment.
   (sys.lap-x86:shr64 :rbx #.sys.int::+n-fixnum-bits+)
-  ;; Set address bits and the tag bits.
   ;; Set address bits, tag bits, and the mark bit.
   (sys.lap-x86:mov64 :rax #.(logior (ash sys.int::+address-tag-general+ sys.int::+address-tag-shift+)
                                     sys.int::+tag-object+))
@@ -602,7 +603,8 @@ the GC must be deferred during FILL-WORDS."
   ;; Write back the header.
   ;; This must be done in a single write so the GC always sees a correct header.
   (sys.lap-x86:mov64 (:object :rbx -1) :rdi)
-  (sys.lap-x86:prefetchnta (:rsi))
+  ;; Prefetch the actual next TLAB allocation address (RBX + words*8 - +tag-object+).
+  (sys.lap-x86:prefetchnta (:rbx (:r10 4) #.(- sys.int::+tag-object+)))
   ;; Leave restart region.
   (:gc :no-frame :layout #*0)
   ;; Done. Return everything.
@@ -623,21 +625,40 @@ the GC must be deferred during FILL-WORDS."
   (sys.lap-x86:cmp64 :rcx #.(ash 3 #.sys.int::+n-fixnum-bits+))
   (sys.lap-x86:jne SLOW-PATH-BAD-ARGS)
   (:gc :no-frame :layout #*0)
-  ;; Check if object is too large.
+  ;; Check if object is too large (compare fixnum words directly).
   (sys.lap-x86:mov64 :r11 (:symbol-global-cell sys.int::+tlab-object-size-limit+))
-  (sys.lap-x86:mov64 :r11 (:object :r11 #.sys.int::+symbol-value-cell-value+))
-  (sys.lap-x86:shr64 :r11 #.sys.int::+n-fixnum-bits+)
-  (sys.lap-x86:mov64 :rax :r10)
-  (sys.lap-x86:shr64 :rax #.sys.int::+n-fixnum-bits+)
-  (sys.lap-x86:cmp64 :rax :r11)
+  (sys.lap-x86:cmp64 :r10 (:object :r11 #.sys.int::+symbol-value-cell-value+))
   (sys.lap-x86:ja TOO-LARGE)
   ;; Update allocation meter.
   (sys.lap-x86:fs)
   (sys.lap-x86:add64 (:object-location nil #.mezzano.supervisor::+x86-64-cpu-general-allocation-count+) #.(ash 1 sys.int::+n-fixnum-bits+))
-  ;; Try the real fast allocator.
-  (sys.lap-x86:call (:named-call %do-allocate-from-general-area))
-  (sys.lap-x86:cmp64 :rcx #.(ash 1 #.sys.int::+n-fixnum-bits+))
-  (sys.lap-x86:jne SLOW-PATH)
+  ;; Inlined TLAB fast path (matches CONS, avoids nested call/ret overhead).
+  (sys.lap-x86:mov64 :r12 (:symbol-global-cell sys.int::*young-gen-newspace-bit-raw*))
+  (sys.lap-x86:mov64 :rdi :r9)
+  (sys.lap-x86:shl64 :rdi #.(- sys.int::+object-data-shift+ sys.int::+n-fixnum-bits+))
+  (sys.lap-x86:lea64 :rdi (:rdi (:r8 #.(ash 1 (- sys.int::+object-type-shift+ sys.int::+n-fixnum-bits+)))))
+  (:gc :no-frame :layout #*0 :restart t)
+  RETRY
+  (sys.lap-x86:gs)
+  (sys.lap-x86:mov64 :r11 (:object nil #.mezzano.supervisor::+thread-tlab-limit+))
+  (sys.lap-x86:gs)
+  (sys.lap-x86:mov64 :rax (:object nil #.mezzano.supervisor::+thread-tlab-bump+))
+  (sys.lap-x86:lea64 :rsi (:rax (:r10 8)))
+  (sys.lap-x86:cmp64 :rsi :r11)
+  (sys.lap-x86:ja SLOW-PATH)
+  (sys.lap-x86:gs)
+  (sys.lap-x86:cmpxchg (:object nil #.mezzano.supervisor::+thread-tlab-bump+) :rsi)
+  (sys.lap-x86:jne RETRY)
+  (sys.lap-x86:mov64 :rbx :rax)
+  (sys.lap-x86:shr64 :rbx #.sys.int::+n-fixnum-bits+)
+  (sys.lap-x86:mov64 :rax #.(logior (ash sys.int::+address-tag-general+ sys.int::+address-tag-shift+)
+                                    sys.int::+tag-object+))
+  (sys.lap-x86:or64 :rax (:object :r12 #.sys.int::+symbol-value-cell-value+))
+  (sys.lap-x86:or64 :rbx :rax)
+  (sys.lap-x86:mov64 (:object :rbx -1) :rdi)
+  (sys.lap-x86:prefetchnta (:rbx (:r10 4) #.(- sys.int::+tag-object+)))
+  (:gc :no-frame :layout #*0)
+  (sys.lap-x86:mov64 :r8 :rbx)
   ;; Done. Return everything.
   (sys.lap-x86:fs)
   (sys.lap-x86:add64 (:object-location nil #.mezzano.supervisor::+x86-64-cpu-general-fast-path-hits+) #.(ash 1 sys.int::+n-fixnum-bits+))
@@ -662,14 +683,18 @@ the GC must be deferred during FILL-WORDS."
   ;; Returns (values car cdr t) on failure, just the cons on success.
   ;; R8 = car; R9 = cdr
   (:gc :no-frame :layout #*0 :restart t)
+  RETRY
   (sys.lap-x86:gs)
   (sys.lap-x86:mov64 :r11 (:object nil #.mezzano.supervisor::+thread-cons-tlab-limit+))
-  (sys.lap-x86:mov32 :ebx 16)
   (sys.lap-x86:gs)
-  (sys.lap-x86:xadd64 (:object nil #.mezzano.supervisor::+thread-cons-tlab-bump+) :rbx)
-  (sys.lap-x86:lea64 :rsi (:rbx 16))
+  (sys.lap-x86:mov64 :rax (:object nil #.mezzano.supervisor::+thread-cons-tlab-bump+))
+  (sys.lap-x86:lea64 :rsi (:rax 16))
   (sys.lap-x86:cmp64 :rsi :r11)
   (sys.lap-x86:ja SLOW-PATH)
+  (sys.lap-x86:gs)
+  (sys.lap-x86:cmpxchg (:object nil #.mezzano.supervisor::+thread-cons-tlab-bump+) :rsi)
+  (sys.lap-x86:jne RETRY)
+  (sys.lap-x86:mov64 :rbx :rax)
   (sys.lap-x86:prefetchnta (:rsi))
   ;; RBX is 16-byte aligned (looks like a fixnum to GC) until tagged.
   (sys.lap-x86:or64 :rbx #.sys.int::+tag-cons+)
@@ -713,16 +738,20 @@ the GC must be deferred during FILL-WORDS."
   (sys.lap-x86:mov64 :rbx (:symbol-global-cell sys.int::*gc-in-progress*))
   (sys.lap-x86:cmp64 (:object :rbx #.sys.int::+symbol-value-cell-value+) nil)
   (sys.lap-x86:jne SLOW-PATH)
-  ;; Fast path inlined from DO-CONS.
+  ;; Fast path inlined from DO-CONS (non-locked cmpxchg: no stall, no overshoot, foothold-safe).
   (:gc :no-frame :layout #*0 :restart t)
+  RETRY
   (sys.lap-x86:gs)
   (sys.lap-x86:mov64 :r11 (:object nil #.mezzano.supervisor::+thread-cons-tlab-limit+))
-  (sys.lap-x86:mov32 :ebx 16)
   (sys.lap-x86:gs)
-  (sys.lap-x86:xadd64 (:object nil #.mezzano.supervisor::+thread-cons-tlab-bump+) :rbx)
-  (sys.lap-x86:lea64 :rsi (:rbx 16))
+  (sys.lap-x86:mov64 :rax (:object nil #.mezzano.supervisor::+thread-cons-tlab-bump+))
+  (sys.lap-x86:lea64 :rsi (:rax 16))
   (sys.lap-x86:cmp64 :rsi :r11)
   (sys.lap-x86:ja SLOW-PATH)
+  (sys.lap-x86:gs)
+  (sys.lap-x86:cmpxchg (:object nil #.mezzano.supervisor::+thread-cons-tlab-bump+) :rsi)
+  (sys.lap-x86:jne RETRY)
+  (sys.lap-x86:mov64 :rbx :rax)
   (sys.lap-x86:prefetchnta (:rsi))
   (sys.lap-x86:or64 :rbx #.sys.int::+tag-cons+)
   (:gc :no-frame :layout #*0)

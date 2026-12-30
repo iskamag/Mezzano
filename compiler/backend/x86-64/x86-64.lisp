@@ -63,9 +63,16 @@
 (defmethod ra:tied-input-index ((inst x86-fake-three-operand-instruction))
   0)
 
+(defun register-operand-p (operand)
+  (or (typep operand 'ir:virtual-register)
+      (keywordp operand)))
+
 (defmethod ir:instruction-inputs ((instruction x86-fake-three-operand-instruction))
-  (list (x86-fake-three-operand-lhs instruction)
-        (x86-fake-three-operand-rhs instruction)))
+  (let ((lhs (x86-fake-three-operand-lhs instruction))
+        (rhs (x86-fake-three-operand-rhs instruction)))
+    (if (register-operand-p rhs)
+        (list lhs rhs)
+        (list lhs))))
 
 (defmethod ir:instruction-outputs ((instruction x86-fake-three-operand-instruction))
   (list (x86-fake-three-operand-result instruction)))
@@ -73,7 +80,8 @@
 (defmethod ir:replace-all-registers ((instruction x86-fake-three-operand-instruction) substitution-function)
   (setf (x86-fake-three-operand-result instruction) (funcall substitution-function (x86-fake-three-operand-result instruction)))
   (setf (x86-fake-three-operand-lhs instruction) (funcall substitution-function (x86-fake-three-operand-lhs instruction)))
-  (setf (x86-fake-three-operand-rhs instruction) (funcall substitution-function (x86-fake-three-operand-rhs instruction))))
+  (when (register-operand-p (x86-fake-three-operand-rhs instruction))
+    (setf (x86-fake-three-operand-rhs instruction) (funcall substitution-function (x86-fake-three-operand-rhs instruction)))))
 
 (defmethod ir:print-instruction ((instruction x86-fake-three-operand-instruction))
   (format t "   ~S~%"
@@ -364,7 +372,9 @@
         (imm (x86-fake-three-operand-imm inst)))
     (change-class inst 'x86-instruction
                   :operands (if imm (list result rhs imm) (list result rhs))
-                  :inputs (list result rhs)
+                  :inputs (if (register-operand-p rhs)
+                              (list result rhs)
+                              (list result))
                   :outputs (list result)
                   :prefix nil)))
 

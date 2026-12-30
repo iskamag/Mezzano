@@ -1538,7 +1538,7 @@
                          :source result-unboxed
                          :destination result))))
 
-(macrolet ((frob (name instruction)
+(macrolet ((frob (name instruction &optional commutative)
              `(define-builtin ,name ((lhs rhs) result)
                 (cond ((constant-value-p rhs 'single-float)
                        (let ((lhs-unboxed (make-instance 'ir:virtual-register :kind :single-float))
@@ -1554,6 +1554,21 @@
                          (emit (make-instance 'ir:box-single-float-instruction
                                               :source result-unboxed
                                               :destination result))))
+                      ,@(when commutative
+                          `(((constant-value-p lhs 'single-float)
+                             (let ((rhs-unboxed (make-instance 'ir:virtual-register :kind :single-float))
+                                   (result-unboxed (make-instance 'ir:virtual-register :kind :single-float)))
+                               (emit (make-instance 'ir:unbox-single-float-instruction
+                                                    :source rhs
+                                                    :destination rhs-unboxed))
+                               (emit (make-instance 'x86-fake-three-operand-instruction
+                                                    :opcode ',instruction
+                                                    :result result-unboxed
+                                                    :lhs rhs-unboxed
+                                                    :rhs `(:literal ,(sys.int::%single-float-as-integer (fetch-constant-value lhs)))))
+                               (emit (make-instance 'ir:box-single-float-instruction
+                                                    :source result-unboxed
+                                                    :destination result))))))
                       (t
                        (let ((lhs-unboxed (make-instance 'ir:virtual-register :kind :single-float))
                              (rhs-unboxed (make-instance 'ir:virtual-register :kind :single-float))
@@ -1573,9 +1588,9 @@
                                               :source result-unboxed
                                               :destination result))))))))
   (frob sys.int::%%single-float-/ lap:divss)
-  (frob sys.int::%%single-float-+ lap:addss)
+  (frob sys.int::%%single-float-+ lap:addss t)
   (frob sys.int::%%single-float-- lap:subss)
-  (frob sys.int::%%single-float-* lap:mulss))
+  (frob sys.int::%%single-float-* lap:mulss t))
 
 (define-builtin sys.int::%%single-float-sqrt ((value) result)
   (let ((value-unboxed (make-instance 'ir:virtual-register :kind :single-float))
@@ -1603,6 +1618,21 @@
                          :result result-unboxed
                          :lhs value-unboxed
                          :rhs '(:literal/128 #x7FFFFFFF)))
+    (emit (make-instance 'ir:box-single-float-instruction
+                         :source result-unboxed
+                         :destination result))))
+
+(define-builtin sys.int::%%single-float-negate ((value) result)
+  (let ((value-unboxed (make-instance 'ir:virtual-register :kind :single-float))
+        (result-unboxed (make-instance 'ir:virtual-register :kind :single-float)))
+    (emit (make-instance 'ir:unbox-single-float-instruction
+                         :source value
+                         :destination value-unboxed))
+    (emit (make-instance 'x86-fake-three-operand-instruction
+                         :opcode 'lap:xorps
+                         :result result-unboxed
+                         :lhs value-unboxed
+                         :rhs '(:literal/128 #x80000000)))
     (emit (make-instance 'ir:box-single-float-instruction
                          :source result-unboxed
                          :destination result))))
@@ -1771,7 +1801,7 @@
                          :source result-unboxed
                          :destination result))))
 
-(macrolet ((frob (name instruction)
+(macrolet ((frob (name instruction &optional commutative)
              `(define-builtin ,name ((lhs rhs) result)
                 (cond ((constant-value-p rhs 'double-float)
                        (let ((lhs-unboxed (make-instance 'ir:virtual-register :kind :double-float))
@@ -1787,6 +1817,21 @@
                          (emit (make-instance 'ir:box-double-float-instruction
                                               :source result-unboxed
                                               :destination result))))
+                      ,@(when commutative
+                          `(((constant-value-p lhs 'double-float)
+                             (let ((rhs-unboxed (make-instance 'ir:virtual-register :kind :double-float))
+                                   (result-unboxed (make-instance 'ir:virtual-register :kind :double-float)))
+                               (emit (make-instance 'ir:unbox-double-float-instruction
+                                                    :source rhs
+                                                    :destination rhs-unboxed))
+                               (emit (make-instance 'x86-fake-three-operand-instruction
+                                                    :opcode ',instruction
+                                                    :result result-unboxed
+                                                    :lhs rhs-unboxed
+                                                    :rhs `(:literal ,(sys.int::%double-float-as-integer (fetch-constant-value lhs)))))
+                               (emit (make-instance 'ir:box-double-float-instruction
+                                                    :source result-unboxed
+                                                    :destination result))))))
                       (t
                        (let ((lhs-unboxed (make-instance 'ir:virtual-register :kind :double-float))
                              (rhs-unboxed (make-instance 'ir:virtual-register :kind :double-float))
@@ -1806,9 +1851,9 @@
                                               :source result-unboxed
                                               :destination result))))))))
   (frob sys.int::%%double-float-/ lap:divsd)
-  (frob sys.int::%%double-float-+ lap:addsd)
+  (frob sys.int::%%double-float-+ lap:addsd t)
   (frob sys.int::%%double-float-- lap:subsd)
-  (frob sys.int::%%double-float-* lap:mulsd))
+  (frob sys.int::%%double-float-* lap:mulsd t))
 
 (define-builtin sys.int::%%double-float-sqrt ((value) result)
   (let ((value-unboxed (make-instance 'ir:virtual-register :kind :double-float))
@@ -1836,6 +1881,21 @@
                          :result result-unboxed
                          :lhs value-unboxed
                          :rhs '(:literal/128 #x7FFFFFFFFFFFFFFF)))
+    (emit (make-instance 'ir:box-double-float-instruction
+                         :source result-unboxed
+                         :destination result))))
+
+(define-builtin sys.int::%%double-float-negate ((value) result)
+  (let ((value-unboxed (make-instance 'ir:virtual-register :kind :double-float))
+        (result-unboxed (make-instance 'ir:virtual-register :kind :double-float)))
+    (emit (make-instance 'ir:unbox-double-float-instruction
+                         :source value
+                         :destination value-unboxed))
+    (emit (make-instance 'x86-fake-three-operand-instruction
+                         :opcode 'lap:xorpd
+                         :result result-unboxed
+                         :lhs value-unboxed
+                         :rhs '(:literal/128 #x8000000000000000)))
     (emit (make-instance 'ir:box-double-float-instruction
                          :source result-unboxed
                          :destination result))))

@@ -1072,10 +1072,12 @@
 
 (defvar *reader-element-locations* nil)
 (defvar *reader-form-locations* nil)
+(defvar *reader-location-tracking* t
+  "When NIL, COMPILE-FILE does not retain per-element reader locations.")
 
 (defun call-with-reader-location-tracking (thunk)
-  (let ((*reader-element-locations* (make-hash-table))
-        (*reader-form-locations* (make-hash-table)))
+  (let ((*reader-element-locations* (and *reader-location-tracking* (make-hash-table)))
+        (*reader-form-locations* (and *reader-location-tracking* (make-hash-table))))
     (funcall thunk)))
 
 (defun reader-form-location (form)

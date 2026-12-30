@@ -181,7 +181,15 @@
       (and (cl:typep x 'cross-short-float)
            (cl:typep y 'cross-short-float)
            (eql (cross-short-float-value x)
-                (cross-short-float-value y)))))
+                (cross-short-float-value y)))
+      (and (cl:consp x) (cl:consp y)
+           (loose-constant-equal (cl:car x) (cl:car y))
+           (loose-constant-equal (cl:cdr x) (cl:cdr y)))
+      (and (cl:stringp x) (cl:stringp y)
+           (cl:string= x y))
+      (and (cl:vectorp x) (cl:vectorp y)
+           (cl:eql (cl:length x) (cl:length y))
+           (cl:every #'loose-constant-equal x y))))
 )
 
 ;; Super early definition until the real DEFCONSTANT is loaded.

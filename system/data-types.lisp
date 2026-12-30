@@ -170,9 +170,25 @@
 ;;; Only applies to compiled functions.
 ;; Machine code size is measured in paragraphs (16 byte units) and starts
 ;; at the beginning of the object, including the header.
-(defconstant +function-header-code-size+ (byte 16 8))
-(defconstant +function-header-pool-size+ (byte 16 24))
-(defconstant +function-header-metadata-size+ (byte 16 40))
+;; The constant pool size is measured in words.
+;; GC metadata size is measured in 16-byte units, including a trailing
+;; terminator and padding.
+;;
+;; The constant pool size is 16 bits split into two fields: the low 12 bits
+;; in the historical position, and the high 4 bits in the top 4 bits of the
+;; old 22-bit GC metadata size field. The GC metadata field is limited to
+;; 18 bits (4MiB), well above the metadata size of any real function.
+;; Functions with pools under 4096 words and metadata under 4MiB
+;; (including every function in existing images) encode identically.
+(defconstant +function-header-code-size+ (byte 22 0))
+(defconstant +function-header-pool-size-low+ (byte 12 22))
+(defconstant +function-header-metadata-size+ (byte 18 34))
+(defconstant +function-header-pool-size-high+ (byte 4 52))
+(defconstant +function-header-pool-size-limit+ (ash 1 16))
+
+(defun function-header-pool-size (header)
+  (logior (ldb +function-header-pool-size-low+ header)
+          (ash (ldb +function-header-pool-size-high+ header) 12)))
 
 ;;; Layout of functions.
 ;;; Common to all functions.

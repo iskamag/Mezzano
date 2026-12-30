@@ -160,10 +160,11 @@
     (lexical-variable
      (let ((updated (assoc (value form) *propagated-type-definitions*)))
        (when updated
-         (change-made)
-         (setf (the-type form)
-               (merge-the-types (the-type form)
-                                (cdr updated))))))
+         (let ((merged (merge-the-types (the-type form)
+                                        (cdr updated))))
+           (unless (equal merged (the-type form))
+             (change-made)
+             (setf (the-type form) merged))))))
     (otherwise
      (setf (value form) (apply-transforms-1 (value form) target-architecture))))
   form)
@@ -301,7 +302,10 @@
 
 (defun match-one-transform (transform call result-type target-architecture)
   (and (or (eql (transform-architecture transform) 't)
-           (member target-architecture (transform-architecture transform)))
+           (some (lambda (arch)
+                   (or (eql target-architecture arch)
+                       (typep target-architecture arch)))
+                 (transform-architecture transform)))
        (match-optimize-settings call (transform-optimize transform))
        (match-transform-type (transform-result-type transform) result-type)
        (eql (length (arguments call)) (length (transform-lambda-list transform)))
@@ -586,6 +590,11 @@
      (:result-type fixnum))
   `(call sys.int::%%truncate-single-float ,number))
 
+(define-transform sys.int::%one-arg-truncate ((number single-float))
+    ((:optimize (= safety 0) (= speed 3))
+     (:result-type fixnum))
+  `(call sys.int::%%truncate-single-float ,number))
+
 (define-transform sys.int::%one-arg-round ((number single-float))
     ((:optimize (= safety 0) (= speed 3))
      (:result-type fixnum))
@@ -594,6 +603,21 @@
 (define-transform abs ((number single-float))
     ((:optimize (= safety 0) (= speed 3)))
   `(the single-float (call sys.int::%%single-float-abs ,number)))
+
+(define-transform sqrt ((number single-float))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(the single-float (call sys.int::%%single-float-sqrt ,number)))
+
+;; Unary (- x) expands to (binary-- 0 x); IEEE sign-bit flip preserves (- +0.0) = -0.0.
+(define-transform sys.int::binary-- ((lhs (eql 0)) (rhs single-float))
+    ((:optimize (= safety 0) (= speed 3))
+     (:architecture c:x86-64-target))
+  `(the single-float (call sys.int::%%single-float-negate ,rhs)))
+
+;; Unary (/ x) expands to (binary-/ 1 x).
+(define-transform sys.int::binary-/ ((lhs (eql 1)) (rhs single-float))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(the single-float (call sys.int::%%single-float-/ '1.0f0 ,rhs)))
 
 ;; Don't use EQ because NaNs are unorderable.
 (define-transform sys.int::binary-= ((lhs single-float) (rhs single-float))
@@ -694,6 +718,19 @@
     ((:optimize (= safety 0) (= speed 3)))
   `(the double-float (call sys.int::%%double-float-abs ,number)))
 
+(define-transform sqrt ((number double-float))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(the double-float (call sys.int::%%double-float-sqrt ,number)))
+
+(define-transform sys.int::binary-- ((lhs (eql 0)) (rhs double-float))
+    ((:optimize (= safety 0) (= speed 3))
+     (:architecture c:x86-64-target))
+  `(the double-float (call sys.int::%%double-float-negate ,rhs)))
+
+(define-transform sys.int::binary-/ ((lhs (eql 1)) (rhs double-float))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(the double-float (call sys.int::%%double-float-/ '1.0d0 ,rhs)))
+
 ;; Don't use EQ because double floats are not immediates.
 (define-transform sys.int::binary-= ((lhs double-float) (rhs double-float))
     ((:optimize (= safety 0) (= speed 3)))
@@ -752,9 +789,9 @@
            ;; Elide bounds check for fixed-sized arrays with a known index.
            ''nil)
           ((zerop adjust)
-           `(call sys.int::%bounds-check ,array ,index))
+           `(call sys.int::%bounds-check (the ,array-type ,array) (the fixnum ,index)))
           (t
-           `(call sys.int::%bounds-check-range ,array ,index ',adjust)))))
+           `(call sys.int::%bounds-check-range (the ,array-type ,array) (the fixnum ,index) ',adjust)))))
 
 (defun insert-type-check (object type &optional (expected-type type))
   `(let ((object ,object)) ; needed to make source-fragment work
@@ -870,7 +907,7 @@
 (define-fast-array-transform (signed-byte 16) sys.int::%%object-ref-signed-byte-16)
 (define-fast-array-transform (signed-byte 8) sys.int::%%object-ref-signed-byte-8)
 (define-fast-array-transform single-float sys.int::%%object-ref-single-float)
-(define-fast-array-transform double-float sys.int::%object-ref-double-float)
+(define-fast-array-transform double-float sys.int::%%object-ref-double-float)
 
 ;;; AREF and AREF-n transforms.
 ;;; Transform to a call to row-major-aref+array-row-major-index
@@ -884,6 +921,21 @@
                     (loop
                       repeat value-count
                       collect (gensym "VALUE")))))
+    (if (eql index-count 1)
+        ;; For 1D arrays the row-major index is the index itself. Type the
+        ;; arguments so the row-major transform can chain without relying on
+        ;; type propagation through transform temporaries.
+        `(progn
+           (define-transform ,name ((array (array ,element-type (*)) array-type)
+                                    (index fixnum))
+               ((:optimize (= speed 3)))
+             `(call ,',row-major-name (the ,array-type ,array) (the fixnum ,index)))
+           (define-transform ,setter-name (,@values
+                                           (array (array ,element-type (*)) array-type)
+                                           (index fixnum))
+               ((:optimize (= speed 3)))
+             `(call ,',row-major-setter-name ,,@values
+                    (the ,array-type ,array) (the fixnum ,index))))
     `(progn
        ;; These are always safe.
        (define-transform ,name ((array (array ,element-type ,(make-list index-count :initial-element '*)))
@@ -898,7 +950,7 @@
                                            for index in indices
                                            collect (list index 'fixnum)))
            ((:optimize (= speed 3)))
-         `(call ,',row-major-setter-name ,,@values ,array (call array-row-major-index ,array ,,@indices))))))
+         `(call ,',row-major-setter-name ,,@values ,array (call array-row-major-index ,array ,,@indices)))))))
 
 (defmacro define-aref-transform (name row-major-name element-type
                                  &key (value-count 1)
@@ -1169,3 +1221,162 @@
     ((:optimize (= safety 0) (= speed 3)))
   `(the (unsigned-byte 8)
         (call c::%zero-extend-8 ,lhs)))
+
+;;; Direct bit conversions for packed IEEE values.
+
+(define-transform mezzano.extensions:ieee-binary32-to-single-float
+    ((value (unsigned-byte 32)))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(the single-float
+        (call sys.int::%integer-as-single-float ,value)))
+
+(define-transform mezzano.extensions:single-float-to-ieee-binary32
+    ((value single-float))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(the (unsigned-byte 32)
+        (call sys.int::%single-float-as-integer ,value)))
+
+(define-transform mezzano.extensions:ieee-binary64-to-double-float
+    ((value (unsigned-byte 64)))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(the double-float
+        (call sys.int::%integer-as-double-float ,value)))
+
+(define-transform mezzano.extensions:double-float-to-ieee-binary64
+    ((value double-float))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(the (unsigned-byte 64)
+        (call sys.int::%double-float-as-integer ,value)))
+
+;;; Little-endian targets don't need the nibble fixup call.
+#+little-endian
+(progn
+  (define-transform sys.int::%nibble-fixup
+      ((value (unsigned-byte 8))
+       (width (eql 8))
+       (endian (eql :little))
+       (signed (eql nil)))
+      ((:optimize (= safety 0) (= speed 3)))
+    `(the (unsigned-byte 8) ,value))
+  (define-transform sys.int::%nibble-fixup
+      ((value (signed-byte 8))
+       (width (eql 8))
+       (endian (eql :little))
+       (signed (eql t)))
+      ((:optimize (= safety 0) (= speed 3)))
+    `(the (signed-byte 8) ,value))
+  (define-transform sys.int::%nibble-fixup
+      ((value (unsigned-byte 16))
+       (width (eql 16))
+       (endian (eql :little))
+       (signed (eql nil)))
+      ((:optimize (= safety 0) (= speed 3)))
+    `(the (unsigned-byte 16) ,value))
+  (define-transform sys.int::%nibble-fixup
+      ((value (signed-byte 16))
+       (width (eql 16))
+       (endian (eql :little))
+       (signed (eql t)))
+      ((:optimize (= safety 0) (= speed 3)))
+    `(the (signed-byte 16) ,value))
+  (define-transform sys.int::%nibble-fixup
+      ((value (unsigned-byte 32))
+       (width (eql 32))
+       (endian (eql :little))
+       (signed (eql nil)))
+      ((:optimize (= safety 0) (= speed 3)))
+    `(the (unsigned-byte 32) ,value))
+  (define-transform sys.int::%nibble-fixup
+      ((value (signed-byte 32))
+       (width (eql 32))
+       (endian (eql :little))
+       (signed (eql t)))
+      ((:optimize (= safety 0) (= speed 3)))
+    `(the (signed-byte 32) ,value))
+  (define-transform sys.int::%nibble-fixup
+      ((value (unsigned-byte 64))
+       (width (eql 64))
+       (endian (eql :little))
+       (signed (eql nil)))
+      ((:optimize (= safety 0) (= speed 3)))
+    `(the (unsigned-byte 64) ,value))
+  (define-transform sys.int::%nibble-fixup
+      ((value (signed-byte 64))
+       (width (eql 64))
+       (endian (eql :little))
+       (signed (eql t)))
+      ((:optimize (= safety 0) (= speed 3)))
+    `(the (signed-byte 64) ,value)))
+
+;;; Inline array bounds checks.
+
+(define-transform sys.int::%bounds-check
+    ((array (array * (*)))
+     (index fixnum))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(if (call mezzano.runtime::%fixnum-<-unsigned
+             ,index
+             (call sys.int::%object-header-data ,array))
+       'nil
+       (progn
+         (call sys.int::raise-bounds-error ,array ,index)
+         (call sys.int::%%unreachable))))
+
+(define-transform sys.int::%bounds-check-range
+    ((array (array * (*)))
+     (index fixnum)
+     (range (eql 1)))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(if (call mezzano.runtime::%fixnum-<-unsigned
+             ,index
+             (call c::%fast-fixnum--
+                   (call sys.int::%object-header-data ,array)
+                   '1))
+       'nil
+       (progn
+         (call sys.int::raise-bounds-range-error ,array ,index '1)
+         (call sys.int::%%unreachable))))
+
+(define-transform sys.int::%bounds-check-range
+    ((array (array * (*)))
+     (index fixnum)
+     (range (eql 3)))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(if (call mezzano.runtime::%fixnum-<-unsigned
+             ,index
+             (call c::%fast-fixnum--
+                   (call sys.int::%object-header-data ,array)
+                   '3))
+       'nil
+       (progn
+         (call sys.int::raise-bounds-range-error ,array ,index '3)
+         (call sys.int::%%unreachable))))
+
+(define-transform sys.int::%bounds-check-range
+    ((array (array * (*)))
+     (index fixnum)
+     (range (eql 7)))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(if (call mezzano.runtime::%fixnum-<-unsigned
+             ,index
+             (call c::%fast-fixnum--
+                   (call sys.int::%object-header-data ,array)
+                   '7))
+       'nil
+       (progn
+         (call sys.int::raise-bounds-range-error ,array ,index '7)
+         (call sys.int::%%unreachable))))
+
+;;; Simple vector access.
+
+(define-transform svref ((vector simple-vector) (index fixnum))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(progn
+     (call sys.int::%bounds-check (the simple-vector ,vector) (the fixnum ,index))
+     (call sys.int::%object-ref-t (the simple-vector ,vector) (the fixnum ,index))))
+
+(define-transform (setf svref) (value (vector simple-vector) (index fixnum))
+    ((:optimize (= safety 0) (= speed 3)))
+  `(progn
+     (call sys.int::%bounds-check (the simple-vector ,vector) (the fixnum ,index))
+     (call (setf sys.int::%object-ref-t) ,value (the simple-vector ,vector) (the fixnum ,index))))
