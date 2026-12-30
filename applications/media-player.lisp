@@ -192,8 +192,8 @@
   ;; Make a fake frame to get the frame size.
   (multiple-value-bind (left right top bottom)
       (mezzano.gui.widgets:frame-size (make-instance 'mezzano.gui.widgets:frame))
-    (values (+ left (max 32 content-width) right)
-            (+ top (max 32 content-height) bottom))))
+    (values (+ left (max (mezzano.gui.scale:scale-px 32) content-width) right)
+            (+ top (max (mezzano.gui.scale:scale-px 32) content-height) bottom))))
 
 (defun make-thread-with-streams (name terminal-io function &rest arguments)
   (mezzano.supervisor:make-thread
@@ -355,7 +355,7 @@
                (find-video-track container)
              (multiple-value-bind (width height)
                  (compute-window-size (or video-width 200) (or video-height 50))
-               (mezzano.gui.compositor:with-window (window mbox width height)
+               (mezzano.gui.compositor:with-window (window mbox width height :kind :media-player)
                  (let* ((audio-track (find-audio-track container))
                         (audio-sink (when audio-track
                                       (mezzano.driver.sound:make-sound-output-sink

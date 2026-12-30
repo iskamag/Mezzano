@@ -342,7 +342,10 @@
                    mezzano.gui.font:*default-monospace-font*
                    mezzano.gui.font:*default-monospace-font-size*))
             (fifo (mezzano.supervisor:make-fifo 50)))
-        (mezzano.gui.compositor:with-window (window fifo 640 700)
+        (mezzano.gui.compositor:with-window (window fifo
+                                                       (mezzano.gui.scale:scale-px 640)
+                                                       (mezzano.gui.scale:scale-px 700)
+                                                       :kind :peek)
           (let* ((framebuffer (mezzano.gui.compositor:window-buffer window))
                  (frame (make-instance 'mezzano.gui.widgets:frame
                                        :framebuffer framebuffer

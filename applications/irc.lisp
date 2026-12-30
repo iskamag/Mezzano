@@ -550,8 +550,8 @@ If ORIGIN is a server name, then only the host is valid. Nick and ident will be 
 (defmethod dispatch-event (app (event mezzano.gui.compositor:resize-request-event))
   (let ((old-width (mezzano.gui.compositor:width (window app)))
         (old-height (mezzano.gui.compositor:height (window app)))
-        (new-width (max 100 (mezzano.gui.compositor:width event)))
-        (new-height (max 100 (mezzano.gui.compositor:height event))))
+        (new-width (max (mezzano.gui.scale:scale-px 100) (mezzano.gui.compositor:width event)))
+        (new-height (max (mezzano.gui.scale:scale-px 100) (mezzano.gui.compositor:height event))))
     (when (or (not (eql old-width new-width))
               (not (eql old-height new-height)))
       (let ((new-framebuffer (mezzano.gui:make-surface
@@ -619,7 +619,10 @@ If ORIGIN is a server name, then only the host is valid. Nick and ident will be 
           (*print-circle* nil))
       (ignore-errors
         (load *irc-init-file* :if-does-not-exist nil))
-      (mezzano.gui.compositor:with-window (window fifo 640 480)
+      (mezzano.gui.compositor:with-window (window fifo
+                                                     (mezzano.gui.scale:scale-px 640)
+                                                     (mezzano.gui.scale:scale-px 480)
+                                                     :kind :irc)
         (let* ((framebuffer (mezzano.gui.compositor:window-buffer window))
                (frame (make-instance 'mezzano.gui.widgets:frame
                                      :framebuffer framebuffer

@@ -149,7 +149,7 @@
   (with-simple-restart (abort "Close Mandelbrot")
     (catch 'quit
       (let ((fifo (mezzano.supervisor:make-fifo 50)))
-        (mezzano.gui.compositor:with-window (window fifo width height)
+        (mezzano.gui.compositor:with-window (window fifo width height :kind :mandelbrot)
           (let* ((frame (make-instance 'mezzano.gui.widgets:frame
                                        :framebuffer (mezzano.gui.compositor:window-buffer window)
                                        :title "Mandelbrot"
