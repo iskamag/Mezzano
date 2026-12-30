@@ -152,7 +152,7 @@
             (incf start len)))
         (setf len (ash len 1))))))
 
-(declaim (inline bin-mag2 fast-20log10f))
+(declaim (inline bin-mag2 fast-20log10f fast-log1p40-norm))
 
 (defun bin-mag2 (re im bin)
   (declare (type (simple-array single-float (1024)) re im)
@@ -162,6 +162,28 @@
         (i (aref im bin)))
     (declare (type single-float r i))
     (+ (* r r) (* i i))))
+
+(defun fast-log1p40-norm (m)
+  "Zero-cons Böck & Widmer log-compressed magnitude: log2(1 + 40*m) / log2(41).
+Maps m=0 -> 0.0f0, m=1.0 -> 1.0f0 with smooth dynamic range from -40 dB solo piano
+up to 0 dBFS full-scale hits without dB-floor flux inversion."
+  (declare (type single-float m)
+           (optimize (speed 3) (safety 0) (debug 0)))
+  (if (<= m 0.0f0)
+      0.0f0
+      (let ((x (+ 1.0f0 (* 40.0f0 m))))
+        (declare (type single-float x))
+        #+mezzano
+        (let* ((bits (the fixnum (mezzano.internals::%single-float-as-integer x)))
+               (exp (the fixnum (- (the fixnum (logand (ash bits -23) #xFF)) 127)))
+               (mant-bits (the fixnum (logand bits #x7FFFFF)))
+               (frac (* (float mant-bits 0.0f0) #.(/ 1.0f0 8388608.0f0)))
+               (log2-x (+ (float exp 0.0f0) (* frac (- 1.33985f0 (* 0.33985f0 frac))))))
+          (declare (type fixnum bits exp mant-bits)
+                   (type single-float frac log2-x))
+          (* log2-x #.(float (/ 1.0d0 (log 41.0d0 2.0d0)) 0.0f0)))
+        #-mezzano
+        (* (float (log x 2.0f0) 0.0f0) #.(float (/ 1.0d0 (log 41.0d0 2.0d0)) 0.0f0)))))
 
 (defun fast-20log10f (x)
   "Zero-cons single-float 20*log10(x) approximation accurate to ~0.05 dB."
@@ -329,52 +351,54 @@
             (declare (type single-float g))
             (update-bar b (aref acc-l b) g)
             (update-bar (+ bands b) (aref acc-r b) g))))
-      ;; Compute overall pulse (from display bars) + wide-dynamic-range (-54 dB..0 dB)
-      ;; low (45..230 Hz) and mid (230..2500 Hz) envelopes & onset flux directly from raw
-      ;; FFT band magnitudes so ultra-quiet tracks (e.g. solo piano at -40 dB) drive the
-      ;; liquid wave cleanly without touching the calibrated -34 dB display bars above!
+      ;; Compute overall pulse (from display bars) + Böck & Widmer log-compressed linear
+      ;; low (45..230 Hz) and mid (230..2500 Hz) envelopes & onset flux for liquid physics.
+      ;; Using log(1 + 40*m) instead of a clamped -54 dB floor prevents quiet ambient piano
+      ;; notes (-60 -> -32 dB) from producing larger flux spikes than loud kicks (-10 -> -2 dB),
+      ;; and blending band mean + peak preserves crisp solo-instrument notes without 10x dilution.
       (let ((energy 0.0f0)
-            (bass-raw 0.0f0)
-            (mid-raw 0.0f0)
-            (inv-wide-db #.(/ 1.0f0 54.0f0)))
-        (declare (type single-float energy bass-raw mid-raw inv-wide-db))
+            (b-sum 0.0f0)
+            (b-max 0.0f0)
+            (m-sum 0.0f0)
+            (m-max 0.0f0))
+        (declare (type single-float energy b-sum b-max m-sum m-max))
         (dotimes (i +bar-count+)
           (declare (type fixnum i))
           (incf energy (aref levels i)))
         ;; Bands 0..5 cover ~45..230 Hz (sub-bass, kick, cello/piano fundamentals)
         (dotimes (b 6)
           (declare (type fixnum b))
-          (let* ((g (aref gains b))
-                 (m (* 0.5f0 (+ (aref acc-l b) (aref acc-r b)) inv-ref g))
-                 (db (fast-20log10f m))
-                 (w (max 0.0f0 (min 1.0f0 (* (+ db 54.0f0) inv-wide-db)))))
-            (declare (type single-float g m db w))
-            (incf bass-raw w)))
-        (setf bass-raw (* bass-raw #.(/ 1.0f0 6.0f0)))
+          (let* ((wt (* 0.65f0 (+ 0.55f0 (aref gains b))))
+                 (m (* 0.5f0 (+ (aref acc-l b) (aref acc-r b)) inv-ref wt))
+                 (lv (fast-log1p40-norm m)))
+            (declare (type single-float wt m lv))
+            (incf b-sum lv)
+            (when (> lv b-max) (setf b-max lv))))
         ;; Bands 6..15 cover ~230..2500 Hz (piano melodies, snares, guitars, vocals, synth leads)
         (loop for b fixnum from 6 to 15 do
-          (let* ((g (aref gains b))
-                 (m (* 0.5f0 (+ (aref acc-l b) (aref acc-r b)) inv-ref g))
-                 (db (fast-20log10f m))
-                 (w (max 0.0f0 (min 1.0f0 (* (+ db 54.0f0) inv-wide-db)))))
-            (declare (type single-float g m db w))
-            (incf mid-raw w)))
-        (setf mid-raw (* mid-raw 0.10f0))
-        (let* ((body-raw (+ (* 0.58f0 bass-raw) (* 0.42f0 mid-raw)))
+          (let* ((wt (* 0.65f0 (+ 0.55f0 (aref gains b))))
+                 (m (* 0.5f0 (+ (aref acc-l b) (aref acc-r b)) inv-ref wt))
+                 (lv (fast-log1p40-norm m)))
+            (declare (type single-float wt m lv))
+            (incf m-sum lv)
+            (when (> lv m-max) (setf m-max lv))))
+        (let* ((bass-raw (+ (* 0.60f0 (* b-sum #.(/ 1.0f0 6.0f0))) (* 0.40f0 b-max)))
+               (mid-raw (+ (* 0.55f0 (* m-sum 0.10f0)) (* 0.45f0 m-max)))
+               (body-raw (+ (* 0.58f0 bass-raw) (* 0.42f0 mid-raw)))
                (b-avg (spectrum-analyzer-bass-avg an))
                (b-flux (max 0.0f0 (- bass-raw b-avg)))
                (m-avg (spectrum-analyzer-mid-avg an))
                (m-flux (max 0.0f0 (- mid-raw m-avg)))
                (b-env (spectrum-analyzer-bass-env an)))
-          (declare (type single-float body-raw b-avg b-flux m-avg m-flux b-env))
+          (declare (type single-float bass-raw mid-raw body-raw b-avg b-flux m-avg m-flux b-env))
           (setf energy (* energy inv-bars)
                 (spectrum-analyzer-pulse an) (+ (* 0.70f0 (spectrum-analyzer-pulse an)) (* 0.30f0 energy))
                 (spectrum-analyzer-bass-env an) (if (> body-raw b-env)
-                                                    (+ b-env (* (- body-raw b-env) 0.55f0))
-                                                    (+ b-env (* (- body-raw b-env) 0.14f0)))
-                (spectrum-analyzer-bass-avg an) (+ (* 0.84f0 b-avg) (* 0.16f0 bass-raw))
+                                                    (+ b-env (* (- body-raw b-env) 0.35f0))
+                                                    (+ b-env (* (- body-raw b-env) 0.10f0)))
+                (spectrum-analyzer-bass-avg an) (+ (* 0.82f0 b-avg) (* 0.18f0 bass-raw))
                 (spectrum-analyzer-bass-flux an) b-flux
-                (spectrum-analyzer-mid-avg an) (+ (* 0.84f0 m-avg) (* 0.16f0 mid-raw))
+                (spectrum-analyzer-mid-avg an) (+ (* 0.82f0 m-avg) (* 0.18f0 mid-raw))
                 (spectrum-analyzer-mid-flux an) m-flux)))))
   nil)
 
@@ -427,18 +451,25 @@
             (spectrum-analyzer-mid-avg an) (* (spectrum-analyzer-mid-avg an) level-factor)
             (spectrum-analyzer-mid-flux an) 0.0f0))))
 
-(defun copy-spectrum (an levels peaks)
+(defun copy-spectrum (an levels peaks &optional (consume-flux t))
   "Copy current levels into LEVELS and peaks into PEAKS (if supplied).
-Returns (values pulse bass-env bass-flux mid-flux)."
+Returns (values pulse bass-env bass-flux mid-flux).
+When CONSUME-FLUX is true (default), bass-flux and mid-flux are delivered once per
+fresh FFT frame and cleared to 0.0f0 so 60 Hz UI ticks never replay stale onsets."
   (when an
     (replace levels (spectrum-analyzer-levels an))
     (when peaks
       (replace peaks (spectrum-analyzer-peaks an))))
   (if an
-      (values (spectrum-analyzer-pulse an)
-              (spectrum-analyzer-bass-env an)
-              (spectrum-analyzer-bass-flux an)
-              (spectrum-analyzer-mid-flux an))
+      (let ((bf (spectrum-analyzer-bass-flux an))
+            (mf (spectrum-analyzer-mid-flux an)))
+        (when consume-flux
+          (setf (spectrum-analyzer-bass-flux an) 0.0f0
+                (spectrum-analyzer-mid-flux an) 0.0f0))
+        (values (spectrum-analyzer-pulse an)
+                (spectrum-analyzer-bass-env an)
+                bf
+                mf))
       (values 0.0f0 0.0f0 0.0f0 0.0f0)))
 
 (defun spectrum-level (an index)
