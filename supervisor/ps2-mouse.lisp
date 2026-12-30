@@ -11,7 +11,7 @@
 
 (in-package :mezzano.supervisor.ps/2-mouse)
 
-(defvar *device-identifier*
+(defvar *device-identifier* nil
   "The device identifier of the PS/2 mouse, or nil if none attached.")
 
 ;; PS/2 mouse commands and response.
@@ -39,24 +39,27 @@
   "Get the PS/2 mouse device identifier.
 Return nil if there is a failure, otherwise a numeric identifier."
   (sup:debug-print-line "ps/2 mouse get identifier.")
-  (if (i8042:device-write-auxiliary +command-get-device-identifier+)
-      (let ((identifier (i8042:register-data-read-when-available)))
-        (sup:debug-print-line "ps/2 mouse get identifier identifier byte 0 "
-                                 identifier ".")
-        (let ((ignore (i8042:register-data-read-when-available)))
-          (sup:debug-print-line "ps/2 mouse get identifier identifier byte 1 "
-                                ignore "."))
-        (if (or (eql identifier +device-identifier-standard+)
-                (eql identifier +device-identifier-intellimouse+)
-                (eql identifier +device-identifier-explorer+))
-            identifier
-            (progn
-              (sup:debug-print-line
-               "ps/2 mouse get identifier unsupported mouse.")
-              nil)))
-      (progn
-        (sup:debug-print-line "ps/2 mouse get identifier did not acknowledge.")
-        nil)))
+  (when (not (i8042:device-write-auxiliary +command-get-device-identifier+))
+    (sup:debug-print-line "ps/2 mouse get identifier did not acknowledge.")
+    (return-from get-identifier nil))
+  (let ((identifier (i8042:register-data-read-when-available)))
+    (sup:debug-print-line "ps/2 mouse get identifier byte 0 " identifier ".")
+    (cond ((or (eql identifier +device-identifier-standard+)
+               (eql identifier +device-identifier-intellimouse+)
+               (eql identifier +device-identifier-explorer+))
+           ;; Standard/IntelliMouse/Explorer mice send a single ID byte.
+           identifier)
+          (t
+           ;; Non-mouse PS/2 devices may send a second ID byte; flush it.
+           (when identifier
+             (i8042:data-buffer-flush))
+           (sup:debug-print-line
+            "ps/2 mouse get identifier unsupported mouse.")
+           nil))))
+
+(defun reset ()
+  "Clear cached PS/2 mouse state."
+  (setf *device-identifier* nil))
 
 (defun intellimouse-attached-p ()
   "Return t if an IntelliMouse-capable PS/2 mouse is attached, nil otherwise."

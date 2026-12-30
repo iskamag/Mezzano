@@ -880,23 +880,26 @@ This is used to implement the INTRQ_Wait state."
     (setf (sys.int::io-port/8 (+ control-base +ata-register-device-control+)) 0)))
 
 (defun pci::ata-pci-register (location)
-  (let* ((prdt-page (sup::allocate-physical-pages 1
-                                                  :mandatory-p "ATA PRDT page"
-                                                  :32-bit-only t)))
-    ;; Make sure to enable PCI bus mastering for this device.
-    (setf (pci:pci-bus-master-enabled location) t)
-    ;; Ignore controllers not in compatibility mode, they share IRQs.
-    ;; It's not a problem for the ATA driver, but the supervisor's IRQ handling
-    ;; doesn't deal with shared IRQs at all.
-    (when (not (logbitp 0 (pci:pci-programming-interface location)))
-      (init-ata-controller +ata-compat-primary-command+
-                           +ata-compat-primary-control+
-                           (pci:pci-bar location 4)
-                           (* prdt-page sup::+4k-page-size+)
-                           (sup:platform-irq +ata-compat-primary-irq+)))
-    (when (not (logbitp 2 (pci:pci-programming-interface location)))
-      (init-ata-controller +ata-compat-secondary-command+
-                           +ata-compat-secondary-control+
-                           (+ (pci:pci-bar location 4) 8)
-                           (+ (* prdt-page sup::+4k-page-size+) 2048)
-                           (sup:platform-irq +ata-compat-secondary-irq+)))))
+  ;; Only compatibility channels have dedicated IRQs. Their fixed ports
+  ;; need I/O decoding even though they bypass PCI-IO-REGION.
+  (let* ((interface (pci:pci-programming-interface location))
+         (primary (not (logbitp 0 interface)))
+         (secondary (not (logbitp 2 interface))))
+    (when (not (or primary secondary))
+      (return-from pci::ata-pci-register))
+    (pci::pci-update-command location (logior (ash 1 pci::+pci-command-io-space+)
+                                              (ash 1 pci:+pci-command-bus-master+))
+                             t)
+    (let ((prdt-page (sup::allocate-physical-pages 1 :mandatory-p "ATA PRDT page" :32-bit-only t)))
+      (when primary
+        (init-ata-controller +ata-compat-primary-command+
+                             +ata-compat-primary-control+
+                             (pci:pci-bar location 4)
+                             (* prdt-page sup::+4k-page-size+)
+                             (sup:platform-irq +ata-compat-primary-irq+)))
+      (when secondary
+        (init-ata-controller +ata-compat-secondary-command+
+                             +ata-compat-secondary-control+
+                             (+ (pci:pci-bar location 4) 8)
+                             (+ (* prdt-page sup::+4k-page-size+) 2048)
+                             (sup:platform-irq +ata-compat-secondary-irq+))))))

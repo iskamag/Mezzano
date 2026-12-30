@@ -8,7 +8,9 @@
 (declaim (type fixnum *snapshot-inhibit*))
 
 (sys.int::defglobal *snapshot-disk-request*)
+(defconstant +snapshot-batch-pages+ 32)
 (sys.int::defglobal *snapshot-bounce-buffer-page*)
+(sys.int::defglobal *snapshot-bounce-buffer-pages*)
 (sys.int::defglobal *snapshot-pending-writeback-pages-count*)
 (sys.int::defglobal *snapshot-pending-writeback-pages*)
 
@@ -126,7 +128,7 @@
                   (panic "No PTE for CoW address?" fault-addr)))
          (block-info (or (block-info-for-virtual-address fault-addr)
                          (panic "No block info for CoW address?" fault-addr)))
-         (old-frame (ash (pte-physical-address (sys.int::memref-unsigned-byte-64 pte 0)) -12)))
+         (old-frame (ash (pte-physical-address (page-table-entry pte 0)) -12)))
     (ensure (page-copy-on-write-p pte)
             "Copying non-CoW page?")
     (%fast-page-copy (convert-to-pmap-address (ash new-frame 12))
@@ -138,11 +140,10 @@
     (append-to-page-replacement-list new-frame)
     ;; Point the PTE at the new page, disable copy on write and reenable write access.
     (begin-tlb-shootdown)
-    (setf (sys.int::memref-unsigned-byte-64 pte 0)
+    (setf (page-table-entry pte 0)
           (make-pte new-frame
                     :writable (and (block-info-writable-p block-info)
                                    (not (block-info-track-dirty-p block-info)))))
-    (flush-tlb-single fault-addr)
     (tlb-shootdown-single fault-addr)
     (finish-tlb-shootdown)
     #+(or)(debug-print-line "Copied page " fault-addr)))
@@ -158,109 +159,89 @@
         (t
          (wait-for-page-via-interrupt interrupt-frame fault-addr))))
 
-(defun pop-pending-snapshot-page ()
-  "Pop the next pending snapshot page.
-Returns 4 values:
-  FRAME - the frame id of the page. This frame is not in-use, and will either be
-          a copied CoW frame, a wired backing frame, or the snapshot bounce buffer page.
-  FREEP - True if FRAME should be freed after it has been written back.
-  BLOCK-ID - ID of the block to write to. This will always be a valid block, not a deferred block.
-  ADDRESS - Virtual address of the page to write back."
+(defun finish-snapshot-page ()
+  ;; Recheck the frame type under the lock. A CoW fault or unmap during
+  ;; the write may have moved this frame to :inactive-writeback.
   (with-rw-lock-write (*vm-lock*)
-    (begin-tlb-shootdown)
-    (multiple-value-bind (frame freep block-id address)
-        (pop-pending-snapshot-page-1)
-      (tlb-shootdown-single address)
-      (finish-tlb-shootdown)
-      (values frame freep block-id address))))
-
-(defun pop-pending-snapshot-page-1 ()
-  (without-interrupts
-    (let* ((frame *snapshot-pending-writeback-pages*)
-           (address (physical-page-virtual-address frame))
-           (block-id (physical-page-frame-block-id frame)))
-      ;; Remove frame from list.
-      (setf *snapshot-pending-writeback-pages* (physical-page-frame-next frame))
-      (when *snapshot-pending-writeback-pages*
-        (setf (physical-page-frame-prev *snapshot-pending-writeback-pages*) nil))
-      (decf *snapshot-pending-writeback-pages-count*)
-      (case (physical-page-frame-type frame)
+    (multiple-value-bind (frame type address)
+        (without-interrupts
+          (let* ((frame *snapshot-pending-writeback-pages*)
+                 (address (physical-page-virtual-address frame))
+                 (type (physical-page-frame-type frame)))
+            ;; Remove frame from list.
+            (setf *snapshot-pending-writeback-pages* (physical-page-frame-next frame))
+            (when *snapshot-pending-writeback-pages*
+              (setf (physical-page-frame-prev *snapshot-pending-writeback-pages*) nil))
+            (decf *snapshot-pending-writeback-pages-count*)
+            (values frame type address)))
+      (case type
         (:active-writeback
-         ;; Page is mapped in memory.
-         ;; Copy to the bounce buffer.
-         (%fast-page-copy (convert-to-pmap-address (ash *snapshot-bounce-buffer-page* 12))
-                          (convert-to-pmap-address (ash frame 12)))
-         ;; Allow access to the page again.
+         (begin-tlb-shootdown)
          (let* ((pte (or (get-pte-for-address address nil)
                          (panic "No PTE for CoW address?")))
-                (frame (ash (pte-physical-address (sys.int::memref-unsigned-byte-64 pte 0)) -12))
+                (pte-frame (ash (pte-physical-address (page-table-entry pte 0)) -12))
                 ;; The block map should only be consulted for active pages.
                 ;; Other kinds of pages indicate that the virtual memory was modified
                 ;; and the page may no longer exist in the most recent block map.
                 (block-info (or (block-info-for-virtual-address address)
                                 (panic "No block info for CoW address?" address))))
            ;; Update PTE bits. Clear CoW bit, make writable.
-           (setf (sys.int::memref-unsigned-byte-64 pte 0)
-                 (make-pte frame
+           (setf (page-table-entry pte 0)
+                 (make-pte pte-frame
                            :writable (and (block-info-writable-p block-info)
                                           (not (block-info-track-dirty-p block-info)))
-                           :dirty (page-dirty-p pte)))
-           (flush-tlb-single address))
+                           :dirty (page-dirty-p pte))))
+         (tlb-shootdown-single address)
+         (finish-tlb-shootdown)
          ;; Return page to normal use.
          (setf (physical-page-frame-type frame) :active)
-         (append-to-page-replacement-list frame)
-         (values *snapshot-bounce-buffer-page*
-                 ;; Don't free the bounce page.
-                 nil
-                 block-id
-                 address))
+         (append-to-page-replacement-list frame))
         (:inactive-writeback
-         ;; Page was copied.
-         (values frame
-                 t
-                 block-id
-                 address))
+         (release-physical-pages frame 1))
         (:wired-backing-writeback
-         ;; Page is a wired backing page.
-         ;; Copy to the bounce buffer.
-         ;; Page may be freed during writeback if VM is modified.
-         (%fast-page-copy (convert-to-pmap-address (ash *snapshot-bounce-buffer-page* 12))
-                          (convert-to-pmap-address (ash frame 12)))
-         ;; Return page to normal use.
-         (setf (physical-page-frame-type frame) :wired-backing)
-         (values *snapshot-bounce-buffer-page*
-                 nil
-                 block-id
-                 address))
+         (setf (physical-page-frame-type frame) :wired-backing))
         (t (panic "Frame " frame " for address " address " has non-writeback type "
-                  (physical-page-frame-type frame)))))))
+                  type))))))
+
+(defun stage-snapshot-pages (buffer limit)
+  ;; Blocks are usually allocated in ascending order and pushed onto the
+  ;; writeback list. Copy a descending run in disk order, starting at the
+  ;; aligned buffer base even for a short run.
+  (with-rw-lock-write (*vm-lock*)
+    (let* ((head *snapshot-pending-writeback-pages*)
+           (high (physical-page-frame-block-id head))
+           (count 1))
+      (loop for frame = (physical-page-frame-next head) then (physical-page-frame-next frame)
+            while (and frame (< count limit)
+                       (eql (physical-page-frame-block-id frame) (- high count)))
+            do (incf count))
+      (loop for frame = head then (physical-page-frame-next frame)
+            for i downfrom (1- count) to 0
+            do (%fast-page-copy (+ buffer (* i +4k-page-size+))
+                                (convert-to-pmap-address (ash frame 12))))
+      (values (- (1+ high) count) count))))
 
 (defun snapshot-write-back-pages ()
-  ;; Write dirty/copied pages back.
-  (let ((n 0))
-    (loop
-       (when (eql n 0)
-         (setf n 100)
-         (debug-print-line *snapshot-pending-writeback-pages-count* " dirty pages to write back"))
-       (decf n)
-       (when (not *snapshot-pending-writeback-pages*) (return))
-       (multiple-value-bind (frame freep block-id address)
-           (pop-pending-snapshot-page)
-         (declare (ignorable address))
-         #+(or)(debug-print-line "Writing back page " frame "/" block-id "/" address)
-         (or (snapshot-write-disk block-id (convert-to-pmap-address (ash frame 12)))
-             (panic "Unable to write page to disk!"))
-         (when freep
-           (release-physical-pages frame 1))))))
+  (let* ((buffer (convert-to-pmap-address (ash *snapshot-bounce-buffer-page* 12)))
+         (sectors-per-page (ceiling +4k-page-size+ (disk-sector-size *paging-disk*)))
+         (limit (min *snapshot-bounce-buffer-pages*
+                     (truncate (disk-max-transfer *paging-disk*) sectors-per-page))))
+    (ensure (plusp limit) "Paging disk cannot write a full page.")
+    (debug-print-line *snapshot-pending-writeback-pages-count* " dirty pages to write back")
+    (loop while *snapshot-pending-writeback-pages*
+          do (multiple-value-bind (block count)
+                 (stage-snapshot-pages buffer limit)
+               ;; Keep frames on the list and out of page replacement until
+               ;; the write completes. Never hold *VM-LOCK* across disk I/O.
+               (unless (snapshot-write-disk block buffer count)
+                 (panic "Unable to write snapshot pages at block " block))
+               (dotimes (i count)
+                 (finish-snapshot-page))))))
 
-(defun snapshot-write-disk (block data)
-  (disk-submit-request *snapshot-disk-request*
-                       *paging-disk*
-                       :write
-                       (* block
-                          (ceiling +4k-page-size+ (disk-sector-size *paging-disk*)))
-                       (ceiling +4k-page-size+ (disk-sector-size *paging-disk*))
-                       data)
+(defun snapshot-write-disk (block data &optional (pages 1))
+  (let ((sectors-per-page (ceiling +4k-page-size+ (disk-sector-size *paging-disk*))))
+    (disk-submit-request *snapshot-disk-request* *paging-disk* :write
+                         (* block sectors-per-page) (* pages sectors-per-page) data))
   (disk-await-request *snapshot-disk-request*))
 
 (defun snapshot-freelist ()
@@ -301,7 +282,8 @@ Returns 4 values:
            ;; No entries, don't bother with this level.
            (store-free bml1-disk 1)
            nil)
-          (t (snapshot-write-disk bml1-disk bml1-memory)
+          (t (when (not (snapshot-write-disk bml1-disk bml1-memory))
+               (panic "Unable to write snapshot BML1"))
              (ash bml1-disk sys.int::+block-map-id-shift+)))))
 
 (defun snapshot-block-map-outer-level (bml next-fn address-part)
@@ -325,7 +307,8 @@ Returns 4 values:
                ;; No entries, don't bother with this level.
                (store-free bml-disk 1)
                nil)
-              (t (snapshot-write-disk bml-disk bml-memory)
+              (t (when (not (snapshot-write-disk bml-disk bml-memory))
+                   (panic "Unable to write snapshot block map"))
                  (ash bml-disk sys.int::+block-map-id-shift+)))
       (free-page bml-memory))))
 
@@ -340,6 +323,11 @@ Returns 4 values:
 
 (defun snapshot-block-map ()
   (ash (snapshot-bml4 *bml4*) (- sys.int::+block-map-id-shift+)))
+
+(defun flush-snapshot-disk ()
+  (disk-submit-request *snapshot-disk-request* *paging-disk* :flush 0 0 nil)
+  (when (not (disk-await-request *snapshot-disk-request*))
+    (panic "Unable to flush snapshot disk")))
 
 (defun take-snapshot ()
   (when *paging-read-only*
@@ -359,6 +347,9 @@ Returns 4 values:
         (set-snapshot-light nil)
         (return-from take-snapshot :retry))
       (debug-print-line "Begin snapshot.")
+      ;; Persist monotonic clock and migrate secondary-CPU timers before copying wired state.
+      (setf *run-time* (max *run-time* (get-internal-run-time)))
+      (platform-prepare-timers-for-snapshot)
       (with-rw-lock-write (*vm-lock*)
         (debug-print-line "deferred blocks: " *store-freelist-n-deferred-free-blocks*)
         (debug-print-line "Copying wired area.")
@@ -373,6 +364,8 @@ Returns 4 values:
         (setf (values freelist-block previously-deferred-free-blocks)
               (snapshot-freelist))))
     (snapshot-write-back-pages)
+    ;; Commit data before publishing its block map in the image header.
+    (flush-snapshot-disk)
     ;; Update the block map & freelist entries in the header.
     (debug-print-line "Updating disk header.")
     (let ((header (convert-to-pmap-address (* (with-rw-lock-write (*vm-lock*)
@@ -388,7 +381,9 @@ Returns 4 values:
         (panic "Unable to read header from disk"))
       (setf (sys.int::memref-unsigned-byte-64 (+ header +image-header-block-map+) 0) bml4-block)
       (setf (sys.int::memref-unsigned-byte-64 (+ header +image-header-freelist+) 0) freelist-block)
-      (snapshot-write-disk 0 header)
+      (when (not (snapshot-write-disk 0 header))
+        (panic "Unable to write snapshot header"))
+      (flush-snapshot-disk)
       (free-page header))
     (with-rw-lock-write (*vm-lock*)
       (store-release-deferred-blocks previously-deferred-free-blocks)))
@@ -468,9 +463,12 @@ This event will be signalled when the epoch changes."
   (allocate-snapshot-wired-backing-pages sys.int::+card-table-base+
                                          (+ sys.int::+card-table-base+ sys.int::+card-table-size+)
                                          :sparse t)
-  ;; ### same here.
-  (setf *snapshot-bounce-buffer-page* (allocate-physical-pages 1
-                                                               :mandatory-p "snapshot bounce page")))
+  ;; Legacy ATA can only DMA below 4 GiB. Keep the single-page path
+  ;; when no suitably large contiguous allocation is available.
+  (let ((base (allocate-physical-pages +snapshot-batch-pages+ :32-bit-only t)))
+    (setf *snapshot-bounce-buffer-page*
+          (or base (allocate-physical-pages 1 :mandatory-p "snapshot bounce page"))
+          *snapshot-bounce-buffer-pages* (if base +snapshot-batch-pages+ 1))))
 
 (defun snapshot ()
   ;; Run a GC before snapshotting to reduce the amount of space required.

@@ -56,21 +56,23 @@
   (:gc :no-frame :layout #*0)
   ;; Argument setup.
   (sys.lap-x86:mov64 :rbx :r8) ; function
-  (sys.lap-x86:mov64 :r8 :rsp) ; sp
   (sys.lap-x86:mov64 :r9 :rbp) ; fp
-  ;; Test if interrupts are enabled.
+  ;; Save interrupt state before modifying flags.
   (sys.lap-x86:pushf)
   (:gc :no-frame :layout #*00)
-  (sys.lap-x86:test64 (:rsp) #x200)
-  (sys.lap-x86:jnz INTERRUPTS-ENABLED)
-  ;; Interrupts are already disabled, tail-call to the function.
-  (sys.lap-x86:add64 :rsp 8) ; drop pushed flags.
-  (sys.lap-x86:jmp (:object :rbx 0))
-  INTERRUPTS-ENABLED
-  ;; Save the old stack pointer.
-  (sys.lap-x86:mov64 (:rsp) :rbp) ; overwrite the saved interrupt state.
+  (sys.lap-x86:pop :rax)
+  (:gc :no-frame :layout #*0)
+  ;; Build a frame and save R15 on the caller's stack.
+  (sys.lap-x86:push :rbp)
+  (:gc :no-frame :layout #*00)
   (sys.lap-x86:mov64 :rbp :rsp)
   (:gc :frame)
+  (sys.lap-x86:sub64 :rsp 16)
+  (sys.lap-x86:mov64 (:stack 1) :r15)
+  (:gc :frame :layout #*01)
+  (sys.lap-x86:mov64 :r8 :rsp) ; sp
+  (sys.lap-x86:test64 :rax #x200)
+  (sys.lap-x86:jz INTERRUPTS-DISABLED)
   ;; Disable interrupts after setting up the frame, not before.
   ;; Modifying the normal stack may cause page-faults which can't
   ;; occur with interrupts disabled.
@@ -78,24 +80,44 @@
   ;; Switch over to the wired stack.
   (sys.lap-x86:fs)
   (sys.lap-x86:mov64 :rsp (:object-location nil #.+x86-64-cpu-wired-stack-pointer+))
-  ;; Call function, argument were setup above.
+  ;; Call function, arguments were setup above.
   (sys.lap-x86:call (:object :rbx 0))
-  (:gc :frame :multiple-values 0)
+  (:gc :frame :layout #*01 :multiple-values 0)
   ;; Switch back to the old stack.
   ;; Do not restore :RBP here, that would touch the old stack with
   ;; interrupts disabled.
-  (sys.lap-x86:mov64 :rsp :rbp)
+  (sys.lap-x86:lea64 :rsp (:rbp -16))
   ;; Reenable interrupts, must not be done when on the wired stack.
   (sys.lap-x86:sti)
-  ;; Now safe to restore :RBP.
-  (sys.lap-x86:pop :rbp)
+  ;; Now safe to restore R15 and RBP.
+  (sys.lap-x86:mov64 :r15 (:stack 1))
+  (:gc :frame :multiple-values 0)
+  (sys.lap-x86:leave)
   (:gc :no-frame :layout #*0 :multiple-values 0)
   ;; Done, return.
+  (sys.lap-x86:ret)
+  INTERRUPTS-DISABLED
+  (:gc :frame :layout #*01)
+  (sys.lap-x86:call (:object :rbx 0))
+  (:gc :frame :layout #*01 :multiple-values 0)
+  (sys.lap-x86:mov64 :r15 (:stack 1))
+  (:gc :frame :multiple-values 0)
+  (sys.lap-x86:leave)
+  (:gc :no-frame :layout #*0 :multiple-values 0)
   (sys.lap-x86:ret))
 
 ;;; Low-level interrupt support.
 
 (sys.int::defglobal *user-interrupt-handlers*)
+(sys.int::defglobal *msi-irqs*)
+(sys.int::defglobal *msi-lock*)
+(sys.int::defglobal *irq-target-cpu-cursor* 0)
+
+(defconstant +msi-vector-min+    #x30)
+(defconstant +msi-vector-max+    #xFC)
+(defconstant +msi-ipi-gap-start+ #x80)
+(defconstant +msi-ipi-gap-end+   #x90)
+(defconstant +msi-address-base+  #xFEE00000)
 
 (defun initialize-interrupts ()
   "Called when the system is booted to reset all user interrupt handlers."
@@ -104,8 +126,84 @@
   ;; but the reset should be done every boot.
   (when (not (boundp '*user-interrupt-handlers*))
     (setf *user-interrupt-handlers* (sys.int::make-simple-vector 256 :wired)))
+  (when (not (boundp '*msi-irqs*))
+    (setf *msi-irqs* (sys.int::make-simple-vector 256 :wired)))
+  (setf *msi-lock* (place-spinlock-initializer)
+        *irq-target-cpu-cursor* 0)
   (dotimes (i 256)
-    (setf (svref *user-interrupt-handlers* i) nil)))
+    (setf (svref *user-interrupt-handlers* i) nil
+          (svref *msi-irqs* i) nil)))
+
+(defun msi-supported-p ()
+  (and (boundp '*lapic-address*)
+       (not (null *lapic-address*))))
+
+(defun msi-interrupt-handler (interrupt-frame info)
+  (let ((irq (svref *msi-irqs* info)))
+    (when irq
+      (irq-deliver interrupt-frame irq)))
+  (lapic-eoi)
+  (maybe-preempt-via-interrupt interrupt-frame))
+
+(defun select-irq-target-cpu ()
+  "Choose an online CPU with APIC ID < #xFF in lock-free round-robin order."
+  (let ((count 0))
+    (dolist (cpu *cpus*)
+      (when (and (eql (x86-64-cpu-state cpu) :online)
+                 (x86-64-cpu-apic-id cpu)
+                 (< (x86-64-cpu-apic-id cpu) #xFF))
+        (incf count)))
+    (when (zerop count)
+      (return-from select-irq-target-cpu *bsp-cpu*))
+    (let ((idx (mod (sys.int::atomic-incf *irq-target-cpu-cursor*) count))
+          (i 0))
+      (dolist (cpu *cpus* *bsp-cpu*)
+        (when (and (eql (x86-64-cpu-state cpu) :online)
+                   (x86-64-cpu-apic-id cpu)
+                   (< (x86-64-cpu-apic-id cpu) #xFF))
+          (when (eql i idx)
+            (return cpu))
+          (incf i))))))
+
+(defun allocate-msi-vector (&key cpu)
+  (when (not (msi-supported-p))
+    (return-from allocate-msi-vector nil))
+  (let* ((target (or cpu (select-irq-target-cpu)))
+         (apic-id (x86-64-cpu-apic-id target)))
+    ;; Target CPU must be online; physical destination #xFF is broadcast
+    ;; and IDs >= #xFF require interrupt remapping.
+    (when (or (not (eql (x86-64-cpu-state target) :online))
+              (not apic-id)
+              (>= apic-id #xFF))
+      (return-from allocate-msi-vector nil))
+    (let* ((irq (make-irq :platform-number nil))
+           (vector (safe-without-interrupts (irq)
+                     (with-symbol-spinlock (*msi-lock*)
+                       (loop for v from +msi-vector-max+ downto +msi-vector-min+
+                             unless (<= +msi-ipi-gap-start+ v (1- +msi-ipi-gap-end+))
+                             when (and (null (svref *msi-irqs* v))
+                                       (let ((handler (svref *user-interrupt-handlers* v)))
+                                         (or (null handler)
+                                             (eql handler 'msi-interrupt-handler))))
+                             do (setf (svref *msi-irqs* v) irq)
+                                (hook-user-interrupt v 'msi-interrupt-handler)
+                                (return v))))))
+      (when vector
+        (values irq
+                vector
+                (logior +msi-address-base+ (ash apic-id 12))
+                vector)))))
+
+(defun free-msi-vector (vector)
+  ;; Keep 'msi-interrupt-handler hooked so any in-flight MSI edge on PCIe
+  ;; or LAPIC IRR simply gets EOI'd instead of triggering unhandled-interrupt.
+  (when (and (integerp vector)
+             (<= +msi-vector-min+ vector +msi-vector-max+))
+    (safe-without-interrupts (vector)
+      (with-symbol-spinlock (*msi-lock*)
+        (when (eql (svref *user-interrupt-handlers* vector) 'msi-interrupt-handler)
+          (setf (svref *msi-irqs* vector) nil)))))
+  (values))
 
 (defun hook-user-interrupt (interrupt handler)
   (check-type handler (or null function symbol))
@@ -345,16 +443,24 @@ If clear, the fault occured in supervisor mode.")
          (svref *i8259-irqs* number))))
 
 (defun all-platform-irqs ()
-  (loop with vector = (if *io-apic-active-p* *io-apic-irqs* *i8259-irqs*)
-        for i below (sys.int::simple-vector-length vector)
-        for irq = (svref vector i)
-        when irq collect irq))
+  (nconc
+   (loop with vector = (if *io-apic-active-p* *io-apic-irqs* *i8259-irqs*)
+         for i below (sys.int::simple-vector-length vector)
+         for irq = (svref vector i)
+         when irq collect irq)
+   (loop for i below 256
+         for irq = (svref *msi-irqs* i)
+         when irq collect irq)))
 
 (defun map-platform-irqs (fn)
   (loop with vector = (if *io-apic-active-p* *io-apic-irqs* *i8259-irqs*)
         for i below (sys.int::simple-vector-length vector)
         for irq = (svref vector i)
-        when irq do (funcall fn irq)))
+        when irq do (funcall fn irq))
+  (dotimes (i 256)
+    (let ((irq (svref *msi-irqs* i)))
+      (when irq
+        (funcall fn irq)))))
 
 (defun platform-mask-irq (vector)
   (cond (*io-apic-active-p*

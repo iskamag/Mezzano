@@ -5,6 +5,8 @@
 (defconstant +msr-ia32-fs-base+   #xC0000100)
 (defconstant +msr-ia32-gs-base+   #xC0000101)
 (defconstant +msr-ia32-kernel-gs+ #xC0000102)
+(defconstant +msr-ia32-pat+       #x00000277)
+(defconstant +msr-ia32-tsc-deadline+ #x000006E0)
 
 (sys.int::defglobal *n-up-cpus*)
 (sys.int::defglobal *cpus*)
@@ -12,6 +14,9 @@
 
 (sys.int::defglobal *lapic-address*)
 (sys.int::defglobal *lapic-x2apic-mode*)
+(sys.int::defglobal *mwait-supported-p*)
+(sys.int::defglobal *acpi-c2-port*)
+(sys.int::defglobal *acpi-c2-timer*)
 
 (defconstant +lapic-reg-id+ #x02)
 (defconstant +lapic-reg-version+ #x03)
@@ -45,6 +50,7 @@
 
 (defconstant +lapic-svr-enable+ #x100)
 (defconstant +lapic-lvt-mask+ #x10000)
+(defconstant +lapic-lvt-timer-tsc-deadline+ #x40000)
 
 (defconstant +lapic-icr-delivery-pending+ #x1000)
 
@@ -55,8 +61,13 @@
 (defconstant +ipi-type-init+ 5)
 (defconstant +ipi-type-sipi+ 6)
 
-;; x2APIC constants.
+;; x2APIC, TSC-Deadline & MONITOR/MWAIT constants.
+(defconstant +cpuid-feature-monitor+ 3)
 (defconstant +cpuid-feature-x2apic+ 21)
+(defconstant +cpuid-feature-tsc-deadline+ 24)
+(defconstant +cpuid-mwait-leaf+ 5)
+(defconstant +cpuid-mwait-extensions+ 0) ; CPUID.05H ECX bit 0
+(defconstant +cpuid-mwait-interrupt-break+ 1) ; CPUID.05H ECX bit 1
 (defconstant +msr-ia32-apic-base-x2apic-enable+ #x400)
 (defconstant +msr-ia32-apic-base-enable+ #x800)
 (defconstant +x2apic-msr-base+ #x800)
@@ -123,11 +134,14 @@
   irq-stack
   page-fault-stack
   lapic-timer-active
-  page-fault-hook)
+  page-fault-hook
+  timer-queue
+  preemption-deadline
+  timer-wheel-deadline
+  housekeeping-deadline
+  profile-deadline)
 
-(defconstant +ap-trampoline-physical-address+ #x7000
-  "Where the AP trampoline should be copied to in physical memory.
-The bootloader is loaded to #x7C00, so #x7000 should be safe.")
+(sys.int::defglobal *ap-trampoline-physical-address*)
 
 (defconstant +wakeup-ipi-vector+ #x80
   "This interrupt is sent to idle CPUs when a thread becomes runnable.")
@@ -143,6 +157,12 @@ The bootloader is loaded to #x7C00, so #x7000 should be safe.")
 
 (defconstant +magic-button-ipi-vector+ #x84
   "Sent to CPUs when the magic debug button is pressed.")
+
+;; Symmetric per-CPU tickless LAPIC timer state (reset unconditionally on boot).
+(sys.int::defglobal *timer-wheel-enabled* nil)
+(sys.int::defglobal *lapic-tsc-deadline-mode* nil)
+(sys.int::defglobal *profile-owner-cpu* nil)
+(sys.int::defglobal *bsp-timer-rearm-pending* nil)
 
 (defun set-idt-entry (cpu idt-index
                       &key (offset 0) (segment #x0008)
@@ -235,15 +255,74 @@ The bootloader is loaded to #x7C00, so #x7000 should be safe.")
                        (not (eql cpu (local-cpu)))))
           (send-ipi (x86-64-cpu-apic-id cpu) type vector))))))
 
-(defun send-wakeup-ipi-to-cpu (cpu)
-  (send-ipi (x86-64-cpu-apic-id cpu) +ipi-type-fixed+ +wakeup-ipi-vector+))
+(defun wake-idle-cpu (cpu)
+  "Wake CPU after clearing its IDLE-P flag.
+MWAIT CPUs are woken by the store to IDLE-P; others need an IPI."
+  (unless *mwait-supported-p*
+    (send-ipi (x86-64-cpu-apic-id cpu) +ipi-type-fixed+ +wakeup-ipi-vector+)))
 
 (defun broadcast-wakeup-ipi ()
-  (broadcast-ipi +ipi-type-fixed+ +wakeup-ipi-vector+))
+  (cond (*mwait-supported-p*
+         ;; Idle MWAIT CPUs are woken by clearing IDLE-P; busy CPUs still
+         ;; need an IPI so wakeup-ipi-handler can preempt them.
+         (when (and (boundp '*lapic-address*) *lapic-address*)
+           (safe-without-interrupts ()
+             (let ((self (local-cpu)))
+               (dolist (cpu *cpus*)
+                 (when (eql (x86-64-cpu-state cpu) :online)
+                   (cond ((cpu-idle-p cpu)
+                          (setf (cpu-idle-p cpu) nil))
+                         ((not (eql cpu self))
+                          (send-ipi (x86-64-cpu-apic-id cpu) +ipi-type-fixed+ +wakeup-ipi-vector+)))))))))
+        (t
+         (broadcast-ipi +ipi-type-fixed+ +wakeup-ipi-vector+))))
+
+(sys.int::define-lap-function %cpu-monitor-mwait ((cpu expected))
+  "Wait for CPU's IDLE-P slot to change from EXPECTED, using MONITOR/MWAIT.
+Must be called with interrupts disabled; returns on a store to the slot or
+a pending interrupt."
+  (:gc :no-frame :layout #*0)
+  (sys.lap-x86:lea64 :rax (:object-location :r8 #.+x86-64-cpu-idle-p+))
+  (sys.lap-x86:xor32 :ecx :ecx)
+  (sys.lap-x86:xor32 :edx :edx)
+  (sys.lap-x86:monitor)
+  (sys.lap-x86:cmp64 (:rax) :r9)
+  (sys.lap-x86:jne DONE)
+  (sys.lap-x86:xor32 :eax :eax)
+  (sys.lap-x86:mov32 :ecx 1)
+  (sys.lap-x86:mwait)
+  DONE
+  (sys.lap-x86:mov64 :r8 :r14)
+  (sys.lap-x86:xor32 :ecx :ecx)
+  (sys.lap-x86:ret))
+
+(defun cpu-idle-wait ()
+  "Wait for a wakeup with interrupts disabled; returns with them disabled."
+  (cond (*acpi-c2-port*
+         ;; Enter with interrupts masked. A pending interrupt wakes C2.
+         ;; HLT is a fallback if the register read returns without sleeping.
+         (when (cpu-idle-p (local-cpu))
+           (sys.int::io-port/8 *acpi-c2-port*)
+           (sys.int::io-port/32 *acpi-c2-timer*))
+         (%wait-for-interrupt))
+        (*mwait-supported-p*
+         (%cpu-monitor-mwait (local-cpu) t)
+         ;; Let any interrupt that broke MWAIT run before disabling again.
+         ;; CPU-RELAX gives STI's interrupt shadow an instruction boundary.
+         (%enable-interrupts)
+         (sys.int::cpu-relax))
+        (t
+         (%wait-for-interrupt)))
+  (%disable-interrupts))
 
 (defun wakeup-ipi-handler (interrupt-frame info)
   (declare (ignore info))
   (lapic-eoi)
+  (when (and (eql (local-cpu) *bsp-cpu*)
+             (eql (sys.int::cas (sys.int::symbol-global-value '*bsp-timer-rearm-pending*)
+                                t nil)
+                  t))
+    (platform-rearm-local-timer-wheel))
   (maybe-preempt-via-interrupt interrupt-frame))
 
 (defun broadcast-panic-ipi ()
@@ -257,8 +336,7 @@ The bootloader is loaded to #x7C00, so #x7000 should be safe.")
 (sys.int::defglobal *non-quiescent-cpus-remaining*)
 (declaim (type fixnum *non-quiescent-cpus-remaining*))
 
-;; FIXME: quiesce-cpus-for-world-stop and begin-tlb-shootdown both need to
-;; prevent migration across CPUs.
+;; FIXME: quiesce-cpus-for-world-stop needs to prevent migration across CPUs.
 (defun quiesce-cpus-for-world-stop ()
   "Bring all CPUs to a consistent state to stop the world.
 Protected by the world stop lock."
@@ -296,27 +374,38 @@ Protected by the world stop lock."
       (%%switch-to-thread-common idle
                                  idle))))
 
-;; TODO: This needs to be fixed up to prevent multiple CPUs hitting it at
-;; once. It can't currently happen because it is only used from IRQ handlers
-;; and IRQs are only sent to the BSP.
+(sys.int::defglobal *debug-magic-button-owner* nil)
 (sys.int::defglobal *debug-magic-button-hold-variable*)
 (sys.int::defglobal *debug-magic-button-ready-variable*)
 (declaim (type fixnum *debug-magic-button-ready-variable*))
 
 (defun stop-other-cpus-for-debug-magic-button ()
+  (let ((self (local-cpu)))
+    ;; Serialize concurrent callers across CPUs (e.g. profiler + input IRQ);
+    ;; losers service any active hold barrier so two CPUs can never deadlock.
+    (loop
+       (when (eql (sys.int::cas (sys.int::symbol-global-value '*debug-magic-button-owner*)
+                                nil self)
+                  nil)
+         (return))
+       (magic-button-poll-without-frame)
+       (sys.int::cpu-relax)))
   (setf (sys.int::atomic *debug-magic-button-ready-variable*) (1- *n-up-cpus*)
         (sys.int::atomic *debug-magic-button-hold-variable*) t)
   (broadcast-ipi +ipi-type-fixed+ +magic-button-ipi-vector+)
   ;; Wait for other CPUs to arrive, this ensures the thread state is actually
   ;; consistent.
-  (loop until (eql (sys.int::atomic *debug-magic-button-ready-variable*) 0)))
+  (loop until (eql (sys.int::atomic *debug-magic-button-ready-variable*) 0)
+        do (sys.int::cpu-relax)))
 
 (defun resume-other-cpus-for-debug-magic-button ()
   (setf (sys.int::atomic *debug-magic-button-ready-variable*) (1- *n-up-cpus*)
         (sys.int::atomic *debug-magic-button-hold-variable*) nil)
   ;; Wait for other CPUs to leave, this ensures they've all seen
   ;; the hold variable going to NIL.
-  (loop until (eql (sys.int::atomic *debug-magic-button-ready-variable*) 0)))
+  (loop until (eql (sys.int::atomic *debug-magic-button-ready-variable*) 0)
+        do (sys.int::cpu-relax))
+  (setf (sys.int::atomic *debug-magic-button-owner*) nil))
 
 (defun magic-button-ipi-handler (interrupt-frame info)
   (declare (ignore info))
@@ -335,16 +424,33 @@ Protected by the world stop lock."
   (loop while (sys.int::atomic *debug-magic-button-hold-variable*))
   (sys.int::atomic-decf *debug-magic-button-ready-variable*))
 
+(defun magic-button-poll-without-frame ()
+  (when (sys.int::atomic *debug-magic-button-hold-variable*)
+    (sys.int::atomic-decf *debug-magic-button-ready-variable*)
+    (loop while (sys.int::atomic *debug-magic-button-hold-variable*)
+          do (sys.int::cpu-relax))
+    (sys.int::atomic-decf *debug-magic-button-ready-variable*)))
+
 (sys.int::defglobal *tlb-shootdown-in-progress* nil)
+(sys.int::defglobal *tlb-shootdown-irq-state* nil)
 (sys.int::defglobal *busy-tlb-shootdown-cpus*)
 (declaim (type fixnum *busy-tlb-shootdown-cpus*))
+(sys.int::defglobal *tlb-shootdown-base* 0)
+(sys.int::defglobal *tlb-shootdown-pages* 0)
+(declaim (type fixnum *tlb-shootdown-pages*))
 
-;; TODO: This unconditionally invalidates the entire TLB.
-;; Should be more fine-grained.
+(defconstant +tlb-shootdown-batch-size+ 64)
 
 (defun check-tlb-shootdown-not-in-progress ()
   (ensure (not (sys.int::atomic *tlb-shootdown-in-progress*))
           "TLB shootdown in progress!"))
+
+(defun wait-for-tlb-shootdown-cpus ()
+  (loop
+     (when (eql (sys.int::atomic *busy-tlb-shootdown-cpus*) 0)
+       (return))
+     (magic-button-poll-without-frame)
+     (sys.int::cpu-relax)))
 
 (defun begin-tlb-shootdown ()
   "Bring all CPUs to state ready for TLB shootdown.
@@ -352,35 +458,55 @@ TLB shootdown must be protected by the VM lock."
   (ensure (rw-lock-write-held-p *vm-lock*) "VM lock not held when doing TLB shootdown!")
   (ensure (not (sys.int::atomic *tlb-shootdown-in-progress*))
           "TLB shootdown already in progress!")
-  (setf (sys.int::atomic *tlb-shootdown-in-progress*) t)
-  (setf (sys.int::atomic *busy-tlb-shootdown-cpus*) (1- *n-up-cpus*))
-  (broadcast-ipi +ipi-type-fixed+ +tlb-shootdown-ipi-vector+)
-  ;; Wait for other CPUs to reach the handler.
-  (loop
-     (when (eql (sys.int::atomic *busy-tlb-shootdown-cpus*) 0)
-       (return))
-     (sys.int::cpu-relax)))
-
-(defun tlb-shootdown-single (address)
-  (declare (ignore address))
-  (ensure (sys.int::atomic *tlb-shootdown-in-progress*)))
+  ;; Disable local IRQs across the shootdown so this CPU cannot migrate or take
+  ;; a quiesce IPI while holding remote peers in the shootdown IPI handler.
+  (ensure-on-wired-stack)
+  (let ((irq-state (sys.int::%save-irq-state)))
+    (%disable-interrupts)
+    (setf *tlb-shootdown-irq-state* irq-state
+          *tlb-shootdown-base* 0
+          *tlb-shootdown-pages* 0
+          (sys.int::atomic *tlb-shootdown-in-progress*) t
+          (sys.int::atomic *busy-tlb-shootdown-cpus*) (1- *n-up-cpus*))
+    (broadcast-ipi +ipi-type-fixed+ +tlb-shootdown-ipi-vector+)
+    (wait-for-tlb-shootdown-cpus)))
 
 (defun tlb-shootdown-range (base length)
-  (declare (ignore base length))
-  (ensure (sys.int::atomic *tlb-shootdown-in-progress*)))
+  (ensure (sys.int::atomic *tlb-shootdown-in-progress*))
+  (ensure (>= length 0))
+  (when (plusp length)
+    (let* ((start (align-down base #x1000))
+           (end (align-up (+ base length) #x1000))
+           (pages (ash (- end start) -12)))
+      (cond ((<= pages +tlb-shootdown-batch-size+)
+             (cond ((eql *tlb-shootdown-pages* 0)
+                    (setf *tlb-shootdown-base* start
+                          *tlb-shootdown-pages* pages))
+                   (t
+                    (setf *tlb-shootdown-pages* -1)))
+             (dotimes (i pages)
+               (flush-tlb-single (+ start (* i #x1000)))))
+            (t
+             (setf *tlb-shootdown-pages* -1)
+             (flush-tlb))))))
+
+(defun tlb-shootdown-single (address)
+  (tlb-shootdown-range (align-down address #x1000) #x1000))
 
 (defun tlb-shootdown-all ()
-  (ensure (sys.int::atomic *tlb-shootdown-in-progress*)))
+  (ensure (sys.int::atomic *tlb-shootdown-in-progress*))
+  (setf *tlb-shootdown-pages* -1)
+  (flush-tlb))
 
 (defun finish-tlb-shootdown ()
   (ensure (sys.int::atomic *tlb-shootdown-in-progress*))
-  (setf (sys.int::atomic *busy-tlb-shootdown-cpus*) (1- *n-up-cpus*))
-  (setf (sys.int::atomic *tlb-shootdown-in-progress*) nil)
+  (setf (sys.int::atomic *busy-tlb-shootdown-cpus*) (1- *n-up-cpus*)
+        (sys.int::atomic *tlb-shootdown-in-progress*) nil)
   ;; Wait for CPUs to leave the handler.
-  (loop
-     (when (eql (sys.int::atomic *busy-tlb-shootdown-cpus*) 0)
-       (return))
-     (sys.int::cpu-relax)))
+  (wait-for-tlb-shootdown-cpus)
+  (let ((irq-state *tlb-shootdown-irq-state*))
+    (setf *tlb-shootdown-irq-state* nil)
+    (sys.int::%restore-irq-state irq-state)))
 
 (defun tlb-shootdown-ipi-handler (interrupt-frame info)
   (declare (ignore info))
@@ -393,7 +519,13 @@ TLB shootdown must be protected by the VM lock."
      (when (sys.int::atomic *debug-magic-button-hold-variable*)
        (magic-button-ipi-handler-1 interrupt-frame))
      (sys.int::cpu-relax))
-  (flush-tlb)
+  (let ((pages *tlb-shootdown-pages*)
+        (base *tlb-shootdown-base*))
+    (cond ((minusp pages)
+           (flush-tlb))
+          ((plusp pages)
+           (dotimes (i pages)
+             (flush-tlb-single (+ base (* i #x1000)))))))
   (sys.int::atomic-decf *busy-tlb-shootdown-cpus*))
 
 (sys.int::define-lap-function local-cpu (())
@@ -533,12 +665,63 @@ TLB shootdown must be protected by the VM lock."
   (setf (x86-64-cpu-wired-stack-pointer cpu) wired-stack-pointer)
   (setf (x86-64-cpu-idle-thread cpu) idle-thread))
 
+(defconstant +pat-encoding-uncached+        #x00)
+(defconstant +pat-encoding-write-combining+ #x01)
+(defconstant +pat-encoding-write-through+   #x04)
+(defconstant +pat-encoding-write-back+      #x06)
+(defconstant +pat-encoding-uncached-minus+  #x07)
+
+;;; PAT slot index is (PAT << 2) | (PCD << 1) | PWT, matching the PTE bits.
+;;; Slot 2 is UC (not UC-) so PCD alone means uncached; slot 4 is WC.
+;;; See X86-64/MEMATTR-PTE-BITS.
+(defconstant +x86-64-pat-slot-encodings+
+  ;; Slot 0..7: WB, WT, UC, UC-, WC, WT, UC, UC-
+  (if (boundp '+x86-64-pat-slot-encodings+)
+      (symbol-value '+x86-64-pat-slot-encodings+)
+      '(#x06 #x04 #x00 #x07 #x01 #x04 #x00 #x07)))
+
+(defun x86-64-pat-msr-value ()
+  ;; Expected value: #x0700040107000406.
+  (let ((value 0)
+        (slot 0))
+    (dolist (encoding +x86-64-pat-slot-encodings+ value)
+      (setf value (logior value (ash encoding (* slot 8))))
+      (incf slot))))
+
+(defun memattr-initialize-cpu ()
+  "Program this CPU's memory attribute state.
+Must run before any non-write-back mapping is installed."
+  (setf (sys.int::msr +msr-ia32-pat+) (x86-64-pat-msr-value))
+  (values))
+
+(defun memattr-table ()
+  "Return the PAT MSR contents as an alist of (slot . encoding) pairs."
+  (let ((value (sys.int::msr +msr-ia32-pat+)))
+    (loop for slot below 8
+          collect (cons slot (ldb (byte 8 (* slot 8)) value)))))
+
+(defun initialize-mwait ()
+  ;; Never inherit I/O ports from the machine that wrote the snapshot.
+  (setf *acpi-c2-port* nil *acpi-c2-timer* nil)
+  (setf *mwait-supported-p*
+        (and (>= (nth-value 0 (sys.int::%cpuid 0 0)) +cpuid-mwait-leaf+)
+             (logbitp +cpuid-feature-monitor+
+                      (nth-value 2 (sys.int::%cpuid 1 0)))
+             ;; Line sizes are ignored; IDLE-P is padded for 64-byte lines.
+             (let ((flags (nth-value 2 (sys.int::%cpuid +cpuid-mwait-leaf+ 0))))
+               (and (logbitp +cpuid-mwait-extensions+ flags)
+                    (logbitp +cpuid-mwait-interrupt-break+ flags))))))
+
 (defun initialize-boot-cpu ()
   "Generate GDT, IDT and TSS for the boot CPU."
   (setf *cpus* '()
         *n-up-cpus* 1)
-  (setf (sys.int::atomic *debug-magic-button-hold-variable*) nil)
-  (setf (sys.int::atomic *tlb-shootdown-in-progress*) nil)
+  (memattr-initialize-cpu)
+  (initialize-mwait)
+  (setf (sys.int::atomic *debug-magic-button-owner*) nil
+        (sys.int::atomic *debug-magic-button-hold-variable*) nil)
+  (setf (sys.int::atomic *tlb-shootdown-in-progress*) nil
+        *tlb-shootdown-irq-state* nil)
   (populate-cpu-info *bsp-cpu*
                      (+ (car sys.int::*bsp-wired-stack*) (cdr sys.int::*bsp-wired-stack*))
                      (+ (car sys.int::*exception-stack*) (cdr sys.int::*exception-stack*))
@@ -547,6 +730,7 @@ TLB shootdown must be protected by the VM lock."
                      sys.int::*bsp-idle-thread*)
   (setf (x86-64-cpu-state *bsp-cpu*) :online)
   (setf (cpu-idle-p *bsp-cpu*) nil)
+  (initialize-platform-time-early)
   ;; Load various bits.
   (setf (sys.int::msr +msr-ia32-fs-base+)
         (sys.int::lisp-object-address *bsp-cpu*))
@@ -559,7 +743,7 @@ TLB shootdown must be protected by the VM lock."
 (defconstant +ap-bootstrap-real-pml4-offset+ #x210)
 (defconstant +ap-bootstrap-cpu-vector-offset+ #x218)
 
-;; This function gets copied to #x7000 physical and is used to boot the APs.
+;; This function gets copied to *AP-TRAMPOLINE-PHYSICAL-ADDRESS* and is used to boot the APs.
 ;; It needs the FREF for %%AP-ENTRY-POINT at base + #x200, the initial PML4 at +#x208,
 ;; the true PML4 at +#x210, and the CPU info pointer at +#x218.
 (sys.int::define-lap-function %%ap-bootstrap ()
@@ -736,6 +920,7 @@ TLB shootdown must be protected by the VM lock."
 ;; CR4 configured to enable SSE.
 (defun %%ap-entry-point ()
   ;; CPU vector has been configured for us, just load the required bits.
+  (memattr-initialize-cpu)
   (load-cpu-bits (local-cpu))
   ;; Enable x2APIC on APs if the BSP enabled it.
   (when *lapic-x2apic-mode*
@@ -802,15 +987,33 @@ TLB shootdown must be protected by the VM lock."
   ;; Make sure other CPUs see the trampoline before they receive INIT.
   (%wbinvd))
 
+(defun lapic-tsc-deadline-supported-p ()
+  (logbitp +cpuid-feature-tsc-deadline+
+           (nth-value 2 (sys.int::%cpuid 1 0))))
+
+(defun lapic-enable-tsc-deadline-on-local-cpu ()
+  "Switch the local CPU's LAPIC timer into TSC-Deadline mode (disarmed)."
+  (setf (lapic-reg +lapic-reg-lvt-timer+)
+        (logior +lapic-vector-timer+ +lapic-lvt-timer-tsc-deadline+))
+  ;; Intel SDM Vol. 3A 10.5.4.1: serialize LVT Timer mode switch before WRMSR.
+  (sys.int::%mfence)
+  (%disarm-tsc-deadline)
+  (setf (x86-64-cpu-lapic-timer-active (local-cpu)) nil))
+
 (defun lapic-setup ()
-  (setf (lapic-reg +lapic-reg-lvt-error+) +lapic-vector-err+)
-  ;; Configure timer to divide by 16
-  (setf (lapic-reg +lapic-reg-timer-initial-count+) 0)
-  (setf (lapic-reg +lapic-reg-lvt-timer+) +lapic-vector-timer+)
-  (setf (lapic-reg +lapic-reg-timer-divide-configuration+) #x03)
-  ;; Enable LAPIC
+  (setf (x86-64-cpu-lapic-timer-active (local-cpu)) nil)
+  ;; Enable LAPIC FIRST: per Intel SDM Vol. 3A 10.4.7.2, LVT mask bits are
+  ;; forced to 1 while SVR[8]=0 (APs wake from INIT/SIPI software-disabled).
   (setf (lapic-reg +lapic-reg-spurious-interrupt-vector+)
         (logior +lapic-svr-enable+ +lapic-vector-svr+))
+  (setf (lapic-reg +lapic-reg-lvt-error+) +lapic-vector-err+)
+  (cond (*lapic-tsc-deadline-mode*
+         (lapic-enable-tsc-deadline-on-local-cpu))
+        (t
+         ;; Configure one-shot timer to divide by 16.
+         (setf (lapic-reg +lapic-reg-timer-initial-count+) 0)
+         (setf (lapic-reg +lapic-reg-lvt-timer+) +lapic-vector-timer+)
+         (setf (lapic-reg +lapic-reg-timer-divide-configuration+) #x03)))
   ;; Write to ESR to clear the error state.
   (setf (lapic-reg +lapic-reg-error-status+) 0))
 
@@ -873,6 +1076,151 @@ TLB shootdown must be protected by the VM lock."
   ;; Preemption timers are per-CPU...
   (x86-64-cpu-lapic-timer-active (local-cpu)))
 
+(defun platform-attach-boot-timer-queue (queue)
+  (setf (timer-queue-owner-cpu queue) *bsp-cpu*
+        (x86-64-cpu-timer-queue *bsp-cpu*) queue))
+
+(defun platform-local-timer-queue ()
+  (or (x86-64-cpu-timer-queue (local-cpu))
+      *active-timers*))
+
+(defun platform-dump-active-timers ()
+  (cond ((and (boundp '*cpus*) *cpus*)
+         (dolist (cpu *cpus*)
+           (let ((tq (x86-64-cpu-timer-queue cpu)))
+             (when (and tq (not (timer-list-empty-p tq)))
+               (debug-print-line " CPU " (x86-64-cpu-apic-id cpu) ":")
+               (dump-timer-queue tq)))))
+        ((boundp '*active-timers*)
+         (dump-timer-queue *active-timers*))))
+
+(defun platform-prepare-timers-for-snapshot ()
+  "Safely migrate active timers from secondary CPUs into *ACTIVE-TIMERS* before snapshot.
+Never mutates remote CPUs' deadline slots; re-arms *BSP-CPU* locally via wakeup IPI."
+  (when (and (boundp '*active-timers*) (boundp '*cpus*))
+    (safe-without-interrupts ()
+      (let ((migrated nil))
+        (dolist (cpu *cpus*)
+          (let ((tq (x86-64-cpu-timer-queue cpu)))
+            (when (and tq (not (eql tq *active-timers*)))
+              (loop
+                 (let ((timer nil))
+                   (with-place-spinlock ((timer-queue-lock tq))
+                     (unless (timer-list-empty-p tq)
+                       (setf timer (timer-list-pop-front tq)
+                             (sys.int::atomic (timer-owner-queue timer) :release) :busy)))
+                   (when (null timer)
+                     (return))
+                   (with-place-spinlock ((timer-queue-lock *active-timers*))
+                     (timer-insert-sorted-locked timer *active-timers*)
+                     (setf (sys.int::atomic (timer-owner-queue timer) :release) *active-timers*
+                           migrated t)))))))
+        (when migrated
+          (cond ((eql (local-cpu) *bsp-cpu*)
+                 (platform-rearm-local-timer-wheel))
+                (t
+                 (setf (sys.int::atomic *bsp-timer-rearm-pending*) t)
+                 (send-ipi (x86-64-cpu-apic-id *bsp-cpu*)
+                           +ipi-type-fixed+
+                           +wakeup-ipi-vector+))))))))
+
+(defun lapic-rearm-local-cpu (cpu)
+  "Program CPU's local LAPIC timer (TSC-Deadline or one-shot) to
+min(preemption, timer-wheel, housekeeping, profile).
+Must be called on CPU with interrupts disabled. Never touches paged bignums!"
+  (let* ((p (x86-64-cpu-preemption-deadline cpu))
+         (w (x86-64-cpu-timer-wheel-deadline cpu))
+         (h (x86-64-cpu-housekeeping-deadline cpu))
+         (pr (x86-64-cpu-profile-deadline cpu))
+         (target nil))
+    (when p (setf target p))
+    ;; Any non-fixnum W is a far-future positive bignum (> any fixnum deadline);
+    ;; test FIXNUMP in-register so we never call paged generic-< or fault on paged bignums.
+    (when (and w (sys.int::fixnump w) (or (null target) (< w target)))
+      (setf target w))
+    (when (and h (or (null target) (< h target))) (setf target h))
+    (when (and pr (or (null target) (< pr target))) (setf target pr))
+    (cond ((or target w)
+           (let ((now (get-internal-run-time)))
+             (cond (*lapic-tsc-deadline-mode*
+                    (let ((rem (if (null target)
+                                   #.(* 3600 internal-time-units-per-second)
+                                   (let ((cap (+ now #.(* 3600 internal-time-units-per-second))))
+                                     (cond ((<= target now) 1)
+                                           ((>= target cap) #.(* 3600 internal-time-units-per-second))
+                                           (t (- target now)))))))
+                      (setf (x86-64-cpu-lapic-timer-active cpu) t)
+                      (%arm-tsc-deadline-us rem *tsc-cycles-per-us-q32*)))
+                   (t
+                    (let* ((rem (if (null target)
+                                    #.(* 5 internal-time-units-per-second)
+                                    (let ((cap (+ now #.(* 5 internal-time-units-per-second))))
+                                      (cond ((<= target now) 1)
+                                            ((>= target cap) #.(* 5 internal-time-units-per-second))
+                                            (t (- target now))))))
+                           (cycles (min #x7FFFFFFF
+                                        (max 1 (lapic-timer-convert-from-internal-time-units rem)))))
+                      (setf (x86-64-cpu-lapic-timer-active cpu) t
+                            (lapic-reg +lapic-reg-timer-initial-count+) cycles))))))
+          (t
+           (setf (x86-64-cpu-lapic-timer-active cpu) nil)
+           (cond (*lapic-tsc-deadline-mode*
+                  (%disarm-tsc-deadline))
+                 (t
+                  (setf (lapic-reg +lapic-reg-timer-initial-count+) 0)))))))
+
+(defun local-housekeeping-interval ()
+  "Return the shortest active non-profiler housekeeping interval in us, or NIL."
+  (cond ((not (null (wait-queue-head *heartbeat-wait-queue*)))
+         1000)
+        ((lights-decaying-p)
+         20000)
+        (t nil)))
+
+(defun platform-rearm-local-timer-wheel ()
+  "Recompute and program the local CPU's LAPIC timer from its own timer queue.
+Called with interrupts disabled and local timer-queue lock NOT held."
+  (when *timer-wheel-enabled*
+    (let* ((cpu (local-cpu))
+           (tq (platform-local-timer-queue))
+           (now (get-internal-run-time)))
+      (multiple-value-bind (next-deadline woke)
+          (expire-timer-queue tq now)
+        (declare (ignore woke))
+        (setf (x86-64-cpu-timer-wheel-deadline cpu) next-deadline)
+        (lapic-rearm-local-cpu cpu)))))
+
+(defun platform-request-housekeeping (interval-us)
+  "Lock-free request for a local-CPU housekeeping tick within INTERVAL-US microseconds.
+Zero BSP dependency, zero cross-CPU IPIs, safe from *GLOBAL-THREAD-LOCK*, SET-LIGHT, and boot/STW."
+  (when *timer-wheel-enabled*
+    (safe-without-interrupts (interval-us)
+      (let* ((cpu (local-cpu))
+             (now (get-internal-run-time))
+             (want (+ now interval-us))
+             (cur (x86-64-cpu-housekeeping-deadline cpu)))
+        (when (or (null cur) (< want cur))
+          (setf (x86-64-cpu-housekeeping-deadline cpu) want)
+          (lapic-rearm-local-cpu cpu))))))
+
+(defun platform-request-profiling ()
+  "Start independent 100 Hz profiler sampling on the calling CPU (zero IPIs, zero BSP crown)."
+  (when *timer-wheel-enabled*
+    (safe-without-interrupts ()
+      (let ((cpu (local-cpu)))
+        (setf *profile-owner-cpu* cpu
+              (x86-64-cpu-profile-deadline cpu) (+ (get-internal-run-time) 10000))
+        (lapic-rearm-local-cpu cpu)))))
+
+(defun platform-stop-profiling ()
+  "Invalidate profiling ownership so any stale deadline on an old CPU cannot collide."
+  (setf *profile-owner-cpu* nil))
+
+(defun platform-resume-profiling ()
+  "Resume active profiling on warm boot strictly after secondary CPU bring-up completes."
+  (when (and (boundp '*enable-profiling*) *enable-profiling*)
+    (platform-request-profiling)))
+
 (defun preemption-timer-reset (time-remaining)
   "Configure the preemption timer to go off after TIME-REMAINING internal time units.
 If TIME-REMAINING is NIL, then the timer is disabled.
@@ -881,41 +1229,85 @@ Returns the previous time remaining, or NIL if the timer was previously disabled
 This is a one-shot timer and must be reset after firing."
   (ensure (or (null time-remaining) (>= time-remaining 0)))
   (safe-without-interrupts (time-remaining)
-    (let ((old-remaining (preemption-timer-remaining)))
-      (cond (time-remaining
+    (let ((old-remaining (preemption-timer-remaining))
+          (cpu (local-cpu)))
+      (cond (*timer-wheel-enabled*
+             (setf (x86-64-cpu-preemption-deadline cpu)
+                   (if time-remaining
+                       (+ (get-internal-run-time) time-remaining)
+                       nil))
+             (lapic-rearm-local-cpu cpu))
+            (time-remaining
              (setf (lapic-reg +lapic-reg-timer-initial-count+)
                    (max 1 (lapic-timer-convert-from-internal-time-units time-remaining)))
-             (setf (x86-64-cpu-lapic-timer-active (local-cpu)) t))
+             (setf (x86-64-cpu-lapic-timer-active cpu) t))
             (t
              (setf (lapic-reg +lapic-reg-timer-initial-count+) 0)
-             (setf (x86-64-cpu-lapic-timer-active (local-cpu)) nil)))
+             (setf (x86-64-cpu-lapic-timer-active cpu) nil)))
       old-remaining)))
 
 (defun preemption-timer-remaining ()
   (safe-without-interrupts ()
-    (if (lapic-timer-active)
-        (lapic-timer-convert-to-internal-time-units
-         (lapic-reg +lapic-reg-timer-current-count+))
-        nil)))
+    (let ((cpu (local-cpu)))
+      (cond (*timer-wheel-enabled*
+             (let ((p (x86-64-cpu-preemption-deadline cpu)))
+               (when p
+                 (max 0 (- p (get-internal-run-time))))))
+            ((x86-64-cpu-lapic-timer-active cpu)
+             (lapic-timer-convert-to-internal-time-units
+              (lapic-reg +lapic-reg-timer-current-count+)))
+            (t nil)))))
 
 (defun lapic-timer-handler (interrupt-frame info)
   (declare (ignore info))
   (lapic-eoi)
-  ;; Avoid a race condition:
-  ;; 1) thread blocks & task switch begins
-  ;; 2) interrupts masked
-  ;; 3) lapic timer expires, pending interrupt
-  ;; 4) scheduler resets preemption timer
-  ;; 5) task switch ends, interrupts unmasked
-  ;; 6) pending interrupt from (3) delivered
-  ;; Test both the timer count and the timer activity state,
-  ;; if the count is nonzero then the timer was restarted and is still ticking.
-  ;; If it is zero, then it may be a legitimate IRQ or the preemtion timer
-  ;; may have been disabled and the zero reading is from disabling the timer.
-  (when (or (not (zerop (lapic-reg +lapic-reg-timer-current-count+)))
-            (not (lapic-timer-active)))
-    (return-from lapic-timer-handler))
-  (maybe-preempt-via-interrupt interrupt-frame))
+  (let ((cpu (local-cpu)))
+    ;; Guard against stale pending timer IRQ delivered after rearm/disarm.
+    (when (or (not (x86-64-cpu-lapic-timer-active cpu))
+              (and (not *lapic-tsc-deadline-mode*)
+                   (not (zerop (lapic-reg +lapic-reg-timer-current-count+)))))
+      (return-from lapic-timer-handler))
+    (when *timer-wheel-enabled*
+      (let* ((now (get-internal-run-time))
+             (p (x86-64-cpu-preemption-deadline cpu))
+             (h (x86-64-cpu-housekeeping-deadline cpu))
+             (pr (x86-64-cpu-profile-deadline cpu))
+             (preempt-p (and p (>= now p)))
+             (hk-due (and h (>= now h)))
+             (prof-due (and pr (>= now pr)))
+             (woke-any nil))
+        (when preempt-p
+          (setf (x86-64-cpu-preemption-deadline cpu) nil))
+        (let ((tq (x86-64-cpu-timer-queue cpu)))
+          (when tq
+            (multiple-value-bind (next-deadline woke-timers)
+                (expire-timer-queue tq now)
+              (setf (x86-64-cpu-timer-wheel-deadline cpu) next-deadline)
+              (when woke-timers
+                (setf woke-any t)))))
+        (when hk-due
+          (setf (x86-64-cpu-housekeeping-deadline cpu) nil)
+          (when (wake-heartbeat-waiters)
+            (setf woke-any t))
+          (decay-lights-at now)
+          (let ((next-hk (local-housekeeping-interval)))
+            (when next-hk
+              (setf (x86-64-cpu-housekeeping-deadline cpu) (+ now next-hk)))))
+        (when prof-due
+          (setf (x86-64-cpu-profile-deadline cpu) nil)
+          (when (and (boundp '*enable-profiling*)
+                     *enable-profiling*
+                     (eql *profile-owner-cpu* cpu))
+            (profile-sample interrupt-frame)
+            (when (and *enable-profiling*
+                       (eql *profile-owner-cpu* cpu))
+              ;; Use post-sample time so a slow profile sample cannot livelock back-to-back.
+              (setf (x86-64-cpu-profile-deadline cpu) (+ (get-internal-run-time) 10000)))))
+        (lapic-rearm-local-cpu cpu)
+        (when (or preempt-p woke-any)
+          (maybe-preempt-via-interrupt interrupt-frame)))
+      (return-from lapic-timer-handler))
+    (maybe-preempt-via-interrupt interrupt-frame)))
 
 (defun lapic-svr-handler (interrupt-frame info)
   (declare (ignore interrupt-frame info))
@@ -925,25 +1317,9 @@ This is a one-shot timer and must be reset after firing."
   (declare (ignore interrupt-frame info))
   (panic "Got LAPIC error interrupt"))
 
-(defun lapic-timer-calibrate-1 ()
-  (let ((start-time (wait-for-next-pit-tick (get-internal-run-time))))
-    (setf (lapic-reg +lapic-reg-timer-initial-count+) #xFFFFFFFF)
-    (let* ((end-time (wait-for-next-pit-tick start-time))
-           (cycles (- #xFFFFFFFF (lapic-reg +lapic-reg-timer-current-count+))))
-      (setf (lapic-reg +lapic-reg-timer-initial-count+) 0)
-      ;; Single floats avoid allocating ratios or double floats during boot.
-      (/ (float cycles)
-         (/ (float (- end-time start-time)) internal-time-units-per-second)))))
-
 ;; Assume LAPIC timers across CPUs tick at the same rate.
-;; This is a fixnum, timer cycles per second.
+;; This is a fixnum, timer cycles per second (calibrated jointly with TSC via ACPI PM Timer).
 (sys.int::defglobal *lapic-timer-calibration*)
-
-;; TODO: Be more clever when picking the divisor.
-;; Should dynamically adjust so a goldilocks calibration value is returned.
-(defun lapic-timer-calibrate ()
-  (setf *lapic-timer-calibration*
-        (truncate (calibrate-smoothed #'lapic-timer-calibrate-1))))
 
 ;; These two functions are interrupt-safe, they must not use
 ;; floats, bignums or ratios when converting.
@@ -993,15 +1369,21 @@ This is a one-shot timer and must be reset after firing."
            (setf *lapic-x2apic-mode* t)
            (debug-print-line "Using x2APIC"))
           (t
-           (map-physical-memory-early lapic-address #x1000 "LAPIC")
+           (map-physical-memory-early lapic-address #x1000 "LAPIC" :uncached)
            (setf *lapic-x2apic-mode* nil)
            (debug-print-line "Using xAPIC MMIO")))
     (setf *lapic-address* lapic-address))
   (lapic-setup)
   (lapic-dump)
-  (map-physical-memory-early +ap-trampoline-physical-address+ #x1000 "AP Bootstrap")
+  (setf *ap-trampoline-physical-address*
+        (sys.int::memref-unsigned-byte-64 (+ *boot-information-page*
+                                              +boot-information-ap-trampoline+)))
+  (when (zerop *ap-trampoline-physical-address*)
+    (panic "Bootloader did not reserve an AP trampoline page."))
+  (debug-print-line "AP trampoline at " *ap-trampoline-physical-address*)
+  (map-physical-memory-early *ap-trampoline-physical-address* #x1000 "AP Bootstrap" :write-back)
   (setf *initial-pml4* (generate-initial-pml4))
-  (copy-ap-trampoline #'%%ap-bootstrap '%%ap-entry-point +ap-trampoline-physical-address+ *initial-pml4*)
+  (copy-ap-trampoline #'%%ap-bootstrap '%%ap-entry-point *ap-trampoline-physical-address* *initial-pml4*)
   (setf (x86-64-cpu-page-fault-hook *bsp-cpu*) nil)
   (setf (x86-64-cpu-apic-id *bsp-cpu*) (read-local-apic-id))
   (debug-print-line "BSP has LAPIC ID " (x86-64-cpu-apic-id *bsp-cpu*))
@@ -1072,6 +1454,7 @@ This is a one-shot timer and must be reset after firing."
                                :exception-stack exception-stack
                                :irq-stack irq-stack
                                :page-fault-stack page-fault-stack)))
+    (setf (x86-64-cpu-timer-queue cpu) (make-timer-queue :owner-cpu cpu))
     (populate-cpu-info cpu
                        (+ (stack-base wired-stack) (stack-size wired-stack))
                        (+ (stack-base exception-stack) (stack-size exception-stack))
@@ -1083,16 +1466,18 @@ This is a one-shot timer and must be reset after firing."
 
 (defun boot-cpu (cpu)
   (debug-print-line "Booting CPU " cpu "/" (x86-64-cpu-apic-id cpu))
-  (setf (physical-memref-t (+ +ap-trampoline-physical-address+ +ap-bootstrap-cpu-vector-offset+))
-        cpu)
-  (let ((boot-vector (ash +ap-trampoline-physical-address+ -12)))
+  (let ((boot-vector (ash *ap-trampoline-physical-address* -12)))
     (safe-without-interrupts (cpu)
+      (setf (physical-memref-t (+ *ap-trampoline-physical-address* +ap-bootstrap-cpu-vector-offset+))
+            cpu)
+      ;; Flush the updated per-AP CPU pointer before sending INIT/SIPI.
+      (%wbinvd)
       (send-ipi (x86-64-cpu-apic-id cpu) +ipi-type-init+ 0))
     (safe-sleep 0.01) ; 10ms
-    (safe-without-interrupts (cpu)
+    (safe-without-interrupts (cpu boot-vector)
       (send-ipi (x86-64-cpu-apic-id cpu) +ipi-type-sipi+ boot-vector))
     (safe-sleep 0.0002) ; 200μs.
-    (safe-without-interrupts (cpu)
+    (safe-without-interrupts (cpu boot-vector)
       (send-ipi (x86-64-cpu-apic-id cpu) +ipi-type-sipi+ boot-vector))
     (safe-sleep 0.0002))
   ;; Wait for the CPU to come up.
@@ -1111,9 +1496,13 @@ This is a one-shot timer and must be reset after firing."
     (t
      (debug-print-line "CPU " cpu "/" (x86-64-cpu-apic-id cpu) " timed out"))))
 
+(defun cpu-registered-p (apic-id)
+  (dolist (cpu *cpus* nil)
+    (when (eql (x86-64-cpu-apic-id cpu) apic-id)
+      (return t))))
+
 (defun detect-secondary-cpus ()
-  (let ((bsp-apic-id (x86-64-cpu-apic-id *bsp-cpu*))
-        (madt (acpi-get-table 'acpi-madt-table-p)))
+  (let ((madt (acpi-get-table 'acpi-madt-table-p)))
     (when madt
       ;; Walk the ACPI MADT table looking for enabled CPUs.
       (dotimes (i (sys.int::simple-vector-length
@@ -1128,14 +1517,15 @@ This is a one-shot timer and must be reset after firing."
                              (acpi-madt-processor-x2apic-x2apic-id entry))))
             (when (and flags
                        (logbitp +acpi-madt-processor-lapic-flag-enabled+ flags)
-                       (not (eql apic-id bsp-apic-id)))
+                       (not (cpu-registered-p apic-id)))
               (register-secondary-cpu apic-id))))))))
 
 (defun boot-secondary-cpus ()
   (detect-secondary-cpus)
   (dolist (cpu *cpus*)
     (when (eql (x86-64-cpu-state cpu) :offline)
-      (boot-cpu cpu))))
+      (boot-cpu cpu)))
+  (rebalance-io-apic-irqs))
 
 (defun logical-core-count ()
   (length *cpus*))
@@ -1188,5 +1578,13 @@ This is a one-shot timer and must be reset after firing."
   (sys.lap-x86:mfence)
   (sys.lap-x86:ret))
 
+(sys.int::define-lap-function %sfence ()
+  (:gc :no-frame :layout #*0)
+  (sys.lap-x86:sfence)
+  (sys.lap-x86:ret))
+
 (defun dma-write-barrier ()
   (%mfence))
+
+(defun write-combining-fence ()
+  (%sfence))

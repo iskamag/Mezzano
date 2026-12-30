@@ -254,6 +254,8 @@ RETURN-FROM/GO must not be used to leave this form."
             (:completed ; Attachment accepted the interrupt and has completed work.
              (incf accept-count))
             (:accepted ; Attachment accepted the interrupt, but has oustanding work and will issue a separate EOI.
+             (when (not (irq-platform-number irq))
+               (panic "Deferred IRQ EOI (:accepted) not supported on MSI IRQ " irq))
              (incf accept-count)
              (incf pending-count)
              (setf (irq-attachment-pending-eoi attachment) t))
@@ -285,7 +287,8 @@ RETURN-FROM/GO must not be used to leave this form."
         (setf (cdr cons) (irq-attachments irq)
               (irq-attachments irq) cons)
         ;; Unmask the IRQ if this is the first attachment.
-        (when (endp (rest (irq-attachments irq)))
+        (when (and (endp (rest (irq-attachments irq)))
+                   (irq-platform-number irq))
           (platform-unmask-irq (irq-platform-number irq)))))
     attachment))
 
@@ -297,9 +300,10 @@ RETURN-FROM/GO must not be used to leave this form."
           (debug-print-line "Multiple EOI calls for attachment " attachment))
         (setf (irq-attachment-pending-eoi attachment) nil)
         ;; Unmask the IRQ if all attachments have EOI'd.
-        (when (dolist (a (irq-attachments irq) t)
-                (when (irq-attachment-pending-eoi a)
-                  (return nil)))
+        (when (and (irq-platform-number irq)
+                   (dolist (a (irq-attachments irq) t)
+                     (when (irq-attachment-pending-eoi a)
+                       (return nil))))
           (platform-unmask-irq (irq-platform-number irq))))))
   (values))
 

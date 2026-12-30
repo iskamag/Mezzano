@@ -276,26 +276,23 @@ Returns NIL if the entry is missing and ALLOCATE is false."
                   sys.int::+block-map-committed+
                   flags))))
 
-(defun release-block-at-virtual-address (address)
-  ;; Update the block info for this address.
-  (let ((bme-addr (block-info-for-virtual-address-1 address)))
-    (when (or (not bme-addr)
-              (zerop (sys.int::memref-unsigned-byte-64 bme-addr 0)))
+(defun release-block-at-bme (address bme-base index)
+  (let ((bme (sys.int::memref-unsigned-byte-64 bme-base index)))
+    (when (zerop bme)
       (panic "Block " address " entry is zero or not allocated!"))
-    (let* ((bme (sys.int::memref-unsigned-byte-64 bme-addr 0))
-           (block-id (block-info-block-id bme)))
+    (let ((block-id (block-info-block-id bme)))
       (cond ((block-info-committed-p bme)
              (cond ((not (eql block-id sys.int::+block-map-id-lazy+))
                     (store-free block-id 1))
                    (t
                     (decf *store-fudge-factor*))))
             (t
-             #+(or)(debug-print-line "Block " (sys.int::memref-unsigned-byte-64 bme-addr 0) " vaddr " address " is uncommitted.")
+             #+(or)(debug-print-line "Block " bme " vaddr " address " is uncommitted.")
              (ensure (not (eql block-id sys.int::+block-map-id-lazy+))
                      "Tried to release non-committed deferred block.")
              (store-deferred-free block-id 1)
              (decf *store-fudge-factor*)))
-      (setf (sys.int::memref-unsigned-byte-64 bme-addr 0) 0))))
+      (setf (sys.int::memref-unsigned-byte-64 bme-base index) 0))))
 
 (defun set-address-flags (address flags)
   ;; Update the block info for this address.
@@ -310,28 +307,66 @@ Returns NIL if the entry is missing and ALLOCATE is false."
                                   sys.int::+block-map-committed+))
                   flags))))
 
-(defun release-vm-page (frame &key allow-wired stackp)
+(defun retire-vm-page (frame retired-head allow-wired stackp)
+  "Unlink FRAME from pager structures and push it onto RETIRED-HEAD via
+PHYSICAL-PAGE-FRAME-NEXT for release after TLB shootdown. Returns the new head.
+Caller must hold *VM-LOCK* for write."
   (case (physical-page-frame-type frame)
     (:active
      (remove-from-page-replacement-list frame)
-     (release-physical-pages frame 1))
+     (setf (physical-page-frame-next frame) retired-head)
+     frame)
     (:active-writeback
-     (setf (physical-page-frame-type frame) :inactive-writeback))
+     (setf (physical-page-frame-type frame) :inactive-writeback)
+     retired-head)
     (:wired
      (when (not allow-wired)
        (panic "Releasing page wired " frame))
-     ;; Release the backing frame, if any.
+     ;; Retire the backing frame, if any.
      (when (not stackp)
        (let ((backing-frame (physical-page-frame-next frame)))
          (when backing-frame
            (ecase (physical-page-frame-type backing-frame)
              (:wired-backing
-              (release-physical-pages backing-frame 1))
+              (setf (physical-page-frame-next backing-frame) retired-head
+                    retired-head backing-frame))
              (:wired-backing-writeback
               (setf (physical-page-frame-type backing-frame) :inactive-writeback))))))
-     (release-physical-pages frame 1))
+     (setf (physical-page-frame-next frame) retired-head)
+     frame)
     (t
      (panic "Releasing page " frame " with bad type " (physical-page-frame-type frame)))))
+
+(defun release-physical-page-run (base count)
+  ;; Decompose [BASE, BASE + COUNT) into maximal aligned power-of-2 buddy blocks.
+  (let ((max-step (ash 1 (1- +n-32-bit-physical-buddy-bins+))))
+    (loop while (plusp count)
+          do (let* ((align (if (zerop base)
+                               max-step
+                               (logand base (- base))))
+                    (step (min align
+                               (ash 1 (1- (integer-length count)))
+                               max-step)))
+               (release-physical-pages base step)
+               (incf base step)
+               (decf count step)))))
+
+(defun release-retired-frames (head)
+  ;; Coalesce contiguous descending or ascending runs on HEAD into buddy releases.
+  (loop while head
+        do (let ((base head)
+                 (end head)
+                 (next (physical-page-frame-next head)))
+             (cond ((and next (eql next (1- base)))
+                    (loop while (and next (eql next (1- base)))
+                          do (setf base next
+                                   next (physical-page-frame-next base))))
+                   ((and next (eql next (1+ end)))
+                    (loop while (and next (eql next (1+ end)))
+                          do (setf end next
+                                   next (physical-page-frame-next end)))))
+             (setf head next)
+             (release-physical-page-run base (1+ (- end base))))))
 
 (defun pager-rpc (fn &optional arg1 arg2 arg3)
   (without-footholds
@@ -467,45 +502,75 @@ Returns NIL if the entry is missing and ALLOCATE is false."
                  "Range not aligned.")))
   (pager-rpc 'release-memory-range-in-pager base length))
 
+(defmacro do-l1-chunks ((start chunk-pages base length) &body body)
+  "Walk a page-aligned [BASE, BASE + LENGTH) range in 2 MiB L1/BML1 chunks."
+  (let ((end (gensym "END"))
+        (size (gensym "SIZE")))
+    `(let* ((,start ,base)
+            (,end (+ ,start ,length)))
+       (loop while (< ,start ,end)
+             do (let* ((,size (min (- ,end ,start)
+                                   (- +2m-page-size+ (logand ,start (1- +2m-page-size+)))))
+                       (,chunk-pages (ash ,size -12)))
+                  ,@body
+                  (incf ,start ,size))))))
+
+(defun retire-memory-range-ptes (base length retired allow-wired stackp)
+  (ensure (rw-lock-write-held-p *vm-lock*))
+  (let ((need-shootdown nil))
+    (do-l1-chunks (start chunk-pages base length)
+      (let ((pte-base (get-pte-for-address start nil)))
+        (when pte-base
+          (dotimes (i chunk-pages)
+            (let ((pte (page-table-entry pte-base i)))
+              (when (pte-page-present-p pte)
+                (setf need-shootdown t
+                      retired (retire-vm-page (ash (pte-physical-address pte) -12)
+                                              retired allow-wired stackp)
+                      (page-table-entry pte-base i) 0)))))))
+    (values retired need-shootdown)))
+
+(defun release-memory-range-blocks (base length)
+  (ensure (rw-lock-write-held-p *vm-lock*))
+  (do-l1-chunks (start chunk-pages base length)
+    (let ((bme-base (block-info-for-virtual-address-1 start)))
+      (when (not bme-base)
+        (panic "Block " start " entry is zero or not allocated!"))
+      (dotimes (i chunk-pages)
+        (release-block-at-bme (+ start (* i +4k-page-size+)) bme-base i)))))
+
 (defun release-memory-range-in-pager (base length ignore3)
   (declare (ignore ignore3))
   (pager-log-op "Release range " base "-" (+ base length))
   (with-rw-lock-write (*vm-lock*)
-    (let ((stackp (stack-area-p base))
-          (card-base (+ sys.int::+card-table-base+
-                        (* (truncate base sys.int::+card-size+)
-                           sys.int::+card-table-entry-size+)))
-          (card-length (* (truncate length sys.int::+card-size+)
-                          sys.int::+card-table-entry-size+)))
-      (when (not (or stackp
-                     (mark-bit-region-p base)))
-        ;; Release card table pages.
-        (dotimes (i (truncate card-length #x1000))
-          ;; Update block map.
-          (release-block-at-virtual-address (+ card-base (* i #x1000)))
-          ;; Update page tables and release pages if possible.
-          (let ((pte (get-pte-for-address (+ card-base (* i #x1000)) nil)))
-            (when (and pte (page-present-p pte 0))
-              (release-vm-page (ash (pte-physical-address (page-table-entry pte 0)) -12)
-                               :allow-wired t)
-              (setf (page-table-entry pte 0) 0)))))
-      (dotimes (i (truncate length #x1000))
-        ;; Update block map.
-        (release-block-at-virtual-address (+ base (* i #x1000)))
-        ;; Update page tables and release pages if possible.
-        (let ((pte (get-pte-for-address (+ base (* i #x1000)) nil)))
-          (when (and pte (page-present-p pte 0))
-            (release-vm-page (ash (pte-physical-address (page-table-entry pte 0)) -12)
-                             ;; Allow wired stacks to be freed.
-                             :allow-wired stackp :stackp stackp)
-            (setf (page-table-entry pte 0) 0))))
-      (begin-tlb-shootdown)
-      (flush-tlb)
-      (when (not (or stackp
-                     (mark-bit-region-p base)))
-        (tlb-shootdown-range card-base card-length))
-      (tlb-shootdown-range base length)
-      (finish-tlb-shootdown))))
+    (let* ((stackp (stack-area-p base))
+           (has-cards (not (or stackp (mark-bit-region-p base))))
+           (card-base (+ sys.int::+card-table-base+
+                         (* (truncate base sys.int::+card-size+)
+                            sys.int::+card-table-entry-size+)))
+           (card-length (* (truncate length sys.int::+card-size+)
+                           sys.int::+card-table-entry-size+))
+           (retired nil)
+           (need-card-shootdown nil)
+           (need-range-shootdown nil))
+      (when has-cards
+        (multiple-value-setq (retired need-card-shootdown)
+          (retire-memory-range-ptes card-base card-length retired t nil)))
+      (multiple-value-setq (retired need-range-shootdown)
+        (retire-memory-range-ptes base length retired stackp stackp))
+      (when (or need-card-shootdown need-range-shootdown)
+        (begin-tlb-shootdown)
+        (when need-card-shootdown
+          (tlb-shootdown-range card-base card-length))
+        (when need-range-shootdown
+          (tlb-shootdown-range base length))
+        (finish-tlb-shootdown))
+      (release-retired-frames retired)
+      ;; Release backing blocks only after all resident PTEs and frames are
+      ;; retired so store metadata refill cannot evict into a freed block.
+      (when has-cards
+        (release-memory-range-blocks card-base card-length))
+      (release-memory-range-blocks base length))))
 
 (defun protect-memory-range (base length flags)
   (assert (and (page-aligned-p base)
@@ -519,41 +584,50 @@ Returns NIL if the entry is missing and ALLOCATE is false."
                                               sys.int::+block-map-track-dirty+)))))
   (pager-rpc 'protect-memory-range-in-pager base length flags))
 
+(defun protect-pte (pte-base index pte new-entry retired)
+  (let ((pte-addr (+ pte-base (* index 8))))
+    (cond ((or (not (block-info-present-p new-entry))
+               (block-info-zero-fill-p new-entry))
+           ;; Page going away, but it's ok. It'll be back, zero-filled.
+           (setf (page-table-entry pte-base index) 0)
+           (retire-vm-page (ash (pte-physical-address pte) -12) retired nil nil))
+          ((and (block-info-writable-p new-entry)
+                (not (block-info-track-dirty-p new-entry))
+                (not (pte-page-copy-on-write-p pte)))
+           (update-pte pte-addr :writable t)
+           retired)
+          (t
+           (update-pte pte-addr :writable nil)
+           retired))))
+
 (defun protect-memory-range-in-pager (base length flags)
   (pager-log-op "Protect range " base "-" (+ base length) "  " flags)
   (with-rw-lock-write (*vm-lock*)
-    (begin-tlb-shootdown)
-    (dotimes (i (truncate length #x1000))
-      (let* ((address (+ base (* i #x1000)))
-             (block-info (or (block-info-for-virtual-address address)
-                             (panic "Virtual address " address " not mapped??")))
-             (page-flags (logior (logand block-info
-                                         ;; Clear bits.
-                                         (lognot (logior sys.int::+block-map-present+
-                                                         sys.int::+block-map-writable+
-                                                         sys.int::+block-map-track-dirty+)))
-                                 flags)))
-        (set-address-flags address page-flags)
-        ;; Update page tables and release pages if possible.
-        (let ((pte (get-pte-for-address address nil)))
-          (when (and pte (page-present-p pte 0))
-            (cond ((or (not (block-info-present-p page-flags))
-                       (block-info-zero-fill-p page-flags))
-                   ;; Page going away, but it's ok. It'll be back, zero-filled.
-                   #+(or)(debug-print-line "  flush page " (+ base (* i #x1000)) "  " (page-table-entry pte 0))
-                   (release-vm-page (ash (pte-physical-address (page-table-entry pte 0)) -12))
-                   (setf (page-table-entry pte 0) 0))
-                  ((and (block-info-writable-p page-flags)
-                        (not (block-info-track-dirty-p page-flags))
-                        (not (page-copy-on-write-p pte)))
-                   ;; Mark writable.
-                   (update-pte pte :writable t))
-                  (t
-                   ;; Mark read-only.
-                   (update-pte pte :writable nil)))))))
-    (flush-tlb)
-    (tlb-shootdown-all)
-    (finish-tlb-shootdown)))
+    (let ((clear-mask (lognot (logior sys.int::+block-map-present+
+                                      sys.int::+block-map-writable+
+                                      sys.int::+block-map-track-dirty+)))
+          (retired nil)
+          (need-shootdown nil))
+      (do-l1-chunks (start chunk-pages base length)
+        (let ((bme-base (block-info-for-virtual-address-1 start))
+              (pte-base (get-pte-for-address start nil)))
+          (when (not bme-base)
+            (panic "Virtual address " start " not mapped??"))
+          (loop for i below chunk-pages
+                for entry = (sys.int::memref-unsigned-byte-64 bme-base i)
+                do (when (zerop (block-info-block-id entry))
+                     (panic "Virtual address " (+ start (* i +4k-page-size+)) " not mapped??"))
+                   (let ((new-entry (logior (logand entry clear-mask) flags))
+                         (pte (and pte-base (page-table-entry pte-base i))))
+                     (setf (sys.int::memref-unsigned-byte-64 bme-base i) new-entry)
+                     (when (and pte (pte-page-present-p pte))
+                       (setf need-shootdown t
+                             retired (protect-pte pte-base i pte new-entry retired)))))))
+      (when need-shootdown
+        (begin-tlb-shootdown)
+        (tlb-shootdown-range base length)
+        (finish-tlb-shootdown))
+      (release-retired-frames retired))))
 
 (defun update-wired-dirty-bits ()
   (pager-rpc 'update-wired-dirty-bits-in-pager))
@@ -585,7 +659,6 @@ Returns NIL if the entry is missing and ALLOCATE is false."
          ;; dirty bits in the wired area yet.
          #-arm64
          (update-pte pte :dirty nil))))
-    (flush-tlb)
     (tlb-shootdown-all)
     (finish-tlb-shootdown)))
 
@@ -660,10 +733,10 @@ mapped, then the entry will be NIL."
                                                        :dirty t
                                                        :cache-mode cache-mode)))
            (incf virt-offset sg-len))
-      (begin-tlb-shootdown)
-      (flush-tlb)
-      (tlb-shootdown-range virtual-address virt-offset)
-      (finish-tlb-shootdown)))
+      (when (plusp virt-offset)
+        (begin-tlb-shootdown)
+        (tlb-shootdown-range virtual-address virt-offset)
+        (finish-tlb-shootdown))))
   t)
 
 ;; Also frees the memory associated with the sg-vec.
@@ -699,13 +772,15 @@ mapped, then the entry will be NIL."
                 (setf (sys.int::memref-unsigned-byte-64 bme) 0)
                 (when (and pte (page-present-p pte))
                   (setf (page-table-entry pte) 0)))
-           (release-physical-pages (truncate phys-addr #x1000)
-                                   (ceiling sg-len #x1000))
            (incf virt-offset sg-len))
-      (begin-tlb-shootdown)
-      (flush-tlb)
-      (tlb-shootdown-range virtual-address virt-offset)
-      (finish-tlb-shootdown)))
+      (when (plusp virt-offset)
+        (begin-tlb-shootdown)
+        (tlb-shootdown-range virtual-address virt-offset)
+        (finish-tlb-shootdown))
+      ;; Physical frames cannot be reused until all remote translations are gone.
+      (loop for i below (sys.int::simple-vector-length sg-vec) by 2
+            do (release-physical-pages (truncate (svref sg-vec i) #x1000)
+                                       (ceiling (svref sg-vec (1+ i)) #x1000)))))
   t)
 
 (defun pager-allocate-page (&key (new-type :active))
@@ -736,7 +811,6 @@ mapped, then the entry will be NIL."
         (remove-from-page-replacement-list candidate)
         (begin-tlb-shootdown)
         (setf (page-table-entry pte-addr) (make-pte 0 :present nil))
-        (flush-tlb-single candidate-virtual)
         (tlb-shootdown-single candidate-virtual)
         (finish-tlb-shootdown)
         ;; Maybe write it back to disk.
@@ -854,7 +928,6 @@ mapped, then the entry will be NIL."
         ;; Remap page read/write.
         (begin-tlb-shootdown)
         (update-pte pte :writable (block-info-writable-p block-info))
-        (flush-tlb-single address)
         (tlb-shootdown-single address)
         (finish-tlb-shootdown))
       #+(or)(debug-print-line "WFP " address " block " block-info " already mapped " (page-table-entry pte 0))
@@ -903,7 +976,6 @@ mapped, then the entry will be NIL."
                                              ;; Mark the page dirty to make sure the snapshotter & swap code know to swap it out.
                                              ;; The zero fill flag in the block map was cleared, but the on-disk data doesn't reflect that.
                                              :dirty is-zero-page))
-      (flush-tlb-single address)
       (tlb-shootdown-single address)
       (finish-tlb-shootdown)
       #+(or)
@@ -1108,32 +1180,154 @@ It will put the thread to sleep, while it waits for the page."
     (restore-page-fault-ist ist-state)
     (%reschedule-via-interrupt interrupt-frame)))
 
-(defun map-physical-memory-in-pager (base size name)
-  (declare (ignore name))
+;;; Conflict details from the last failed physical map operation.
+;;; Kept in globals so the pager paths never allocate.
+(sys.int::defglobal *physical-map-conflict-address*)
+(sys.int::defglobal *physical-map-conflict-existing*)
+
+(defun map-physical-memory-in-pager (base size cache-mode)
+  "Ensure the physical map range [BASE, BASE + SIZE) has CACHE-MODE.
+Returns :OK, or :CONFLICT without changing anything if any page is already
+mapped with a different effective memory type. On :CONFLICT,
+*PHYSICAL-MAP-CONFLICT-ADDRESS* and *PHYSICAL-MAP-CONFLICT-EXISTING* describe
+the offending page."
   ;; Page alignment required.
   (ensure (page-aligned-p base))
   (ensure (page-aligned-p size))
-  (with-rw-lock-write (*vm-lock*)
-    (dotimes (i (truncate size #x1000))
-      (let ((pte (get-pte-for-address (convert-to-pmap-address (+ base (* i #x1000))))))
-        (when (not (page-present-p pte 0))
-          (setf (page-table-entry pte 0) (make-pte (+ (truncate base #x1000) i)
-                                                   :writable t
-                                                   :wired t
-                                                   :cache-mode :uncached)))))))
+  (let ((effective (effective-memory-type cache-mode))
+        (pages (truncate size #x1000)))
+    (with-rw-lock-write (*vm-lock*)
+      ;; Check the whole range before installing anything.
+      (dotimes (i pages)
+        (let* ((phys (+ base (* i #x1000)))
+               (pte (get-pte-for-address (convert-to-pmap-address phys))))
+          (when (page-present-p pte 0)
+            (let ((existing (pte-memattr (page-table-entry pte 0))))
+              (unless (eql existing effective)
+                (setf *physical-map-conflict-address* phys
+                      *physical-map-conflict-existing* existing)
+                (return-from map-physical-memory-in-pager :conflict))))))
+      (dotimes (i pages)
+        (let* ((phys (+ base (* i #x1000)))
+               (pte (get-pte-for-address (convert-to-pmap-address phys))))
+          (when (not (page-present-p pte 0))
+            (setf (page-table-entry pte 0) (make-pte (+ (truncate base #x1000) i)
+                                                     :writable t
+                                                     :wired t
+                                                     :cache-mode cache-mode)))))
+      :ok)))
 
-(defun map-physical-memory-early (base size name)
+(defun set-physical-range-cache-mode-in-pager (base size cache-mode)
+  "Change the memory type of an existing physical map range.
+Returns the previous effective memory type, :MIXED, or :ABSENT with the
+unmapped page address in *PHYSICAL-MAP-CONFLICT-ADDRESS*."
+  (ensure (page-aligned-p base))
+  (ensure (page-aligned-p size))
+  (let ((effective (effective-memory-type cache-mode))
+        (pages (truncate size #x1000)))
+    (with-rw-lock-write (*vm-lock*)
+      (dotimes (i pages)
+        (let* ((phys (+ base (* i #x1000)))
+               (pte (get-pte-for-address (convert-to-pmap-address phys))))
+          (unless (page-present-p pte 0)
+            (setf *physical-map-conflict-address* phys)
+            (return-from set-physical-range-cache-mode-in-pager :absent))))
+      (let ((old-mode nil)
+            (old-mode-set nil))
+        (dotimes (i pages)
+          (let* ((phys (+ base (* i #x1000)))
+                 (pte (get-pte-for-address (convert-to-pmap-address phys)))
+                 (old (pte-memattr (page-table-entry pte 0))))
+            (cond ((not old-mode-set)
+                   (setf old-mode old
+                         old-mode-set t))
+                  ((not (eql old old-mode))
+                   (setf old-mode :mixed)))
+            (unless (eql old effective)
+              (update-pte-cache-mode pte cache-mode))))
+        (begin-tlb-shootdown)
+        (tlb-shootdown-range (convert-to-pmap-address base) size)
+        (finish-tlb-shootdown)
+        old-mode))))
+
+(defun map-physical-memory-early (base size name cache-mode)
   ;; TODO: Check that this really is being called early.
   ;; Page alignment required.
   (assert (page-aligned-p base))
   (assert (page-aligned-p size))
-  (map-physical-memory-in-pager base size name))
+  (check-memory-type cache-mode)
+  (let ((result (map-physical-memory-in-pager base size cache-mode)))
+    (when (eql result :conflict)
+      ;; No heap allocation here, this can run during early boot.
+      (panic "Memory type conflict for " name " at physical address "
+             *physical-map-conflict-address* ": requested " cache-mode
+             ", existing " *physical-map-conflict-existing*))
+    result))
 
-(defun map-physical-memory (base size name)
+(defun map-physical-range-early (address size name cache-mode)
+  "Map the pages covering [ADDRESS, ADDRESS + SIZE) during early boot if they
+lie inside the physical map. Returns true if the range was mapped."
+  (check-memory-type cache-mode)
+  (when (plusp size)
+    (let* ((base (align-down address +4k-page-size+))
+           (end (align-up (+ address size) +4k-page-size+))
+           (pmap-size (- +physical-map-end+ +physical-map-base+)))
+      (when (and (< base pmap-size)
+                 (<= end pmap-size)
+                 (> end base))
+        (map-physical-memory-early base (- end base) name cache-mode)
+        t))))
+
+(defun map-physical-memory (base size name cache-mode)
   ;; Page alignment required.
   (assert (page-aligned-p base))
   (assert (page-aligned-p size))
-  (pager-rpc 'map-physical-memory-in-pager base size name))
+  (check-memory-type cache-mode)
+  (let ((result (pager-rpc 'map-physical-memory-in-pager base size cache-mode)))
+    (when (eql result :conflict)
+      (error "Memory type conflict for ~A at physical address ~X (~X bytes): requested ~S, existing ~S."
+             name *physical-map-conflict-address* size cache-mode
+             *physical-map-conflict-existing*))
+    result))
+
+(defun map-physical-range (address size name cache-mode)
+  "Map the pages covering [ADDRESS, ADDRESS + SIZE).
+Uses the pager when it is running, otherwise maps directly, as early boot
+code runs with the rest of the world stopped."
+  (check-memory-type cache-mode)
+  (when (plusp size)
+    (let* ((base (align-down address +4k-page-size+))
+           (end (align-up (+ address size) +4k-page-size+)))
+      (cond (*paging-disk*
+             (map-physical-memory base (- end base) name cache-mode))
+            (t
+             (map-physical-memory-early base (- end base) name cache-mode))))))
+
+(defun set-physical-range-cache-mode (address size name cache-mode)
+  "Change the cache mode of the existing physical mapping covering
+[ADDRESS, ADDRESS + SIZE). Shoots down the TLB for the range.
+Returns the previous effective memory type, or :MIXED if the range had
+different types on different pages."
+  (check-memory-type cache-mode)
+  (when (plusp size)
+    (let* ((base (align-down address +4k-page-size+))
+           (end (align-up (+ address size) +4k-page-size+))
+           (result (pager-rpc 'set-physical-range-cache-mode-in-pager
+                              base (- end base) cache-mode)))
+      (when (eql result :absent)
+        (error "No physical mapping for ~A at physical address ~X."
+               name *physical-map-conflict-address*))
+      result)))
+
+(defun physical-address-memory-type (address)
+  "Return the effective memory type of the physical page containing ADDRESS
+in the physical map, or NIL if it is not mapped."
+  (with-rw-lock-read (*vm-lock*)
+    (let ((pte (get-pte-for-address (convert-to-pmap-address
+                                      (align-down address +4k-page-size+))
+                                    nil)))
+      (when (and pte (page-present-p pte 0))
+        (pte-memattr (page-table-entry pte 0))))))
 
 (defun pager-invoke (function arg _arg3)
   (declare (ignore _arg3))
@@ -1200,7 +1394,8 @@ It will put the thread to sleep, while it waits for the page."
        (panic "Missing pte for wired page " wired-page))
      (update-pte pte
                  :dirty t)))
-  (flush-tlb))
+  (flush-tlb)
+  (initialize-physical-regions))
 
 ;;; When true, the system will panic if a thread touches a truely unmapped page.
 ;;; When false, the system will continue on and leave the thread in limbo.
@@ -1219,9 +1414,12 @@ It will put the thread to sleep, while it waits for the page."
     ;; Ensure that enough of the stack is paged in to form a full
     ;; interrupt frame.
     (let* ((current-sp (thread-state-rsp thread))
-           (target-sp (- current-sp (stack-space-required-for-force-call-on-thread thread))))
+           (target-sp (- current-sp (stack-space-required-for-force-call-on-thread thread)))
+           ;; Include the x86 partial wrapper above current-sp if it crosses a page.
+           (top-sp #+x86-64 (if (thread-full-save-p thread) current-sp (+ current-sp 32))
+                   #-x86-64 current-sp))
       (loop
-         for address from (align-down target-sp #x1000) below (align-up current-sp #x1000) by #x1000
+         for address from (align-down target-sp #x1000) below (align-up top-sp #x1000) by #x1000
          do (when (not (wait-for-page-unlocked address t))
               (return-from pager-invoke-function-on-thread nil))))
     (if arg-p

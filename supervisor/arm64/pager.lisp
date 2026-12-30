@@ -16,10 +16,75 @@
 (defconstant +arm64-tte-sh-inner-shareable+ 3)
 
 (defconstant +arm64-tte-attr-index+         (byte 3 2))
+(defconstant +arm64-tte-attr-index-mask+    #x1C)
 
-;; The first 3 entries of MAIR are configured by the bootloader.
-(defconstant +arm64-mair-normal-memory+     0)
-(defconstant +arm64-mair-device-memory+     2)
+;;; Memory type conversion.
+;;; The MAIR layout is owned by MEMATTR-INITIALIZE-CPU (ARM64/CPU.LISP),
+;;; and duplicated in the early boot asm that runs before Lisp starts.
+;;;   0: Normal write-back        (#xFF)
+;;;   1: Normal write-through     (#xAA)
+;;;   2: Device-nGnRnE            (#x00)
+;;;   3: Normal non-cacheable     (#x44)
+(defun effective-memory-type (type)
+  "Return the hardware memory type TYPE is implemented as on this CPU."
+  (check-memory-type type))
+
+(defun memattr-pte-bits (type)
+  "Convert TYPE to an arm64 MAIR slot index."
+  (ecase (effective-memory-type type)
+    (:write-back +arm64-mair-slot-write-back+)
+    (:write-through +arm64-mair-slot-write-through+)
+    (:write-combining +arm64-mair-slot-write-combining+)
+    (:uncached +arm64-mair-slot-device+)))
+
+(defun pte-memattr (entry)
+  "Decode an arm64 PTE's MAIR slot index into an effective memory type.
+Returns NIL for slot indices that do not correspond to a canonical type."
+  ;; Slot indices match the +ARM64-MAIR-SLOT-*+ constants in ARM64/CPU.LISP.
+  (case (ldb +arm64-tte-attr-index+ entry)
+    (0 :write-back)
+    (1 :write-through)
+    (2 :uncached)
+    (3 :write-combining)
+    (otherwise nil)))
+
+(defun pmap-page-memattr (phys)
+  "Return the effective memory type of PHYS in the direct physical map, or NIL if unmapped.
+Handles 1 GiB/2 MiB block descriptors and 4 KiB page descriptors."
+  (let* ((addr (convert-to-pmap-address phys))
+         (ttl0 (convert-to-pmap-address (if (logbitp 63 addr)
+                                            (%ttbr1-el1)
+                                            (%ttbr0-el1))))
+         (e0 (page-table-entry ttl0 (address-l4-bits addr))))
+    (when (not (pte-page-present-p e0))
+      (return-from pmap-page-memattr nil))
+    (let* ((ttl1 (convert-to-pmap-address (pte-physical-address e0)))
+           (e1 (page-table-entry ttl1 (address-l3-bits addr))))
+      (when (not (pte-page-present-p e1))
+        (return-from pmap-page-memattr nil))
+      (when (not (logtest e1 +arm64-tte-not-block+))
+        (return-from pmap-page-memattr (pte-memattr e1)))
+      (let* ((ttl2 (convert-to-pmap-address (pte-physical-address e1)))
+             (e2 (page-table-entry ttl2 (address-l2-bits addr))))
+        (when (not (pte-page-present-p e2))
+          (return-from pmap-page-memattr nil))
+        (when (not (logtest e2 +arm64-tte-not-block+))
+          (return-from pmap-page-memattr (pte-memattr e2)))
+        (let* ((ttl3 (convert-to-pmap-address (pte-physical-address e2)))
+               (e3 (page-table-entry ttl3 (address-l1-bits addr))))
+          (when (pte-page-present-p e3)
+            (pte-memattr e3)))))))
+
+(defun update-pte-cache-mode (pte cache-mode)
+  "Update the MAIR slot index of the PTE at PTE, preserving all other bits.
+Returns the new PTE value. The caller must shoot down the TLB."
+  (let ((slot (memattr-pte-bits cache-mode)))
+    (loop
+       (let* ((old (page-table-entry pte 0))
+              (new (dpb slot +arm64-tte-attr-index+
+                        (logand old (lognot +arm64-tte-attr-index-mask+)))))
+         (when (eql (ext:cas (page-table-entry pte) old new) old)
+           (return new))))))
 
 (defconstant +arm64-tte-copy-on-write+ #x0080000000000000)
 (defconstant +arm64-tte-writable+      #x0100000000000000)
@@ -81,7 +146,7 @@
       (ext:cas (sys.int::memref-unsigned-byte-64 page-table index) old new so fo)
     (%dc.cvau (+ page-table (* index 8)))))
 
-(defun make-pte (frame &key writable (present t) block wired dirty copy-on-write (cache-mode :normal))
+(defun make-pte (frame &key writable (present t) block wired dirty copy-on-write (cache-mode :write-back))
   (logior (ash frame 12)
           (if present
               (logior +arm64-tte-present+
@@ -113,43 +178,37 @@
           (if copy-on-write
               +arm64-tte-copy-on-write+
               0)
-          (dpb (if (eql cache-mode :normal)
-                   +arm64-mair-normal-memory+
-                   +arm64-mair-device-memory+)
+          (dpb (memattr-pte-bits cache-mode)
                +arm64-tte-attr-index+
                0)))
 
 (defun pte-physical-address (pte)
   (logand pte +arm64-tte-address-mask+))
 
-(defun update-pte (pte &key (writable nil writablep) (dirty nil dirtyp))
-  (let ((current-entry (page-table-entry pte)))
-    (when writablep
-      (if writable
-          (setf current-entry (logior current-entry +arm64-tte-writable+))
-          (setf current-entry (logand current-entry (lognot +arm64-tte-writable+))))
-      (setf (ldb +arm64-tte-ap+ current-entry)
-            +arm64-tte-ap-pro-una+))
-    (when dirtyp
-      (if dirty
-          (setf current-entry (logior current-entry +arm64-tte-dirty+))
-          (setf current-entry (logand current-entry (lognot +arm64-tte-dirty+)))))
-    (setf (page-table-entry pte) current-entry)))
+(declaim (inline update-pte-bits))
+(defun update-pte-bits (entry writable writablep dirty dirtyp)
+  (when writablep
+    (setf entry (if writable
+                    (logior entry +arm64-tte-writable+)
+                    (logand entry (lognot +arm64-tte-writable+))))
+    (setf (ldb +arm64-tte-ap+ entry)
+          +arm64-tte-ap-pro-una+))
+  (when dirtyp
+    (setf entry (if dirty
+                    (logior entry +arm64-tte-dirty+)
+                    (logand entry (lognot +arm64-tte-dirty+)))))
+  entry)
 
+(defun update-pte (pte &key (writable nil writablep) (dirty nil dirtyp))
+  (loop
+     (let* ((old-entry (page-table-entry pte))
+            (new-entry (update-pte-bits old-entry writable writablep dirty dirtyp)))
+       (when (eql (sys.int::cas (page-table-entry pte) old-entry new-entry) old-entry)
+         (return new-entry)))))
 
 (defun update-pte-atomic (pte pte-value &key (writable nil writablep) (dirty nil dirtyp))
-  (let ((current-entry pte-value))
-    (when writablep
-      (if writable
-          (setf current-entry (logior current-entry +arm64-tte-writable+))
-          (setf current-entry (logand current-entry (lognot +arm64-tte-writable+))))
-      (setf (ldb +arm64-tte-ap+ current-entry)
-            +arm64-tte-ap-pro-una+))
-    (when dirtyp
-      (if dirty
-          (setf current-entry (logior current-entry +arm64-tte-dirty+))
-          (setf current-entry (logand current-entry (lognot +arm64-tte-dirty+)))))
-    (eql (sys.int::cas (page-table-entry pte) pte-value current-entry) pte-value)))
+  (let ((new-entry (update-pte-bits pte-value writable writablep dirty dirtyp)))
+    (eql (sys.int::cas (page-table-entry pte) pte-value new-entry) pte-value)))
 
 (defun pte-page-present-p (pte)
   (logtest +arm64-tte-present+ pte))

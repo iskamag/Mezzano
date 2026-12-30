@@ -149,8 +149,15 @@
 (defconstant +virtio-gpu-ctrl-hdr-flags+    4)
 (defconstant +virtio-gpu-ctrl-hdr-fence-id+ 8)
 (defconstant +virtio-gpu-ctrl-hdr-ctx-id+   16)
+(defconstant +virtio-gpu-ctrl-hdr-ring-idx+ 20)
 
 (defconstant +virtio-gpu-ctrl-hdr-size+     24)
+
+;; The request buffer holds the command payload followed by the response area.
+;; Mesa's virgl command buffers can be much larger than the old 2K limit.
+(defconstant +virtio-gpu-command-buffer-size+ (* 1024 1024))
+(defconstant +virtio-gpu-response-offset+ +virtio-gpu-command-buffer-size+)
+(defconstant +virtio-gpu-request-buffer-size+ (* 2 1024 1024))
 
 (defconstant +virtio-gpu-max-scanouts+    16)
 
@@ -230,7 +237,7 @@ must not be allocated by virgl.")
 
 (defun virtio-gpu-response-address (gpu &optional (offset 0))
   (+ (virtio-gpu-request-virt gpu)
-     2048
+     +virtio-gpu-response-offset+
      +virtio-gpu-ctrl-hdr-size+
      offset))
 
@@ -239,7 +246,9 @@ must not be allocated by virgl.")
     (setf (sys.int::memref-unsigned-byte-32 (+ addr +virtio-gpu-ctrl-hdr-type+) 0) type
           (sys.int::memref-unsigned-byte-32 (+ addr +virtio-gpu-ctrl-hdr-flags+) 0) flags
           (sys.int::memref-unsigned-byte-64 (+ addr +virtio-gpu-ctrl-hdr-fence-id+) 0) fence-id
-          (sys.int::memref-unsigned-byte-32 (+ addr +virtio-gpu-ctrl-hdr-ctx-id+) 0) ctx-id)))
+          (sys.int::memref-unsigned-byte-32 (+ addr +virtio-gpu-ctrl-hdr-ctx-id+) 0) ctx-id
+          ;; Ring index and reserved bytes.
+          (sys.int::memref-unsigned-byte-32 (+ addr +virtio-gpu-ctrl-hdr-ring-idx+) 0) 0)))
 
 (defun virtio-gpu-irq-handler (gpu)
   (let* ((device (virtio-gpu-virtio-device gpu))
@@ -263,7 +272,7 @@ must not be allocated by virgl.")
           (virtio:virtio-ring-desc-flags vq cmd-desc) (ash 1 virtio:+virtio-ring-desc-f-next+)
           (virtio:virtio-ring-desc-next vq cmd-desc) rsp-desc)
     ;; Response descriptor.
-    (setf (virtio:virtio-ring-desc-address vq rsp-desc) (+ req-phys 2048)
+    (setf (virtio:virtio-ring-desc-address vq rsp-desc) (+ req-phys +virtio-gpu-response-offset+)
           (virtio:virtio-ring-desc-length vq rsp-desc) (+ +virtio-gpu-ctrl-hdr-size+ response-length)
           (virtio:virtio-ring-desc-flags vq rsp-desc) (ash 1 virtio:+virtio-ring-desc-f-write+)
           (virtio:virtio-ring-desc-next vq rsp-desc) 0)
@@ -279,10 +288,10 @@ must not be allocated by virgl.")
     (virtio:virtio-ring-free-descriptor vq cmd-desc)
     (virtio:virtio-ring-free-descriptor vq rsp-desc)
     ;; Return response header.
-    (values (sup::physical-memref-unsigned-byte-32 (+ req-phys 2048 +virtio-gpu-ctrl-hdr-type+))
-            (sup::physical-memref-unsigned-byte-32 (+ req-phys 2048 +virtio-gpu-ctrl-hdr-flags+))
-            (sup::physical-memref-unsigned-byte-32 (+ req-phys 2048 +virtio-gpu-ctrl-hdr-fence-id+))
-            (sup::physical-memref-unsigned-byte-32 (+ req-phys 2048 +virtio-gpu-ctrl-hdr-ctx-id+)))))
+    (values (sup::physical-memref-unsigned-byte-32 (+ req-phys +virtio-gpu-response-offset+ +virtio-gpu-ctrl-hdr-type+))
+            (sup::physical-memref-unsigned-byte-32 (+ req-phys +virtio-gpu-response-offset+ +virtio-gpu-ctrl-hdr-flags+))
+            (sup::physical-memref-unsigned-byte-32 (+ req-phys +virtio-gpu-response-offset+ +virtio-gpu-ctrl-hdr-fence-id+))
+            (sup::physical-memref-unsigned-byte-32 (+ req-phys +virtio-gpu-response-offset+ +virtio-gpu-ctrl-hdr-ctx-id+)))))
 
 (defmacro define-virtio-gpu-command (name &key command command-fields command-size)
   `(defun ,name (gpu ,@(mapcar #'first command-fields) &key (context 0) (fence 0) (flags 0))
@@ -432,9 +441,11 @@ must not be allocated by virgl.")
                                     flags
                                     fence
                                     context)
-      (setf (mezzano.internals::memref-unsigned-byte-32
-             (virtio-gpu-command-address gpu 0))
-            nlen)
+      ;; We don't negotiate VIRTIO_GPU_F_CONTEXT_INIT. Explicitly select
+      ;; the default virgl context instead of reusing the last command's data.
+      (setf (sys.int::memref-unsigned-byte-32 (virtio-gpu-command-address gpu 0)) nlen
+            (sys.int::memref-unsigned-byte-32 (virtio-gpu-command-address gpu 4)) 0)
+      (sys.int::%fill-words (virtio-gpu-command-address gpu 8) 0 8)
       (dotimes (i nlen)
         (setf (mezzano.internals::memref-unsigned-byte-8
                (virtio-gpu-command-address gpu (+ 8 i)))
@@ -511,17 +522,26 @@ must not be allocated by virgl.")
     :command-size 48)
 
 ;; Cares about context
-(defun virtio-gpu-submit-3d (gpu command-data &key (context 0) (fence 0) (flags 0))
+(defun virtio-gpu-submit-3d (gpu command-data &key (context 0) (fence 0) (flags 0) (size (length command-data)))
   (check-type command-data (array (unsigned-byte 8) (*)))
-  (assert (< (length command-data) 2000)) ; limited by size of command buffer.
+  (assert (<= 0 size (length command-data)))
+  ;; The control header and submit header must also fit before the response.
+  (assert (<= (+ +virtio-gpu-ctrl-hdr-size+ 8 size)
+              +virtio-gpu-command-buffer-size+))
   (sup:with-mutex ((virtio-gpu-command-lock gpu))
     (virtio-gpu-configure-command gpu +virtio-gpu-cmd-submit-3d+ flags fence context)
-    (setf (sys.int::memref-unsigned-byte-32 (virtio-gpu-command-address gpu 0)) (length command-data))
-    (loop
-       for i from 8
-       for elt across command-data
-       do (setf (sys.int::memref-unsigned-byte-8 (virtio-gpu-command-address gpu i)) elt))
-    (let ((resp-type (virtio-gpu-issue-command gpu (+ 8 (length command-data)) 0)))
+    (setf (sys.int::memref-unsigned-byte-32 (virtio-gpu-command-address gpu 0)) size
+          (sys.int::memref-unsigned-byte-32 (virtio-gpu-command-address gpu 4)) 0)
+    (let ((dst (virtio-gpu-command-address gpu 8)))
+      (if (typep command-data '(simple-array (unsigned-byte 8) (*)))
+          (locally (declare (optimize (speed 3) (safety 0) (debug 0))
+                            (type (simple-array (unsigned-byte 8) (*)) command-data)
+                            (type fixnum size))
+            (dotimes (i size)
+              (setf (sys.int::memref-unsigned-byte-8 dst i) (aref command-data i))))
+          (dotimes (i size)
+            (setf (sys.int::memref-unsigned-byte-8 dst i) (aref command-data i)))))
+    (let ((resp-type (virtio-gpu-issue-command gpu (+ 8 size) 0)))
       (when (not (eql resp-type +virtio-gpu-resp-ok-nodata+))
         (sup:debug-print-line "virtio-gpu: Invalid response during submit-3d: " resp-type)
         (return-from virtio-gpu-submit-3d (values nil resp-type)))
@@ -553,7 +573,8 @@ must not be allocated by virgl.")
                                 (declare (ignore interrupt-frame irq))
                                 (virtio-gpu-irq-handler gpu)))
     ;; Allocate some memory for the request header & footer.
-    (let* ((frame (or (sup::allocate-physical-pages 1)
+    (let* ((frame (or (sup::allocate-physical-pages
+                       (ceiling +virtio-gpu-request-buffer-size+ sup::+4k-page-size+))
                       (panic "Unable to allocate memory for virtio gpu request")))
            (phys (* frame sup::+4k-page-size+))
            (virt (sup::convert-to-pmap-address phys)))

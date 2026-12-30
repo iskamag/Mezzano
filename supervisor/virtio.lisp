@@ -75,6 +75,7 @@
            #:virtio-isr-status
            #:virtio-device-irq
            #:virtio-attach-irq
+           #:virtio-attach-irq-event
            #:virtio-ack-irq
            #:virtio-queue-select
            #:virtio-queue-size
@@ -128,7 +129,7 @@
 (defconstant +virtio-ring-desc-f-indirect+ 2
   "Buffer contains a list of buffer descriptors.")
 
-(defconstant +virtio-ring-avail-f-no-interrupt+ 1)
+(defconstant +virtio-ring-avail-f-no-interrupt+ 0)
 
 (defconstant +virtio-ring-desc-address-offset+ 0)
 (defconstant +virtio-ring-desc-length-offset+ 8)
@@ -168,7 +169,9 @@
                                (setf-queue-size queue-size)
                                queue-address
                                (setf-queue-address queue-address)
-                               enable-queue)))
+                               enable-queue
+                               attach-msix
+                               detach-msix)))
     `(defun ,name (function)
        (ecase function
          ,@(loop
@@ -443,6 +446,8 @@
 (define-virtio-transport-function queue-address (device))
 (define-virtio-transport-function (setf queue-address) (address device))
 (define-virtio-transport-function enable-queue (device queue))
+(define-virtio-transport-function attach-msix (device handler))
+(define-virtio-transport-function detach-msix (device))
 
 (defun virtio-configure-1-virtqueue (device queue)
   ;; Select this queue.
@@ -510,16 +515,31 @@
 
 (defun virtio-attach-irq (device handler)
   (declare (mezzano.compiler::closure-allocation :wired))
-  (sup:irq-attach (sup:platform-irq (virtio-device-irq device))
-                  (lambda (interrupt-frame irq)
-                    (let ((status (virtio-isr-status device)))
-                      (cond ((zerop status)
-                             :rejected)
-                            (t
-                             (funcall handler interrupt-frame irq)
-                             (virtio-ack-irq device status)
-                             :completed))))
-                  device))
+  (or (virtio-attach-msix device
+                          (lambda (interrupt-frame irq)
+                            (funcall handler interrupt-frame irq)
+                            :completed))
+      (sup:irq-attach (sup:platform-irq (virtio-device-irq device))
+                      (lambda (interrupt-frame irq)
+                        (let ((status (virtio-isr-status device)))
+                          (cond ((zerop status)
+                                 :rejected)
+                                (t
+                                 (funcall handler interrupt-frame irq)
+                                 (virtio-ack-irq device status)
+                                 :completed))))
+                      device)))
+
+(defun virtio-attach-irq-event (device event)
+  "Attach DEVICE's interrupt to wired EVENT via MSI-X if supported.
+Returns the MSI-X vector on success, or NIL if the caller should fall back to INTx."
+  (declare (mezzano.compiler::closure-allocation :wired))
+  (check-type event sup:event)
+  (virtio-attach-msix device
+                      (lambda (interrupt-frame irq)
+                        (declare (ignore interrupt-frame irq))
+                        (setf (sup:event-state event) t)
+                        :completed)))
 
 ;; FIXME: Access to this needs to be protected.
 ;; I'm not sure a mutex will cut it, it needs to be accessible
@@ -570,8 +590,14 @@
   "Call when a driver is done with a device."
   (setf (virtio-device-claimed device) nil)
   (sup:with-device-access ((virtio-device-boot-id device) nil)
-    (setf (virtio-device-status device) +virtio-status-failed+)
-    ;; TODO: Maybe reprobe the device?
-    ;; Free the virtqueues.
-    (dotimes (queue (length (virtio-device-virtqueues device)))
-      (virtio-deconfigure-1-virtqueue device queue))))
+    ;; Reset the device first so live DMA halts before freeing virtqueue pages.
+    (setf (virtio-device-status device) +virtio-status-reset+)
+    (virtio-device-status device)
+    (virtio-detach-msix device)
+    ;; Free the virtqueues and clear the slot so a second detach cannot double-free.
+    (let ((vqs (virtio-device-virtqueues device)))
+      (setf (virtio-device-virtqueues device) nil)
+      (when vqs
+        (dotimes (queue (length vqs))
+          (virtio-deconfigure-1-virtqueue device queue))))
+    (setf (virtio-device-status device) +virtio-status-failed+)))

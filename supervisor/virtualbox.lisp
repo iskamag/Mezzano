@@ -144,8 +144,8 @@
   (vbox-ensure-fifo-exists)
   (sup:irq-fifo-reset *vbox-event-fifo*)
   (let* ((irq (pci:pci-intr-line device))
-         (kick-port (pci:pci-bar device 0))
-         (state-region (pci:pci-bar device 1))
+         (kick-port (pci:pci-io-region device 0))
+         (state-region (pci:pci-io-region device 1))
          (request-page (sup::allocate-physical-pages 1
                                                      :mandatory-p "VirtualBox Guest request page"
                                                      :32-bit-only t))
@@ -157,8 +157,6 @@
                     (virtualbox-irq-handler vbox)
                     :completed)))
     (setf (virtualbox-guest-device-irq-handler-function vbox) handler)
-    (pci:pci-io-region device 0)
-    (pci:pci-io-region device 1)
     (sup:debug-print-line "VirtualBox Guest Device detected at " device " using IRQ " irq)
     (sup:irq-attach (sup:platform-irq irq)
                     handler
@@ -214,7 +212,8 @@
                              (sup::align-up
                               (* *vbox-screen-xres* *vbox-screen-yres* 4)
                               #x1000)
-                             "Framebuffer")
+                             "Framebuffer"
+                             :write-combining)
     (sup::video-set-framebuffer *virtualbox-graphics-fb-address*
                                 *vbox-screen-xres*
                                 *vbox-screen-yres*

@@ -174,5 +174,13 @@
   (declare (ignore device queue))
   nil)
 
+(defun virtio-legacy-mmio-transport-attach-msix (device handler)
+  (declare (ignore device handler))
+  nil)
+
+(defun virtio-legacy-mmio-transport-detach-msix (device)
+  (declare (ignore device))
+  nil)
+
 (defun virtio-mmio-device-irq (device)
   (virtio-legacy-mmio-device-mmio-irq device))
