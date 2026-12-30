@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Compile a Shadertoy GLSL source to Mezzano virgl TGSI text + token count.
+
+Wraps mainImage() with the uniform layout used by mezzano.gui.virgl.test:
+fragment constant register 0 carries (width height 0 elapsed-seconds).
+
+Set GLSL_TO_TGSI to the glsl_to_tgsi binary if it is not on PATH.
+"""
+import argparse
+import os
+import subprocess
+import sys
+import tempfile
+
+PRELUDE = """#version 330
+uniform vec4 iShaderInput;
+uniform vec4 iMouse;
+#define iResolution vec3(iShaderInput.xy, 1.0)
+#define iTime (iShaderInput.w)
+"""
+
+EPILOGUE = """
+out vec4 fragColor;
+void main() {
+    mainImage(fragColor, gl_FragCoord.xy);
+}
+"""
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", help="Shadertoy fragment shader source")
+    parser.add_argument("-o", "--output", help="output .tgsi path (default: INPUT.tgsi)")
+    parser.add_argument("--token-count-output",
+                        help="output .tok path (default: OUTPUT.tok)")
+    parser.add_argument("--tool", default=os.environ.get("GLSL_TO_TGSI", "glsl_to_tgsi"),
+                        help="path to glsl_to_tgsi (default: $GLSL_TO_TGSI or PATH)")
+    parser.add_argument("--keep-wrapper", action="store_true",
+                        help="keep the generated wrapper source next to OUTPUT")
+    args = parser.parse_args()
+
+    with open(args.input, "r", encoding="utf-8") as f:
+        source = f.read()
+    if "mainImage" not in source:
+        sys.exit(f"{args.input}: no mainImage() found")
+    if "void main(" in source:
+        sys.exit(f"{args.input}: source already defines main(); expected a Shadertoy mainImage()")
+
+    output = args.output or os.path.splitext(args.input)[0] + ".tgsi"
+    token_output = args.token_count_output or os.path.splitext(output)[0] + ".tok"
+
+    wrapped = PRELUDE + source + EPILOGUE
+    if args.keep_wrapper:
+        wrapper_path = os.path.splitext(output)[0] + ".wrapped.frag"
+        with open(wrapper_path, "w", encoding="utf-8") as f:
+            f.write(wrapped)
+        tmp_path = wrapper_path
+    else:
+        fd, tmp_path = tempfile.mkstemp(suffix=".frag", prefix="shadertoy-")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(wrapped)
+
+    try:
+        subprocess.run([args.tool,
+                        "--output", output,
+                        "--token-count-output", token_output,
+                        tmp_path], check=True)
+    finally:
+        if not args.keep_wrapper:
+            os.unlink(tmp_path)
+
+    with open(token_output, "r", encoding="ascii") as f:
+        tokens = f.read().strip()
+    print(f"{output}: {os.path.getsize(output)} bytes, {tokens} tokens ({token_output})")
+
+
+if __name__ == "__main__":
+    main()
