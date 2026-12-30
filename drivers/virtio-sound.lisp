@@ -87,8 +87,10 @@
                                 +period-bytes+
                                 +pcm-status-size+)
   "Bytes of DMA per period: header + data + status.")
-(defconstant +idle-periods+ 10
-  "Number of silent periods after the sink drains before stopping the stream.")
+(defconstant +idle-periods+ 200
+  "Number of silent periods (~2.3s) after the sink drains before stopping the stream.")
+(defconstant +command-timeout-seconds+ 2
+  "Maximum time to wait for a synchronous virtio-sound control command.")
 
 ;;; The control response area sits one page beyond the request area.
 (defconstant +control-response-offset+ 4096)
@@ -96,16 +98,20 @@
 (defclass virtio-sound (sound:sound-card)
   ((virtio-device :initarg :virtio-device :accessor virtio-sound-virtio-device)
    (irq-handler :initform nil :accessor virtio-sound-irq-handler)
+   (msi-event :initform nil :accessor virtio-sound-msi-event)
    (stream-id :initform nil :accessor virtio-sound-stream-id)
    ;; Control command request/response DMA areas.
    (control-phys :initform nil :accessor virtio-sound-control-phys)
    (control-virt :initform nil :accessor virtio-sound-control-virt)
+   (control-pages :initform 0 :accessor virtio-sound-control-pages)
    ;; Event queue DMA area.
    (event-phys :initform nil :accessor virtio-sound-event-phys)
    (event-virt :initform nil :accessor virtio-sound-event-virt)
+   (event-pages :initform 0 :accessor virtio-sound-event-pages)
    ;; TX period buffers and their descriptor ids.
    (tx-phys :initform nil :accessor virtio-sound-tx-phys)
    (tx-virt :initform nil :accessor virtio-sound-tx-virt)
+   (tx-pages :initform 0 :accessor virtio-sound-tx-pages)
    (period-desc-ids :initform nil :accessor virtio-sound-period-desc-ids)
    (n-periods :initarg :n-periods :initform +n-periods+ :accessor virtio-sound-n-periods)
    (period-bytes :initarg :period-bytes :initform +period-bytes+ :accessor virtio-sound-period-bytes)))
@@ -141,14 +147,19 @@ the control request area. Returns the response status code."
           (virtio:virtio-ring-desc-flags vq resp-desc) (ash 1 virtio:+virtio-ring-desc-f-write+)
           (virtio:virtio-ring-desc-next vq resp-desc) 0)
     (int::dma-write-barrier)
-    (let ((last-used (virtio:virtio-ring-used-idx vq)))
+    (let ((last-used (virtio:virtio-ring-used-idx vq))
+          (deadline (+ (get-internal-run-time)
+                       (* +command-timeout-seconds+ internal-time-units-per-second))))
       (virtio:virtio-ring-add-to-avail-ring vq req-desc)
       (virtio:virtio-kick dev +controlq+)
-      ;; Spin for the response.
-      ;; TODO: timeouts and maybe wait for an interrupt instead.
+      ;; Wait with yield + bounded timeout for the synchronous control response.
       (loop
         (when (not (eql last-used (virtio:virtio-ring-used-idx vq)))
-          (return))))
+          (return))
+        (when (>= (get-internal-run-time) deadline)
+          (sup:debug-print-line "virtio-sound: control command " code " timed out")
+          (return-from issue-command nil))
+        (sup:thread-yield)))
     (int::dma-write-barrier)
     ;(int::hexdump (virtio-sound-control-virt card) (ceiling (* 2 +control-response-offset+) sup::+4k-page-size+) :memory :virtual)
     (virtio:virtio-ring-free-descriptor vq req-desc)
@@ -156,14 +167,21 @@ the control request area. Returns the response status code."
     (int::memref-unsigned-byte-32 (+ (virtio-sound-control-virt card)
                                      +control-response-offset+))))
 
+(defun virtio-sound-period-stride (card)
+  (+ +pcm-xfer-size+
+     (virtio-sound-period-bytes card)
+     +pcm-status-size+))
+
 (defun pcm-info (card start-id count)
   "Query info for COUNT PCM streams starting at START_ID.
 The stream info is left in the control response area; returns the status code."
-  (let ((virt (virtio-sound-control-virt card)))
+  (let* ((max-count (truncate (- +control-response-offset+ 4) +pcm-info-size+))
+         (clamped (min count max-count))
+         (virt (virtio-sound-control-virt card)))
     (setf (int::memref-unsigned-byte-32 virt 1) start-id
-          (int::memref-unsigned-byte-32 virt 2) count
-          (int::memref-unsigned-byte-32 virt 3) +pcm-info-size+))
-  (issue-command card +r-pcm-info+ 16 (+ 4 (* count +pcm-info-size+))))
+          (int::memref-unsigned-byte-32 virt 2) clamped
+          (int::memref-unsigned-byte-32 virt 3) +pcm-info-size+)
+    (issue-command card +r-pcm-info+ 16 (+ 4 (* clamped +pcm-info-size+)))))
 
 (defun pcm-command (card code)
   "Send a PCM command addressed to the card's stream."
@@ -172,10 +190,12 @@ The stream info is left in the control response area; returns the status code."
   (issue-command card code 8 4))
 
 (defun set-params (card)
-  (let ((virt (virtio-sound-control-virt card)))
+  (let* ((virt (virtio-sound-control-virt card))
+         (period-bytes (virtio-sound-period-bytes card))
+         (buffer-bytes (* (virtio-sound-n-periods card) period-bytes)))
     (setf (int::memref-unsigned-byte-32 (+ virt +pcm-set-params-stream-id-offset+)) (virtio-sound-stream-id card)
-          (int::memref-unsigned-byte-32 (+ virt +pcm-set-params-buffer-bytes-offset+)) +buffer-bytes+
-          (int::memref-unsigned-byte-32 (+ virt +pcm-set-params-period-bytes-offset+)) +period-bytes+
+          (int::memref-unsigned-byte-32 (+ virt +pcm-set-params-buffer-bytes-offset+)) buffer-bytes
+          (int::memref-unsigned-byte-32 (+ virt +pcm-set-params-period-bytes-offset+)) period-bytes
           ;; No feature bits (MSG transport).
           (int::memref-unsigned-byte-32 (+ virt +pcm-set-params-features-offset+)) 0
           (int::memref-unsigned-byte-8 (+ virt +pcm-set-params-channels-offset+)) 2
@@ -226,7 +246,8 @@ The response area holds the PCM_INFO results. Returns the stream id or nil."
          (phys (* frame sup::+4k-page-size+))
          (virt (sup::convert-to-pmap-address phys)))
     (setf (virtio-sound-event-phys card) phys
-          (virtio-sound-event-virt card) virt)
+          (virtio-sound-event-virt card) virt
+          (virtio-sound-event-pages card) 1)
     (let ((desc (or (virtio:virtio-ring-alloc-descriptor vq)
                     (return-from populate-event-queue nil))))
       (setf (virtio:virtio-ring-desc-address vq desc) phys
@@ -242,23 +263,26 @@ Period I uses descriptor head id 3*I."
   (let* ((dev (virtio-sound-virtio-device card))
          (txq (virtio:virtio-virtqueue dev +txq+))
          (n-periods (virtio-sound-n-periods card))
-         (total-bytes (* n-periods +period-stride+))
-         (frame (or (sup::allocate-physical-pages (ceiling total-bytes sup::+4k-page-size+))
+         (stride (virtio-sound-period-stride card))
+         (total-bytes (* n-periods stride))
+         (n-pages (ceiling total-bytes sup::+4k-page-size+))
+         (frame (or (sup::allocate-physical-pages n-pages)
                     (return-from allocate-tx-buffers nil)))
          (phys (* frame sup::+4k-page-size+))
          (virt (sup::convert-to-pmap-address phys)))
     (format t "Virtio-sound TX buffer at ~X~%" phys)
     (setf (virtio-sound-tx-phys card) phys
           (virtio-sound-tx-virt card) virt
+          (virtio-sound-tx-pages card) n-pages
           (virtio-sound-period-desc-ids card) (make-array n-periods))
     (dotimes (i n-periods)
-      (let* ((base (+ phys (* i +period-stride+)))
+      (let* ((base (+ phys (* i stride)))
              (hdr-desc (virtio:virtio-ring-alloc-descriptor txq))
              (data-desc (virtio:virtio-ring-alloc-descriptor txq))
              (status-desc (virtio:virtio-ring-alloc-descriptor txq)))
         (setf (aref (virtio-sound-period-desc-ids card) i) hdr-desc)
         ;; Write the PCM transfer header (stream ID) for this period.
-        (setf (int::memref-unsigned-byte-32 (+ virt (* i +period-stride+)))
+        (setf (int::memref-unsigned-byte-32 (+ virt (* i stride)))
               (virtio-sound-stream-id card))
         ;; Header descriptor (read-only).
         (setf (virtio:virtio-ring-desc-address txq hdr-desc) base
@@ -280,16 +304,20 @@ Period I uses descriptor head id 3*I."
 (defun fill-dma (card data buf)
   "Convert single-float samples to little-endian s16 and write them to the
 DMA data area at virtual address DATA."
-  (declare (type (simple-array single-float (*)) buf)
+  (declare (optimize (speed 3) (safety 0) (debug 0))
+           (type (simple-array single-float (*)) buf)
            (ignore card))
   (let ((n-samples (length buf)))
+    (declare (type fixnum n-samples))
     (dotimes (i n-samples)
+      (declare (type fixnum i))
       (let* ((s (aref buf i))
-             (sc (max (min s 1.0f0) -1.0f0))
-             (sr (if (< sc 0.0f0) (* sc 32768.0) (* sc 32767.0)))
-             (si (truncate sr)))
-        (setf (int::memref-unsigned-byte-8 (+ data (* 2 i))) (ldb (byte 8 0) si)
-              (int::memref-unsigned-byte-8 (+ data (1+ (* 2 i)))) (ldb (byte 8 8) si))))
+             (sc (if (< s -1.0f0) -1.0f0 (if (> s 1.0f0) 1.0f0 s)))
+             (sr (if (< sc 0.0f0) (* sc 32768.0f0) (* sc 32767.0f0)))
+             (si (the fixnum (truncate sr))))
+        (declare (type single-float s sc sr)
+                 (type fixnum si))
+        (setf (int::memref-signed-byte-16 data i) si)))
     (int::dma-write-barrier)))
 
 (defun fill-period (card i buffer-fill-callback buf)
@@ -300,7 +328,7 @@ Returns true if the callback produced audio, nil if it ran silent."
       (fill buf 0.0))
     (fill-dma card
               (+ (virtio-sound-tx-virt card)
-                 (* i +period-stride+)
+                 (* i (virtio-sound-period-stride card))
                  +pcm-xfer-size+)
               buf)
     result))
@@ -312,17 +340,45 @@ Returns true if the callback produced audio, nil if it ran silent."
     (virtio:virtio-ring-add-to-avail-ring vq (aref (virtio-sound-period-desc-ids card) i))
     (virtio:virtio-kick dev +txq+)))
 
+(defun release-dma-buffers (card)
+  ;; Only release physical pages within the same boot epoch; on warm resume
+  ;; after snapshot, physical memory was re-initialized from scratch.
+  (let ((tx-phys (virtio-sound-tx-phys card))
+        (tx-pages (virtio-sound-tx-pages card))
+        (event-phys (virtio-sound-event-phys card))
+        (event-pages (virtio-sound-event-pages card))
+        (ctrl-phys (virtio-sound-control-phys card))
+        (ctrl-pages (virtio-sound-control-pages card)))
+    (setf (virtio-sound-tx-phys card) nil
+          (virtio-sound-tx-virt card) nil
+          (virtio-sound-tx-pages card) 0
+          (virtio-sound-event-phys card) nil
+          (virtio-sound-event-virt card) nil
+          (virtio-sound-event-pages card) 0
+          (virtio-sound-control-phys card) nil
+          (virtio-sound-control-virt card) nil
+          (virtio-sound-control-pages card) 0)
+    (sup:with-device-access ((virtio-sound-boot-id card) nil)
+      (when (and tx-phys (plusp tx-pages))
+        (sup::release-physical-pages (truncate tx-phys sup::+4k-page-size+) tx-pages))
+      (when (and event-phys (plusp event-pages))
+        (sup::release-physical-pages (truncate event-phys sup::+4k-page-size+) event-pages))
+      (when (and ctrl-phys (plusp ctrl-pages))
+        (sup::release-physical-pages (truncate ctrl-phys sup::+4k-page-size+) ctrl-pages)))))
+
 (defun virtio-sound-register (device)
   (let* ((card (make-instance 'virtio-sound :virtio-device device)))
     (format t "Detected virtio sound device ~S~%" device)
     (setf (virtio:virtio-device-status device) virtio:+virtio-status-reset+)
     ;; Allocate the control request/response area.
-    (let ((frame (or (sup::allocate-physical-pages (ceiling (* 2 +control-response-offset+) sup::+4k-page-size+))
-                     (progn (format t "virtio-sound: Unable to allocate control buffer~%")
-                            (return-from virtio-sound-register nil)))))
-      (let ((phys (* frame sup::+4k-page-size+)))
-        (setf (virtio-sound-control-phys card) phys
-              (virtio-sound-control-virt card) (sup::convert-to-pmap-address phys))))
+    (let* ((ctrl-pages (ceiling (* 2 +control-response-offset+) sup::+4k-page-size+))
+           (frame (or (sup::allocate-physical-pages ctrl-pages)
+                      (progn (format t "virtio-sound: Unable to allocate control buffer~%")
+                             (return-from virtio-sound-register nil))))
+           (phys (* frame sup::+4k-page-size+)))
+      (setf (virtio-sound-control-phys card) phys
+            (virtio-sound-control-virt card) (sup::convert-to-pmap-address phys)
+            (virtio-sound-control-pages card) ctrl-pages))
     ;; Set the driver bit in the status field.
     (setf (virtio:virtio-device-status device) (logior virtio:+virtio-status-acknowledge+
                                                        virtio:+virtio-status-driver+))
@@ -330,7 +386,17 @@ Returns true if the callback produced audio, nil if it ran silent."
     (when (not (virtio:virtio-configure-virtqueues device 4))
       (format t "virtio-sound: Unable to configure virtqueues~%")
       (setf (virtio:virtio-device-status device) virtio:+virtio-status-failed+)
+      (release-dma-buffers card)
       (return-from virtio-sound-register nil))
+    ;; Suppress interrupts on controlq since issue-command polls synchronously.
+    (virtio:virtio-ring-disable-interrupts (virtio:virtio-virtqueue device +controlq+))
+    ;; Prefer exclusive MSI-X; fall back to INTx simple-irq if unavailable.
+    (let ((msi-event (sup:make-event :name "Virtio-Sound IRQ")))
+      (if (virtio:virtio-attach-irq-event device msi-event)
+          (setf (virtio-sound-msi-event card) msi-event
+                (virtio-sound-irq-handler card) nil)
+          (setf (virtio-sound-msi-event card) nil
+                (virtio-sound-irq-handler card) (sup:make-simple-irq (virtio:virtio-device-irq device)))))
     ;; Configuration complete, go to OK mode.
     (setf (virtio:virtio-device-status device) (logior virtio:+virtio-status-acknowledge+
                                                        virtio:+virtio-status-driver+
@@ -339,24 +405,27 @@ Returns true if the callback produced audio, nil if it ran silent."
     (populate-event-queue card)
     ;; Find a suitable output stream.
     (let* ((streams (virtio:virtio-device-specific-header/32 device +config-streams-offset+))
-           (status (pcm-info card 0 streams))
+           (max-query (truncate (- +control-response-offset+ 4) +pcm-info-size+))
+           (queried (min streams max-query))
+           (status (and (plusp queried) (pcm-info card 0 queried)))
            (stream-id (when (eql status +s-ok+)
-                        (find-output-stream card streams))))
+                        (find-output-stream card queried))))
       (unless stream-id
         (format t "virtio-sound: No suitable output stream found (~S streams, status ~S)~%" streams status)
-        (setf (virtio:virtio-device-status device) virtio:+virtio-status-failed+)
+        (virtio:virtio-driver-detached device)
+        (release-dma-buffers card)
         (return-from virtio-sound-register nil))
       (format t "virtio-sound: Using output stream ~S of ~S~%" stream-id streams)
       (setf (virtio-sound-stream-id card) stream-id))
     ;; Allocate the TX period buffers.
     (when (not (allocate-tx-buffers card))
       (format t "virtio-sound: Unable to allocate TX buffers~%")
-      (setf (virtio:virtio-device-status device) virtio:+virtio-status-failed+)
+      (virtio:virtio-driver-detached device)
+      (release-dma-buffers card)
       (return-from virtio-sound-register nil))
-    ;; Since we did some work during setup there are pending IRQs, ack
-    ;; them before attaching otherwise we'll get an IRQ flood.
-    (virtio:virtio-ack-irq device (virtio:virtio-isr-status device))
-    (setf (virtio-sound-irq-handler card) (sup:make-simple-irq (virtio:virtio-device-irq device)))
+    ;; In INTx fallback mode, ack any pending setup IRQs before registering.
+    (unless (virtio-sound-msi-event card)
+      (virtio:virtio-ack-irq device (virtio:virtio-isr-status device)))
     (sound:register-sound-card card))
   t)
 
@@ -367,7 +436,9 @@ Returns true if the callback produced audio, nil if it ran silent."
   (handler-case
       (let* ((dev (virtio-sound-virtio-device card))
              (txq (virtio:virtio-virtqueue dev +txq+))
+             (msi-event (virtio-sound-msi-event card))
              (irq (virtio-sound-irq-handler card))
+             (wait-obj (or msi-event irq))
              (n-periods (virtio-sound-n-periods card))
              (period-bytes (virtio-sound-period-bytes card))
              (n-samples (truncate period-bytes 2))
@@ -375,31 +446,54 @@ Returns true if the callback produced audio, nil if it ran silent."
              (idle-periods 0))
         (unwind-protect
              (progn
-               ;; Arm the IRQ before START so the first period-completion
-               ;; interrupt is not rejected while the handler is masked.
-               (sup:simple-irq-unmask irq)
                ;; Negotiate stream parameters and prepare the stream.
                (with-virtio-sound-access (card)
                  (unless (eql (set-params card) +s-ok+)
                    (error "Unable to configure parameters"))
                  (unless (eql (prepare card) +s-ok+)
                    (error "Unable to prepare card"))
-                 ;; Pre-buffer the entire hardware buffer and start.
+                 ;; Clear/ack any controlq notification before arming playback.
+                 (if msi-event
+                     (setf (sup:event-state msi-event) nil)
+                     (virtio:virtio-ack-irq dev (virtio:virtio-isr-status dev)))
+                 ;; Pre-buffer the entire hardware buffer, arm IRQ, then START.
                  (dotimes (i n-periods)
                    (fill-period card i buffer-fill-callback buf)
                    (submit-period card i))
+                 (when irq
+                   (sup:simple-irq-unmask irq))
                  (unless (eql (start card) +s-ok+)
                    (error "Unable to start playback")))
                ;; Playback loop.
                (loop
-                 (sync:wait-for-objects irq (virtio-sound-boot-id card))
+                 (sync:wait-for-objects wait-obj (virtio-sound-boot-id card))
                  (with-virtio-sound-access (card)
-                   ;; Acknowledge the interrupt before processing so that
-                   ;; interrupts are not lost.
-                   (virtio:virtio-ack-irq dev (virtio:virtio-isr-status dev))
-                   (sup:simple-irq-unmask irq)
+                   ;; Clear edge-triggered MSI-X latch or ack/unmask INTx BEFORE
+                   ;; processing rings so interrupts arriving mid-drain are never lost.
+                   (cond (msi-event
+                          (setf (sup:event-state msi-event) nil))
+                         (t
+                          (virtio:virtio-ack-irq dev (virtio:virtio-isr-status dev))
+                          (sup:simple-irq-unmask irq)))
+                   ;; Drain and recycle any eventq notifications.
+                   (let ((evq (virtio:virtio-virtqueue dev +eventq+)))
+                     (when (/= (virtio:virtio-ring-used-idx evq)
+                               (virtio:virtqueue-last-seen-used evq))
+                       (loop
+                         (when (eql (virtio:virtio-ring-used-idx evq)
+                                    (virtio:virtqueue-last-seen-used evq))
+                           (return))
+                         (let* ((ring-entry (rem (virtio:virtqueue-last-seen-used evq)
+                                                 (virtio:virtqueue-size evq)))
+                                (id (virtio:virtio-ring-used-elem-id evq ring-entry)))
+                           (setf (virtio:virtqueue-last-seen-used evq)
+                                 (ldb (byte 16 0) (1+ (virtio:virtqueue-last-seen-used evq))))
+                           (virtio:virtio-ring-add-to-avail-ring evq id)))
+                       (virtio:virtio-kick dev +eventq+)))
                    ;; Drain completed periods from the TX used ring.
-                   (let ((refilled nil))
+                   (let ((refilled nil)
+                         (completed 0)
+                         (desc-ids (virtio-sound-period-desc-ids card)))
                      (loop
                        (when (eql (virtio:virtio-ring-used-idx txq)
                                   (virtio:virtqueue-last-seen-used txq))
@@ -407,15 +501,18 @@ Returns true if the callback produced audio, nil if it ran silent."
                        (let* ((ring-entry (rem (virtio:virtqueue-last-seen-used txq)
                                                (virtio:virtqueue-size txq)))
                               (id (virtio:virtio-ring-used-elem-id txq ring-entry))
-                              (i (truncate id 3)))
+                              (i (position id desc-ids)))
                          (setf (virtio:virtqueue-last-seen-used txq)
                                (ldb (byte 16 0) (1+ (virtio:virtqueue-last-seen-used txq))))
-                         (when (fill-period card i buffer-fill-callback buf)
-                           (setf refilled t))
-                         (submit-period card i)))
-                     (if refilled
-                         (setf idle-periods 0)
-                         (incf idle-periods))
+                         (when i
+                           (incf completed)
+                           (when (fill-period card i buffer-fill-callback buf)
+                             (setf refilled t))
+                           (submit-period card i))))
+                     (when (plusp completed)
+                       (if refilled
+                           (setf idle-periods 0)
+                           (incf idle-periods completed)))
                      (when (>= idle-periods +idle-periods+)
                        (return)))))
                ;; Idle: stop & release the stream, then drain any remaining
@@ -430,10 +527,18 @@ Returns true if the callback produced audio, nil if it ran silent."
                      (return))
                    (setf (virtio:virtqueue-last-seen-used txq)
                          (ldb (byte 16 0) (1+ (virtio:virtqueue-last-seen-used txq)))))))
-          (virtio:virtio-ack-irq dev (virtio:virtio-isr-status dev))
-          (sup:simple-irq-mask irq)))
-        (device-disconnect ()
-                           (format t "Card ~S disconnected.~%" card)
-                           (throw 'mezzano.supervisor:terminate-thread nil))))
+          (ignore-errors
+            (with-virtio-sound-access (card)
+              (cond (msi-event
+                     (setf (sup:event-state msi-event) nil))
+                    (irq
+                     (virtio:virtio-ack-irq dev (virtio:virtio-isr-status dev))
+                     (sup:simple-irq-mask irq)))))))
+    (device-disconnect ()
+      (format t "Card ~S disconnected.~%" card)
+      (sound:unregister-sound-card card)
+      (virtio:virtio-driver-detached (virtio-sound-virtio-device card))
+      (release-dma-buffers card)
+      (throw 'mezzano.supervisor:terminate-thread nil))))
 
 (virtio:define-virtio-driver virtio-sound virtio-sound-register +virtio-dev-id-sound+)

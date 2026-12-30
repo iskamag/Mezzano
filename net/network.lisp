@@ -9,13 +9,19 @@
   '(unsigned-byte 8))
 
 (defun packet-length (packet)
-  (reduce '+ (mapcar 'length packet)))
+  (let ((total 0))
+    (declare (type fixnum total))
+    (dolist (elt packet total)
+      (when elt
+        (incf total (length elt))))))
 
 (defun copy-packet (buffer packet &optional (buffer-start 0))
-  (dolist (p packet)
-    (dotimes (i (length p))
-      (setf (aref buffer buffer-start) (aref p i))
-      (incf buffer-start))))
+  (dolist (p packet buffer-start)
+    (when p
+      (let ((len (length p)))
+        (when (plusp len)
+          (replace buffer p :start1 buffer-start)
+          (incf buffer-start len))))))
 
 (defun buffered-format (stream control-string &rest arguments)
   "Buffered FORMAT."
@@ -58,7 +64,7 @@
             (error "Unknown host ~S." address))))
         (t address)))
 
-;;; Inteface configuration.
+;;; Interface configuration.
 
 (defgeneric configure-interface (interface configuration-type &key)
   (:documentation "Begin acquiring an IP address/routes/etc for INTERFACE."))

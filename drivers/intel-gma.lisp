@@ -42,8 +42,6 @@
 (defclass intel-gma ()
   ((%device :initarg :device :reader gma-device)
    (%registers :initarg :registers :reader gma-registers)
-   (%gm :initarg :gm :reader gma-gm)
-   (%gtt :initarg :gtt :reader gma-gtt)
    (%edid :initarg :edid :reader gma-edid)
    (%lock :reader gma-lock)))
 
@@ -300,7 +298,7 @@
        ,@body)))
 
 (defun framebuffer-address (device)
-  (logand (pci:pci-io-region (gma-device device) +pci-bar-gmadr+) (lognot #xF)))
+  (logand (pci:pci-bar (gma-device device) +pci-bar-gmadr+) (lognot #xF)))
 
 (defconstant +reference-frequency+ 96000000)
 
@@ -421,6 +419,11 @@ Returns the N, M1, M2, P1, P2, and the actual dot clock frequency."
 
 (defun mode-switch (device mode)
   (with-gma-access (device)
+    ;; PCI BARs are mapped lazily, ensure the framebuffer range is mapped.
+    (sup:map-physical-range (framebuffer-address device)
+                            (* (timing-vert-active mode) (timing-horz-active mode) 4)
+                            "Intel GMA Framebuffer"
+                            :write-combining)
     ;; Update the video framebuffer.
     ;; Do this first so that the compositor updates display before
     ;; the new mode is set and nothing is displayed with the wrong stride.
@@ -1133,12 +1136,9 @@ Returns the N, M1, M2, P1, P2, and the actual dot clock frequency."
   (format t "Detected intel-gma at ~S~%" pci-device)
   (let* ((card (make-instance 'intel-gma
                               :device pci-device
-                              :registers (pci:pci-io-region pci-device +pci-bar-mmadr+)
-                              :gm (pci:pci-io-region pci-device +pci-bar-gmadr+)
-                              :gtt (pci:pci-io-region pci-device +pci-bar-gttadr+)))
+                              :registers (pci:pci-io-region pci-device +pci-bar-mmadr+)))
          (mode (save-current-mode-parameters card))
          (framebuffer (framebuffer-address card)))
-    (pci:pci-io-region pci-device +pci-bar-iobar+)
     (setf *card* card)
     ;; Take ownership of the compositor framebuffer.
     (when (and (eql (sup::framebuffer-layout (sup:current-framebuffer)) :x8r8g8b8)

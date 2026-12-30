@@ -106,6 +106,8 @@
            #:connection-error-host
            #:connection-error-port
            #:connection-aborted
+           #:connection-reset
+           #:connection-closed
            #:connection-timed-out
            #:connection-stale))
 

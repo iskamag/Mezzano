@@ -21,23 +21,43 @@
     (unless success-p
       (error "Disk write error: ~A" error-reason))))
 
+(defvar *wired-bounce-pool-lock* (sup:make-mutex "Disk wired bounce pool"))
+(defvar *wired-bounce-pool* nil)
+
+(defun acquire-wired-bounce-buffer ()
+  (or (sup:with-mutex (*wired-bounce-pool-lock*)
+        (pop *wired-bounce-pool*))
+      (make-array 4096 :element-type '(unsigned-byte 8) :area :wired)))
+
+(defun release-wired-bounce-buffer (buffer)
+  (when (and buffer (= (length buffer) 4096))
+    (sup:with-mutex (*wired-bounce-pool-lock*)
+      (when (< (length *wired-bounce-pool*) 16)
+        (push buffer *wired-bounce-pool*)))))
+
 (defun do-block (disk fn lba n-sectors buffer &optional (offset 0))
   (let* ((sector-size (sup:disk-sector-size disk))
          (sectors-per-4K (/ 4096 sector-size))
          (n-bytes (* sector-size n-sectors))
-         (wired-buffer (make-array (min 4096 n-bytes)
-                                   :element-type '(unsigned-byte 8)
-                                   :area :wired)))
-    (multiple-value-bind (full-transfers partial-transfer)
-        (truncate n-sectors sectors-per-4K)
-      (loop :for addr := lba :then (+ addr sectors-per-4k)
-            :for base-offset := offset :then (+ base-offset 4096)
-            :repeat full-transfers
-            :do (funcall fn disk addr sectors-per-4K wired-buffer buffer base-offset)
-            :finally
-            (when (/= partial-transfer 0)
-              (funcall fn disk addr partial-transfer wired-buffer buffer base-offset
-                       (+ base-offset (* partial-transfer sector-size))))))))
+         (pooled-p (<= sector-size 4096))
+         (wired-buffer (if pooled-p
+                           (acquire-wired-bounce-buffer)
+                           (make-array (min 4096 n-bytes)
+                                       :element-type '(unsigned-byte 8)
+                                       :area :wired))))
+    (unwind-protect
+         (multiple-value-bind (full-transfers partial-transfer)
+             (truncate n-sectors sectors-per-4K)
+           (loop :for addr := lba :then (+ addr sectors-per-4k)
+                 :for base-offset := offset :then (+ base-offset 4096)
+                 :repeat full-transfers
+                 :do (funcall fn disk addr sectors-per-4K wired-buffer buffer base-offset)
+                 :finally
+                 (when (/= partial-transfer 0)
+                   (funcall fn disk addr partial-transfer wired-buffer buffer base-offset
+                            (+ base-offset (* partial-transfer sector-size))))))
+      (when pooled-p
+        (release-wired-bounce-buffer wired-buffer)))))
 
 ;;======================================================================
 ;; API
