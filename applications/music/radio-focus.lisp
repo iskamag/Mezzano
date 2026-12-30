@@ -173,7 +173,7 @@
                                     (round (+ (* 2 242) (* 3 pr)) 5)
                                     (round (+ (* 2 248) (* 3 pg)) 5)
                                     (round (+ (* 2 255) (* 3 pb)) 5)
-                                    (round (* fa 42.0f0))
+                                    (round (* fa 34.0f0))
                                     0 0 w h :track-px (- (px 5)) :city-code-p t)
         ;; Top-left half-transparent `?` Station Info Dossier trigger
         (let* ((qcx (float (px 26) 0.0f0))
