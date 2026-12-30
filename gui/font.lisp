@@ -152,30 +152,56 @@
     (let ((glyph (aref cell-cache cell)))
       (when (not glyph)
         ;; Glyph does not exist in the cache, rasterize it.
-        (mezzano.supervisor:with-mutex ((glyph-cache-lock font))
-          (mezzano.supervisor:with-mutex ((typeface-lock (typeface font)))
-            (cond ((and (zpb-ttf:glyph-exists-p code (font-loader font))
-                        (not (zerop (zpb-ttf:code-point (zpb-ttf:find-glyph code (font-loader font))))))
-                   (let* ((ttf-glyph (zpb-ttf:find-glyph code (font-loader font)))
-                          (scale (font-scale font))
-                          (bb (scale-bb (zpb-ttf:bounding-box ttf-glyph) scale))
-                          (advance (round (* (zpb-ttf:advance-width ttf-glyph) scale))))
-                     (setf glyph (make-glyph :character (code-char code)
-                                             :mask (rasterize-glyph ttf-glyph scale)
-                                             :yoff (zpb-ttf:ymax bb)
-                                             :xoff (zpb-ttf:xmin bb)
-                                             :advance advance)
-                           (aref cell-cache cell) glyph)))
-                  (t ;; Use Unifont fallback.
-                   (let ((mask (or (sys.int::map-unifont-2d (code-char code))
-                                   (sys.int::map-unifont-2d #\WHITE_VERTICAL_RECTANGLE))))
-                     (setf glyph (make-glyph :character (code-char code)
-                                             :mask (mezzano.gui:make-surface-from-array
-                                                    mask :format :a1)
-                                             :yoff 12
-                                             :xoff 0
-                                             :advance (array-dimension mask 1))
-                           (aref cell-cache cell) glyph)))))))
+        (let ((need-fallback nil))
+          (mezzano.supervisor:with-mutex ((glyph-cache-lock font))
+            (setf glyph (aref cell-cache cell))
+            (unless glyph
+              (mezzano.supervisor:with-mutex ((typeface-lock (typeface font)))
+                (cond ((and (zpb-ttf:glyph-exists-p code (font-loader font))
+                            (not (zerop (zpb-ttf:code-point (zpb-ttf:find-glyph code (font-loader font))))))
+                       (let* ((ttf-glyph (zpb-ttf:find-glyph code (font-loader font)))
+                              (scale (font-scale font))
+                              (bb (scale-bb (zpb-ttf:bounding-box ttf-glyph) scale))
+                              (advance (round (* (zpb-ttf:advance-width ttf-glyph) scale))))
+                         (setf glyph (make-glyph :character (code-char code)
+                                                 :mask (rasterize-glyph ttf-glyph scale)
+                                                 :yoff (zpb-ttf:ymax bb)
+                                                 :xoff (zpb-ttf:xmin bb)
+                                                 :advance advance)
+                               (aref cell-cache cell) glyph)))
+                      (t
+                       (setf need-fallback t))))))
+          (when need-fallback
+            ;; Try size-matched TrueType fallback (*default-font*, e.g. DejaVuSans for symbols/icons)
+            ;; OUTSIDE glyph-cache-lock & typeface-lock to preserve strict lock ordering (*font-lock* first).
+            (let ((fb-glyph nil))
+              (when (and *default-font*
+                         (not (string-equal (name (typeface font)) *default-font*)))
+                (let* ((scale-div (if (plusp mezzano.gui.scale:*display-scale*)
+                                      mezzano.gui.scale:*display-scale*
+                                      1))
+                       (fb-font (ignore-errors (open-font *default-font* (/ (size font) scale-div)))))
+                  (when (and fb-font (not (eq (typeface fb-font) (typeface font))))
+                    (let ((has-in-fb
+                            (mezzano.supervisor:with-mutex ((typeface-lock (typeface fb-font)))
+                              (and (zpb-ttf:glyph-exists-p code (font-loader fb-font))
+                                   (not (zerop (zpb-ttf:code-point (zpb-ttf:find-glyph code (font-loader fb-font)))))))))
+                      (when has-in-fb
+                        (setf fb-glyph (character-to-glyph fb-font character)))))))
+              (mezzano.supervisor:with-mutex ((glyph-cache-lock font))
+                (setf glyph (or (aref cell-cache cell)
+                                fb-glyph
+                                ;; Final fallback: 1-bit Unifont
+                                (let* ((mask (or (sys.int::map-unifont-2d (code-char code))
+                                                 (sys.int::map-unifont-2d #\WHITE_VERTICAL_RECTANGLE)))
+                                       (surface (mezzano.gui:make-surface-from-array
+                                                 mask :format :a1)))
+                                  (make-glyph :character (code-char code)
+                                              :mask (mezzano.gui.scale:scale-surface surface)
+                                              :yoff (mezzano.gui.scale:scale-px 12)
+                                              :xoff 0
+                                              :advance (mezzano.gui.scale:scale-px (array-dimension mask 1)))))
+                      (aref cell-cache cell) glyph))))))
       glyph)))
 
 (defmethod initialize-instance :after ((font font) &key typeface size)
@@ -205,9 +231,13 @@
         (make-instance 'memory-file-stream :vector font-data)))))
 
 (defun open-font (name size)
+  "Open a font at logical SIZE.
+SIZE is multiplied by the current display scale and glyphs are rasterized at
+the resulting physical size."
   (check-type name (or string symbol))
   (check-type size real)
   (let* ((typeface-key (string-downcase name))
+         (size (* size mezzano.gui.scale:*display-scale*))
          (font-key (cons typeface-key (float size))))
     (mezzano.supervisor:with-mutex (*font-lock*)
       (let ((font (gethash font-key *font-cache*)))
@@ -251,19 +281,43 @@
             (setf (gethash font-key *font-cache*) font)
             font))))))
 
+(defun glyph-kerning (font prev-ch ch)
+  "Return scaled horizontal kerning adjustment in pixels between PREV-CH and CH."
+  (let* ((loader (font-loader font))
+         (table (and loader (zpb-ttf::kerning-table loader))))
+    (if (or (null prev-ch) (null ch) (null table) (zerop (hash-table-count table)))
+        0
+        (let ((c1 (char-code prev-ch))
+              (c2 (char-code ch)))
+          (if (and (<= c1 #xFFFF) (<= c2 #xFFFF))
+              (let ((g1 (zpb-ttf::code-point-font-index c1 loader))
+                    (g2 (zpb-ttf::code-point-font-index c2 loader)))
+                (if (and (plusp g1) (plusp g2))
+                    (let ((k (gethash (logior (ash g1 16) g2) table 0)))
+                      (if (zerop k)
+                          0
+                          (round (* k (font-scale font)))))
+                    0))
+              0)))))
+
 (defun string-display-width (string font)
   (loop
+     with prev = nil
      for ch across string
      for glyph = (mezzano.gui.font:character-to-glyph font ch)
-     summing (mezzano.gui.font:glyph-advance glyph)))
+     summing (+ (glyph-kerning font prev ch)
+                (mezzano.gui.font:glyph-advance glyph))
+     do (setf prev ch)))
 
 (defun draw-string (string font surface x y colour)
   (loop
      with pen = x
+     with prev = nil
      for ch across string
      for glyph = (mezzano.gui.font:character-to-glyph font ch)
      for mask = (mezzano.gui.font:glyph-mask glyph)
      do
+       (incf pen (glyph-kerning font prev ch))
        (mezzano.gui:bitset :blend
                            (mezzano.gui:surface-width mask) (mezzano.gui:surface-height mask)
                            colour
@@ -272,6 +326,7 @@
                            (- y (mezzano.gui.font:glyph-yoff glyph))
                            mask 0 0)
        (incf pen (mezzano.gui.font:glyph-advance glyph))
+       (setf prev ch)
      finally (return pen)))
 
 (defun character-to-raw-glyph (font ch)
@@ -296,8 +351,10 @@
 (defun draw-stroked-string (string font surface x y colour stroke-colour stroke-width)
   (loop
      with pen = x
+     with prev = nil
      for ch across string
      do
+       (incf pen (glyph-kerning font prev ch))
        (multiple-value-bind (paths advance yoff xoff)
            (character-to-raw-glyph font ch)
          (when advance
@@ -319,4 +376,5 @@
                                       (mezzano.gui:colour-green stroke-colour)
                                       (mezzano.gui:colour-blue stroke-colour)
                                       (/ (normalize-alpha alpha) 255.0))))))
-           (incf pen advance)))))
+           (incf pen advance)))
+       (setf prev ch)))

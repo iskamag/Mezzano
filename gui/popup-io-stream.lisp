@@ -36,6 +36,8 @@
    (%height :initarg :height :reader height)))
 
 (defmethod initialize-instance :after ((instance popup-io-stream) &key (width 640) (height 480) title)
+  (let ((width (mezzano.gui.scale:scale-px width))
+        (height (mezzano.gui.scale:scale-px height)))
   ;; Do this early so the initial text-widget damage even won't open the window.
   (setf (window-closed instance) nil
         (slot-value instance '%fifo) (mezzano.supervisor:make-fifo 50)
@@ -71,7 +73,7 @@
           (slot-value instance '%input) (mezzano.supervisor:make-fifo 500 :element-type 'character)
           (slot-value instance '%frame) frame
           (slot-value instance '%text-widget) term
-          (slot-value instance '%waiting-input-count) 0)))
+          (slot-value instance '%waiting-input-count) 0))))
 
 (defgeneric dispatch-event (stream event)
   (:method (viewer event) nil))

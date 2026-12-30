@@ -24,7 +24,9 @@
     (#x50 #\Down-Arrow)
     (#x4D #\Right-Arrow)
     (#x35 #\KP-Divide)
-    (#x1C #\KP-Enter)))
+    (#x1C #\KP-Enter)
+    (#x37 #\Print-Screen)
+    (#x46 #\Pause)))
 
 (defparameter *translation-table*
   #(nil #\Esc #\1 #\2 #\3 #\4 #\5 #\6 #\7 #\8 #\9 #\0 #\- #\= #\Backspace
@@ -35,62 +37,89 @@
     #\F6 #\F7 #\F8 #\F9 #\F10 #\Num-Lock #\Scroll-Lock
     #\KP-7 #\KP-8 #\KP-9 #\KP-Minus
     #\KP-4 #\KP-5 #\KP-6 #\KP-Plus
-    #\KP-1 #\KP-2 #\KP-3 #\KP-0 #\KP-Period nil nil #\\ #\F11 #\F12 nil nil nil nil nil nil nil
+    #\KP-1 #\KP-2 #\KP-3 #\KP-0 #\KP-Period #\Print-Screen nil #\\ #\F11 #\F12 nil nil nil nil nil nil nil
     nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil
     nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil nil)
   "An array, converting from non-extended scancodes to HID keys.")
 
-(defun keyboard-forwarder-process-one-key ()
-  (let ((byte (i8042:read-keyboard)))
-    (cond
-      ((eql byte +extended-scan-code+)
-       ;; Reading extended scan code.
-       (setf byte (i8042:read-keyboard))
-       (cond ((eql byte #x2A)
-              ;; Start of Print Screen's make code.
-              (when (eql (i8042:read-keyboard) #xE0)
-                (when (eql (i8042:read-keyboard) #x37)
-                  ;; Print Screen pressed.
-                  ;; E0 2A E0 37
-                  (mezzano.gui.compositor:submit-key #\Print-Screen nil))))
-             ((eql byte #xB7)
-              ;; Start of Print Screen's break code.
-              (when (eql (i8042:read-keyboard) #xE0)
-                (when (eql (i8042:read-keyboard) #xAA)
-                  ;; Print Screen released.
-                  ;; E0 B7 E0 AA
-                  (mezzano.gui.compositor:submit-key #\Print-Screen t))))
-             (t
-              ;; Normal extended key.
-              (let ((extended-key (assoc (logand byte #x7F) *extended-key-alist*)))
-                (cond (extended-key
-                       ;; Got a recognized extended key, submit it.
-                       (mezzano.gui.compositor:submit-key (second extended-key) (logtest byte #x80)))
-                      (t (format *error-output* "Ignoring unknown extended scancode ~2,'0X~%" byte)))))))
-      ((eql byte #xE1)
-       ;; Start of Pause/Break.
-       (when (eql (i8042:read-keyboard) #x1D)
-         (when (eql (i8042:read-keyboard) #x45)
-           (when (eql (i8042:read-keyboard) #xE1)
-             (when (eql (i8042:read-keyboard) #x9D)
-               (when (eql (i8042:read-keyboard) #xC5)
-                 ;; Pause/Break pressed.
-                 ;; E1 1D 45 E1 9D C5
-                 ;; There is no break code, it behaves as though it was
-                 ;; immediately released.
-                 (mezzano.gui.compositor:submit-key #\Pause nil)
-                 (mezzano.gui.compositor:submit-key #\Pause t)))))))
-      (t (let ((key (aref *translation-table* (logand byte #x7F))))
-           (cond (key
-                  ;; Got a regular key, submit it.
-                  (mezzano.gui.compositor:submit-key key (logtest byte #x80)))
-                 (t (format *error-output* "Ignoring unknown scancode ~2,'0X~%" byte))))))))
+(defun ignored-keyboard-byte-p (byte)
+  (case byte
+    ((#x00 #xEE #xFA #xFC #xFD #xFE #xFF) t)
+    (t nil)))
+
+(defun process-keyboard-byte (state byte)
+  (when (ignored-keyboard-byte-p byte)
+    (return-from process-keyboard-byte :normal))
+  (ecase state
+    (:normal
+     (cond ((eql byte +extended-scan-code+)
+            :extended)
+           ((eql byte #xE1)
+            :e1-1)
+           (t
+            (let ((key (aref *translation-table* (logand byte #x7F))))
+              (cond (key
+                     (mezzano.gui.compositor:submit-key key (logtest byte #x80)))
+                    (t
+                     (format *error-output* "Ignoring unknown scancode ~2,'0X~%" byte))))
+            :normal)))
+    (:extended
+     (cond ((eql byte +extended-scan-code+)
+            :extended)
+           ((eql byte #xE1)
+            :e1-1)
+           ((case byte ((#x2A #xAA #x36 #xB6) t))
+            ;; Ignore AT fake-shift prefixes emitted around navigation keys
+            ;; (with Shift or NumLock) and unshifted Print Screen.
+            :normal)
+           (t
+            (let ((extended-key (assoc (logand byte #x7F) *extended-key-alist*)))
+              (cond (extended-key
+                     (mezzano.gui.compositor:submit-key (second extended-key) (logtest byte #x80)))
+                    (t
+                     (format *error-output* "Ignoring unknown extended scancode ~2,'0X~%" byte))))
+            :normal)))
+    (:e1-1
+     (if (eql byte #x1D)
+         :e1-2
+         (process-keyboard-byte :normal byte)))
+    (:e1-2
+     (if (eql byte #x45)
+         :e1-3
+         (process-keyboard-byte :normal byte)))
+    (:e1-3
+     (if (eql byte #xE1)
+         :e1-4
+         (process-keyboard-byte :normal byte)))
+    (:e1-4
+     (if (eql byte #x9D)
+         :e1-5
+         (process-keyboard-byte :normal byte)))
+    (:e1-5
+     (cond ((eql byte #xC5)
+            ;; Pause/Break pressed (E1 1D 45 E1 9D C5).
+            ;; There is no break code; emit press and immediate release.
+            (mezzano.gui.compositor:submit-key #\Pause nil)
+            (mezzano.gui.compositor:submit-key #\Pause t)
+            :normal)
+           (t
+            (process-keyboard-byte :normal byte))))))
 
 (defun keyboard-forwarder-thread ()
   ;; Read bytes from the keyboard and translate them into HID events for the input manager.
-  (loop
-     (mezzano.internals::log-and-ignore-errors
-       (keyboard-forwarder-process-one-key))))
+  (let ((state :normal)
+        (boot-id (mezzano.supervisor:current-boot-id)))
+    (loop
+      (mezzano.internals::log-and-ignore-errors
+        (let ((byte (i8042:read-keyboard))
+              (current-boot-id (mezzano.supervisor:current-boot-id)))
+          (when (not (eql boot-id current-boot-id))
+            (setf boot-id current-boot-id
+                  state :normal))
+          (let ((next-state :normal))
+            (unwind-protect
+                 (setf next-state (process-keyboard-byte state byte))
+              (setf state next-state))))))))
 
 ;;
 ;; From https://www.win.tue.nl/~aeb/linux/kbd/scancodes-13.html
@@ -114,35 +143,58 @@
 ;; The code translates the scrolling wheel to buttons 4 and 5 using
 ;; just one bit of resolution instead of three
 
+(defun submit-mouse-packet (byte-1 byte-2 byte-3 byte-4)
+  (let ((x-motion (logior byte-2 (if (logtest byte-1 #b00010000) -256 0)))
+        (y-motion (- (logior byte-3 (if (logtest byte-1 #b00100000) -256 0))))
+        (button-4 (if (> #x08 byte-4 #x00) #b01000 0))
+        (button-5 (if (>= byte-4 #xF8)     #b10000 0)))
+    (mezzano.gui.compositor:submit-mouse
+     (logior
+      (logand byte-1 #b111) ; middle right and left buttons
+      button-4              ; wheel-up button
+      button-5)             ; wheel-down button
+     x-motion
+     y-motion)
+    (when (or (/= button-4 0) (/= button-5 0))
+      ;; generate button up event for button 4 or button 5
+      (mezzano.gui.compositor:submit-mouse
+       (logand byte-1 #b111) ; middle right and left buttons
+       x-motion
+       y-motion))))
+
 (defun mouse-forwarder-thread ()
   ;; Read bytes from the mouse and turn them into HID events.
-  (loop
-     (mezzano.internals::log-and-ignore-errors
-       (let ((byte-1 (i8042:read-auxiliary)))
-         ;; Check sync bit.
-         (when (logtest byte-1 #b00001000)
-           (let* ((byte-2 (i8042:read-auxiliary))
-                  (byte-3 (i8042:read-auxiliary))
-                  (byte-4 (if (ps/2-mouse:intellimouse-attached-p)
-                              (i8042:read-auxiliary)
-                              0))
-                  (x-motion (logior byte-2 (if (logtest byte-1 #b00010000) -256 0)))
-                  (y-motion (- (logior byte-3 (if (logtest byte-1 #b00100000) -256 0))))
-                  (button-4 (if (> #x08 byte-4 #x00) #b01000 0))
-                  (button-5 (if (>= byte-4 #xF8)     #b10000 0)))
-             (mezzano.gui.compositor:submit-mouse
-              (logior
-               (logand byte-1 #b111) ; middle right and left buttons
-               button-4              ; wheel-up button
-               button-5)             ; wheel-down button
-              x-motion               ; x-motion
-              y-motion)              ; y-motion
-             (when (or (/= button-4 0) (/= button-5 0))
-               ;; generate button up event for button 4 or button 5
-               (mezzano.gui.compositor:submit-mouse
-                (logand byte-1 #b111) ; middle right and left buttons
-                x-motion              ; x-motion
-                y-motion))))))))      ; y-motion
+  (let ((boot-id (mezzano.supervisor:current-boot-id))
+        (packet-index 0)
+        (byte-1 0)
+        (byte-2 0)
+        (byte-3 0))
+    (loop
+      (mezzano.internals::log-and-ignore-errors
+        (let ((byte (i8042:read-auxiliary))
+              (current-boot-id (mezzano.supervisor:current-boot-id)))
+          (when (not (eql boot-id current-boot-id))
+            (setf boot-id current-boot-id
+                  packet-index 0))
+          (ecase packet-index
+            (0
+             ;; Check sync bit.
+             (when (logtest byte #b00001000)
+               (setf byte-1 byte
+                     packet-index 1)))
+            (1
+             (setf byte-2 byte
+                   packet-index 2))
+            (2
+             (cond ((ps/2-mouse:intellimouse-attached-p)
+                    (setf byte-3 byte
+                          packet-index 3))
+                   (t
+                    (setf packet-index 0)
+                    (submit-mouse-packet byte-1 byte-2 byte 0))))
+            (3
+             (setf packet-index 0)
+             (submit-mouse-packet byte-1 byte-2 byte-3 byte))))))))
 
 (when (not *keyboard-forwarder*)
   (setf *keyboard-forwarder* (mezzano.supervisor:make-thread 'keyboard-forwarder-thread

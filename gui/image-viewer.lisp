@@ -36,8 +36,8 @@
   ;; Make a fake frame to get the frame size.
   (multiple-value-bind (left right top bottom)
       (mezzano.gui.widgets:frame-size (make-instance 'mezzano.gui.widgets:frame))
-    (values (+ left (max 32 (mezzano.gui:surface-width image)) right)
-            (+ top (max 32 (mezzano.gui:surface-height image)) bottom))))
+    (values (+ left (max (mezzano.gui.scale:scale-px 32) (mezzano.gui:surface-width image)) right)
+            (+ top (max (mezzano.gui.scale:scale-px 32) (mezzano.gui:surface-height image)) bottom))))
 
 (defun main (path)
   (with-simple-restart (abort "Close image viewer")
@@ -50,7 +50,7 @@
                      (mezzano.gui.image:load-image path))))
       (multiple-value-bind (width height)
           (compute-window-size image)
-        (mezzano.gui.compositor:with-window (window fifo width height)
+        (mezzano.gui.compositor:with-window (window fifo width height :kind :image-viewer)
           (let* ((framebuffer (mezzano.gui.compositor:window-buffer window))
                  (frame (make-instance 'mezzano.gui.widgets:frame
                                        :framebuffer framebuffer

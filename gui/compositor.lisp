@@ -31,11 +31,12 @@
    (%unresponsive :initarg :unresponsive :accessor window-unresponsive)
    (%kind :initarg :kind :reader kind)
    (%cursor :initarg :cursor :accessor cursor)
-   (%grabp :initarg :grabp :accessor grabp)
-   (%grab-x1 :initarg :grab-x1 :accessor grab-x1)
-   (%grab-y1 :initarg :grab-y1 :accessor grab-y1)
-   (%grab-x2 :initarg :grab-x2 :accessor grab-x2)
-   (%grab-y2 :initarg :grab-y2 :accessor grab-y2))
+   (%grabp :initarg :grabp :initform nil :accessor grabp)
+   (%grab-x1 :initarg :grab-x1 :initform 0 :accessor grab-x1)
+   (%grab-y1 :initarg :grab-y1 :initform 0 :accessor grab-y1)
+   (%grab-x2 :initarg :grab-x2 :initform 0 :accessor grab-x2)
+   (%grab-y2 :initarg :grab-y2 :initform 0 :accessor grab-y2)
+   (%minimizedp :initarg :minimizedp :initform nil :accessor window-minimized-p))
   (:default-initargs
     :name nil
     :layer nil
@@ -43,7 +44,8 @@
     :unresponsive nil
     :thread nil
     :cursor :default
-    :grabp nil))
+    :grabp nil
+    :minimizedp nil))
 
 (defmethod print-object ((instance window) stream)
   (let ((name (name instance)))
@@ -65,11 +67,38 @@
 (defmethod height ((window window))
   (mezzano.gui:surface-height (window-buffer window)))
 
+(defun overlay-window-p (window)
+  "True for always-on-top, click-through overlay windows (layer :overlay)."
+  (eql (layer window) :overlay))
+
+(defun window-shadow-p (window)
+  "True when WINDOW should cast a Material elevation shadow."
+  (and (plusp mezzano.gui.material:*elevation-shadow-radius*)
+       (not (eql (layer window) :bottom))
+       (not (eql (layer window) :overlay))
+       (not (eql (kind window) :screensaver))
+       (or (> (width window) 4) (> (height window) 4))))
+
+(defun window-opaque-p (window)
+  "True when WINDOW's entire rectangle is fully opaque and can use :SET blit."
+  (or (eql (layer window) :bottom)
+      (eql (kind window) :screensaver)))
+
+(defun window-shadow-radius ()
+  (max 1 (mezzano.gui.scale:scale-px mezzano.gui.material:*elevation-shadow-radius*)))
+
+(defun window-shadow-offset ()
+  (mezzano.gui.scale:scale-px mezzano.gui.material:*elevation-shadow-offset*))
+
 (defvar *window-list* '())
 (defvar *active-window* nil)
 
 (defvar *main-screen* nil)
 (defvar *screen-backbuffer* nil)
+
+(defvar *exclusive-mode-mailbox* nil)
+(defvar *exclusive-mode-owner* nil)
+(defvar *redisplay-pending* nil)
 
 (defvar *clip-rect-x* 0)
 (defvar *clip-rect-y* 0)
@@ -89,6 +118,67 @@
         *clip-rect-height* (mezzano.supervisor:framebuffer-height *main-screen*)
         *clip-rect-x* 0
         *clip-rect-y* 0))
+
+(defun exclusive-mode-active-p ()
+  (not (null *exclusive-mode-mailbox*)))
+
+(defclass exclusive-mode-event (event)
+  ((%acquirep :initarg :acquirep :reader exclusive-mode-event-acquirep)
+   (%mailbox :initarg :mailbox :reader exclusive-mode-event-mailbox)
+   (%owner :initarg :owner :reader exclusive-mode-event-owner)
+   (%reply :initarg :reply :reader exclusive-mode-event-reply)))
+
+(defmethod process-event ((event exclusive-mode-event))
+  ;; Ownership changes run on the compositor thread, between presentations.
+  (let ((owner (exclusive-mode-event-owner event)))
+    (mezzano.sync:mailbox-send
+     (cond ((exclusive-mode-event-acquirep event)
+            (cond (*exclusive-mode-mailbox* :busy)
+                  (t
+                   (setf *exclusive-mode-mailbox* (exclusive-mode-event-mailbox event)
+                         *exclusive-mode-owner* owner)
+                   :ok)))
+           ((eql owner *exclusive-mode-owner*)
+            (setf *exclusive-mode-mailbox* nil
+                  *exclusive-mode-owner* nil
+                  *redisplay-pending* :full)
+            (reset-idle-time)
+            :ok)
+           (t :not-owner))
+     (exclusive-mode-event-reply event))))
+
+(defun change-exclusive-mode (acquirep mailbox owner)
+  (when (eq (mezzano.supervisor:current-thread) *compositor*)
+    (error "Cannot change exclusive mode from the compositor thread."))
+  (let ((reply (mezzano.sync:make-mailbox :capacity 1)))
+    (submit-compositor-event (make-instance 'exclusive-mode-event
+                                            :acquirep acquirep :mailbox mailbox
+                                            :owner owner :reply reply))
+    (mezzano.sync:mailbox-receive reply)))
+
+(defun acquire-exclusive-mode (mailbox &key (owner (mezzano.supervisor:current-thread)))
+  "Pause compositor presentation and forward input to MAILBOX.
+Wait for the compositor to acknowledge ownership. Signal an error if another
+caller owns the display. OWNER must be non-NIL and is required for release."
+  (check-type mailbox mezzano.sync:mailbox)
+  (assert owner)
+  (unless (eq (change-exclusive-mode t mailbox owner) :ok)
+    (error "The display is already in exclusive mode."))
+  owner)
+
+(defun release-exclusive-mode (&key (owner (mezzano.supervisor:current-thread)))
+  "Resume compositor presentation if OWNER holds exclusive mode."
+  (eq (change-exclusive-mode nil nil owner) :ok))
+
+(defmacro with-exclusive-mode ((mailbox &key (owner '(list :exclusive-mode))) &body body)
+  "Run BODY with exclusive display ownership and input sent to MAILBOX.
+Release ownership and redraw the desktop when BODY exits."
+  (let ((owner-sym (gensym "OWNER")))
+    `(let ((,owner-sym ,owner))
+       (acquire-exclusive-mode ,mailbox :owner ,owner-sym)
+       (unwind-protect
+            (progn ,@body)
+         (release-exclusive-mode :owner ,owner-sym)))))
 
 (defun expand-clip-rectangle (x y w h)
   (when (or (zerop *clip-rect-width*)
@@ -110,8 +200,29 @@
             *clip-rect-x* *clip-rect-y* *clip-rect-width* *clip-rect-height*)))
 
 (defun expand-clip-rectangle-by-window (window)
-  (expand-clip-rectangle (window-x window) (window-y window)
-                         (width window) (height window)))
+  (let ((x (window-x window))
+        (y (window-y window))
+        (w (width window))
+        (h (height window)))
+    (when (window-shadow-p window)
+      (let ((r (window-shadow-radius))
+            (dy (window-shadow-offset)))
+        (setf x (- x r)
+              y (- y r)
+              w (+ w (* 2 r))
+              h (+ h (* 2 r) dy))))
+    ;; Keep the dirty region on-screen; shadows may extend past the edges.
+    (when *main-screen*
+      (let* ((sw (mezzano.supervisor:framebuffer-width *main-screen*))
+             (sh (mezzano.supervisor:framebuffer-height *main-screen*))
+             (x1 (min sw (+ x w)))
+             (y1 (min sh (+ y h))))
+        (setf x (max 0 x)
+              y (max 0 y)
+              w (- x1 x)
+              h (- y1 y))))
+    (when (and (plusp w) (plusp h))
+      (expand-clip-rectangle x y w h))))
 
 (defun screen-to-window-coordinates (window x y)
   "Convert the screen-relative X,Y coordinates to window-relative coordinates."
@@ -208,11 +319,15 @@
   ((%scancode :initarg :scancode :reader key-scancode)
    (%releasep :initarg :releasep :reader key-releasep)
    (%key :initarg :key :reader key-key)
-   (%modifier-state :initarg :modifier-state :reader key-modifier-state))
+   (%modifier-state :initarg :modifier-state :reader key-modifier-state)
+   (%boot-id :initarg :boot-id :reader key-boot-id))
   (:default-initargs :scancode nil
                      :releasep nil
                      :key nil
-                     :modifier-state '()))
+                     :modifier-state '()
+                     :boot-id nil))
+
+(defvar *compositor-boot-id* nil)
 
 (defvar *keyboard-modifier-state* '())
 (defparameter *keyboard-modifiers*
@@ -233,9 +348,53 @@
 (defvar *m-tab-active* nil)
 (defvar *m-tab-list* nil)
 
+(defun window-focusable-p (window)
+  "True when WINDOW may be activated and receive keyboard input."
+  (and (not (overlay-window-p window))
+       (not (member (kind window) '(:dock :dock-tooltip :clock-widget)))))
+
+(defun window-visible-p (window)
+  "True when WINDOW is not minimized."
+  (not (window-minimized-p window)))
+
+(defun window-activatable-fallback-p (window)
+  "True when WINDOW can receive automatic focus after another window closes or minimizes."
+  (and (window-visible-p window)
+       (window-focusable-p window)))
+
+(defun window-minimizable-p (window)
+  "True when WINDOW may be minimized."
+  (and (window-focusable-p window)
+       (not (eql (layer window) :bottom))
+       (not (eql (kind window) :screensaver))
+       (not (eql (kind window) :dock-menu))))
+
 (defun allow-m-tab (window)
-  (not (and (zerop (width window))
-            (zerop (height window)))))
+  (and (window-focusable-p window)
+       (not (eql (kind window) :screensaver))
+       (not (eql (layer window) :bottom))
+       (not (and (zerop (width window))
+                 (zerop (height window))))))
+
+(defun window-layer-rank (window)
+  (case (layer window)
+    (:bottom 0)
+    (:top 2)
+    (:overlay 3)
+    (t 1)))
+
+(defun insert-window-frontmost-in-layer (window)
+  "Move WINDOW to the front of its layer, keeping upper layers above it."
+  (setf *window-list* (remove window *window-list*))
+  (let* ((rank (window-layer-rank window))
+         (position (position-if (lambda (other)
+                                  (<= (window-layer-rank other) rank))
+                                *window-list*)))
+    (if position
+        (setf *window-list* (append (subseq *window-list* 0 position)
+                                    (list window)
+                                    (subseq *window-list* position)))
+        (setf *window-list* (append *window-list* (list window))))))
 
 (defgeneric convert-scancode-to-key (keymap scancode modifier-state))
 
@@ -305,6 +464,12 @@
     (process-event (make-instance 'window-close-event
                                   :window *active-window*))))
 
+(defun command-minimize-active-window ()
+  (when (and *active-window* (window-minimizable-p *active-window*))
+    (process-event (make-instance 'set-window-minimized-event
+                                  :window *active-window*
+                                  :state :minimize))))
+
 (defparameter *global-shortcuts*
   '((#\M-F12 command-next-keymap)
     (#\C-M-F12 command-prev-keymap)
@@ -314,7 +479,8 @@
     (#\C-M-Esc command-interrupt-active-window-cerror)
     (#\M-F1 damage-whole-screen)
     (#\M-F4 command-quit-active-window)
-    (#\C-M-F4 command-force-quit-active-window)))
+    (#\C-M-F4 command-force-quit-active-window)
+    (#\M-F9 command-minimize-active-window)))
 
 (defparameter *shift-meta-is-ctrl-meta* t
   "When running in a VM under Linux, ctrl + alt + a function key will switch VTs.
@@ -337,8 +503,12 @@ This treats alt + shift as an alternative to ctrl + alt.")
       key))
 
 (defmethod process-event ((event key-event))
+  (when (and (key-boot-id event)
+             (not (eql (key-boot-id event) (mezzano.supervisor:current-boot-id))))
+    (return-from process-event))
   (reset-idle-time)
-  (let* ((scancode (key-scancode event))
+  (let* ((exclusive-mailbox *exclusive-mode-mailbox*)
+         (scancode (key-scancode event))
          (modifier (assoc scancode *keyboard-modifiers*)))
     (cond ((and modifier (third modifier))
            ;; Locking modifier.
@@ -366,6 +536,15 @@ This treats alt + shift as an alternative to ctrl + alt.")
                (let* ((modified-key (apply-key-modifiers translated))
                       (shortcut (second (assoc modified-key *global-shortcuts*))))
                  (cond
+                   (exclusive-mailbox
+                    (mezzano.sync:mailbox-send
+                     (make-instance 'key-event
+                                    :scancode (key-scancode event)
+                                    :releasep (key-releasep event)
+                                    :key translated
+                                    :modifier-state (copy-list *keyboard-modifier-state*))
+                     exclusive-mailbox
+                     :wait-p nil))
                    (shortcut
                     (when (key-releasep event)
                       (mezzano.internals::log-and-ignore-errors
@@ -402,7 +581,8 @@ This treats alt + shift as an alternative to ctrl + alt.")
   (submit-compositor-event (make-instance 'key-event
                                           :scancode scancode
                                           :releasep releasep
-                                          :key key)))
+                                          :key key
+                                          :boot-id (mezzano.supervisor:current-boot-id))))
 
 ;;;; Mouse events
 
@@ -439,22 +619,125 @@ A passive drag sends no drag events to the window.")
 Mouse events are sent to both the current mouse window and the previous window
 so that windows can notice when they lose their mouse visibility.")
 
+(defclass active-window-update (event)
+  ((%activep :initarg :activep :reader active-window-update-activep)
+   (%x :initarg :x :reader active-window-update-x)
+   (%y :initarg :y :reader active-window-update-y)
+   (%width :initarg :width :reader active-window-update-width)
+   (%height :initarg :height :reader active-window-update-height)
+   (%kind :initarg :kind :reader active-window-update-kind)
+   (%grabp :initarg :grabp :reader active-window-update-grabp))
+  (:default-initargs :activep nil :x 0 :y 0 :width 0 :height 0 :kind nil :grabp nil))
+
+(defun make-active-window-update ()
+  (let ((win *active-window*))
+    (if win
+        (make-instance 'active-window-update
+                       :window win
+                       :activep t
+                       :x (window-x win)
+                       :y (window-y win)
+                       :width (width win)
+                       :height (height win)
+                       :kind (kind win)
+                       :grabp (and (grabp win) t))
+        (make-instance 'active-window-update))))
+
+(defun broadcast-active-window ()
+  (broadcast-notification :active-window (make-active-window-update)))
+
 (defun activate-window (window)
-  "Make WINDOW the active window."
-  (when (not (eql window *active-window*))
-    (when *active-window*
-      (send-event *active-window* (make-instance 'window-activation-event
-                                                 :window *active-window*
-                                                 :state nil)))
-    (setf *active-window* window)
-    (send-event window (make-instance 'window-activation-event
-                                      :window window
-                                      :state t))
-    (when (not (eql (layer window) :bottom))
-      (setf *window-list* (remove window *window-list*))
-      (push window *window-list*)
-      ;; Layering change, redraw the whole window.
-      (expand-clip-rectangle-by-window window))))
+  "Make WINDOW the active window, restoring it if minimized."
+  (when (and window (window-focusable-p window))
+    (let ((was-minimized (window-minimized-p window))
+          (was-active (eql window *active-window*)))
+      (when (or was-minimized (not was-active))
+        (when was-minimized
+          (setf (window-minimized-p window) nil))
+        (when (and *active-window* (not was-active))
+          (send-event *active-window* (make-instance 'window-activation-event
+                                                     :window *active-window*
+                                                     :state nil)))
+        (setf *active-window* window)
+        (unless was-active
+          (send-event window (make-instance 'window-activation-event
+                                            :window window
+                                            :state t)))
+        (when (not (eql (layer window) :bottom))
+          (insert-window-frontmost-in-layer window)
+          ;; Layering or visibility change, redraw the whole window.
+          (expand-clip-rectangle-by-window window))
+        (update-mouse-cursor)
+        (broadcast-window-list)
+        (broadcast-active-window)))))
+
+(defclass activate-window-event (event)
+  ())
+
+(defmethod process-event ((event activate-window-event))
+  (let ((window (window event)))
+    (when (member window *window-list*)
+      (activate-window window))))
+
+(defun raise-window (window)
+  "Submit a request to activate and raise WINDOW."
+  (submit-compositor-event (make-instance 'activate-window-event
+                                          :window window)))
+
+(defclass set-window-minimized-event (event)
+  ((%state :initarg :state :reader state)))
+
+(defmethod process-event ((event set-window-minimized-event))
+  (let ((win (window event)))
+    (when (and (member win *window-list*)
+               (window-minimizable-p win))
+      (let* ((currently-min (window-minimized-p win))
+             (target-min (ecase (state event)
+                           (:minimize t)
+                           (:unminimize nil)
+                           (:toggle (not currently-min)))))
+        (cond
+          ((and target-min (not currently-min))
+           ;; Erase footprint and shadow before marking minimized.
+           (expand-clip-rectangle-by-window win)
+           (setf (window-minimized-p win) t)
+           (when (eql *drag-window* win)
+             (setf *drag-window* nil
+                   *resize-origin* nil))
+           (when (eql *previous-mouse-window* win)
+             (setf *previous-mouse-window* nil))
+           (when (eql *active-window* win)
+             (send-event win (make-instance 'window-activation-event
+                                            :window win
+                                            :state nil))
+             (setf *active-window* (find-if #'window-activatable-fallback-p *window-list*))
+             (when *active-window*
+               (send-event *active-window* (make-instance 'window-activation-event
+                                                          :window *active-window*
+                                                          :state t)))
+             (broadcast-active-window))
+           (update-mouse-cursor)
+           (broadcast-window-list))
+          ((and (not target-min) currently-min)
+           (activate-window win)))))))
+
+(defun minimize-window (window)
+  "Hide WINDOW from the desktop while keeping it alive and listed in the dock."
+  (submit-compositor-event (make-instance 'set-window-minimized-event
+                                          :window window
+                                          :state :minimize)))
+
+(defun unminimize-window (window)
+  "Restore a minimized WINDOW and activate it."
+  (submit-compositor-event (make-instance 'set-window-minimized-event
+                                          :window window
+                                          :state :unminimize)))
+
+(defun toggle-minimize-window (window)
+  "Toggle minimized state of WINDOW."
+  (submit-compositor-event (make-instance 'set-window-minimized-event
+                                          :window window
+                                          :state :toggle)))
 
 (defun compute-resized-window-geometry ()
   (let* ((win *drag-window*)
@@ -496,6 +779,25 @@ so that windows can notice when they lose their mouse visibility.")
 
 (defmethod process-event ((event mouse-event))
   (reset-idle-time)
+  (when (exclusive-mode-active-p)
+    ;; Keep global pointer state moving so absolute/relative input stays sensible,
+    ;; but skip all window-manager routing while exclusive mode owns the screen.
+    (let* ((buttons (or (mouse-button-state event) *mouse-buttons*))
+           (old-x *mouse-x*)
+           (old-y *mouse-y*)
+           (x-motion (or (and (mouse-x-position event)
+                              (- (mouse-x-position event) old-x))
+                         (mouse-x-motion event)))
+           (y-motion (or (and (mouse-y-position event)
+                              (- (mouse-y-position event) old-y))
+                         (mouse-y-motion event))))
+      (multiple-value-bind (width height)
+          (screen-dimensions)
+        (setf *mouse-x* (clamp (+ old-x x-motion) 0 width)
+              *mouse-y* (clamp (+ old-y y-motion) 0 height)
+              *mouse-buttons* buttons))
+      (mezzano.sync:mailbox-send event *exclusive-mode-mailbox* :wait-p nil)
+      (return-from process-event nil)))
   ;; Update positions and buttons
   (let* ((buttons (or (mouse-button-state event)
                       *mouse-buttons*))
@@ -510,74 +812,88 @@ so that windows can notice when they lose their mouse visibility.")
                             (- (mouse-y-position event) old-y))
                        (mouse-y-motion event)))
          (new-y (+ *mouse-y* y-motion)))
-    (when (and *active-window*
-               (grabp *active-window*))
-      (multiple-value-bind (x1 y1)
-          (window-to-screen-coordinates *active-window* (grab-x1 *active-window*) (grab-y1 *active-window*))
-        (multiple-value-bind (x2 y2)
-            (window-to-screen-coordinates *active-window* (grab-x2 *active-window*) (grab-y2 *active-window*))
-          (setf new-x (clamp new-x x1 x2)
-                new-y (clamp new-y y1 y2)))))
-    (multiple-value-bind (width height)
-        (screen-dimensions)
-      (setf *mouse-x* (clamp new-x 0 width)
-            *mouse-y* (clamp new-y 0 height)))
-    (setf *mouse-buttons* buttons)
-    ;; Dispatch events and stuff...
-    ;; Raise windows when clicked on, deal with drag, etc.
-    (let ((win (window-at-point *mouse-x* *mouse-y*)))
-      (when win
-        (when (and (logbitp 0 buttons)
-                   (logbitp 0 changes)
-                   (member :meta *keyboard-modifier-state*)
-                   (not (eql (layer win) :bottom)))
-          ;; Meta + left down, start a passive drag.
-          (setf *drag-x-origin* *mouse-x*
-                *drag-y-origin* *mouse-y*
-                *drag-window* win
-                (values *drag-x* *drag-y*) (screen-to-window-coordinates win *mouse-x* *mouse-y*)
-                *passive-drag* t
-                *resize-origin* nil)
-          (activate-window win))
-        (when (and (logbitp 0 buttons)
-                   (logbitp 0 changes)
-                   (not (eql win *active-window*)))
-          ;; On left click press, select window.
-          (activate-window win))
-        (when (and (not (logbitp 0 buttons))
-                   (logbitp 0 changes)
-                   (not (eql win *active-window*))
-                   (not *drag-window*))
-          ;; On left click release, select window, unless dragging.
-          (activate-window win))
-        (when (and win
-                   (or (not (zerop x-motion))
-                       (not (zerop y-motion))
-                       (not (zerop changes))))
-          (multiple-value-bind (win-x win-y)
-              (screen-to-window-coordinates win *mouse-x* *mouse-y*)
-            (send-event win (make-instance 'mouse-event
-                                           :window win
-                                           :button-state *mouse-buttons*
-                                           :button-change changes
-                                           :x-position win-x
-                                           :y-position win-y
-                                           :x-motion x-motion
-                                           :y-motion y-motion)))
-          (when (not (eql win *previous-mouse-window*))
-            (when *previous-mouse-window*
-              (multiple-value-bind (win-x win-y)
-                  (screen-to-window-coordinates *previous-mouse-window* *mouse-x* *mouse-y*)
-                (send-event *previous-mouse-window*
-                            (make-instance 'mouse-event
-                                           :window *previous-mouse-window*
-                                           :button-state *mouse-buttons*
-                                           :button-change changes
-                                           :x-position win-x
-                                           :y-position win-y
-                                           :x-motion x-motion
-                                           :y-motion y-motion))))
-            (setf *previous-mouse-window* win)))))
+    (let ((grab-active-p (and *active-window*
+                              (window-visible-p *active-window*)
+                              (grabp *active-window*)
+                              (not *drag-window*))))
+      (when grab-active-p
+        (multiple-value-bind (x1 y1)
+            (window-to-screen-coordinates *active-window* (grab-x1 *active-window*) (grab-y1 *active-window*))
+          (multiple-value-bind (x2 y2)
+              (window-to-screen-coordinates *active-window* (grab-x2 *active-window*) (grab-y2 *active-window*))
+            (let ((max-x (max x1 (1- x2)))
+                  (max-y (max y1 (1- y2))))
+              ;; When the cursor is hidden & grabbed (FPS mouselock), keep the pointer
+              ;; centered inside the grab box while passing unbounded relative deltas.
+              (if (eql (cursor *active-window*) :none)
+                  (setf new-x (truncate (+ x1 max-x) 2)
+                        new-y (truncate (+ y1 max-y) 2))
+                  (setf new-x (clamp new-x x1 max-x)
+                        new-y (clamp new-y y1 max-y)))))))
+      (multiple-value-bind (width height)
+          (screen-dimensions)
+        (setf *mouse-x* (clamp new-x 0 (max 0 (1- width)))
+              *mouse-y* (clamp new-y 0 (max 0 (1- height)))))
+      (setf *mouse-buttons* buttons)
+      ;; Dispatch events and stuff...
+      ;; Raise windows when clicked on, deal with drag, etc.
+      (let ((win (if grab-active-p
+                     *active-window*
+                     (window-at-point *mouse-x* *mouse-y*))))
+        (when win
+          (when (and (logbitp 0 buttons)
+                     (logbitp 0 changes)
+                     (member :meta *keyboard-modifier-state*)
+                     (not (eql (layer win) :bottom))
+                     (window-focusable-p win))
+            ;; Meta + left down, start a passive drag.
+            (setf *drag-x-origin* *mouse-x*
+                  *drag-y-origin* *mouse-y*
+                  *drag-window* win
+                  (values *drag-x* *drag-y*) (screen-to-window-coordinates win *mouse-x* *mouse-y*)
+                  *passive-drag* t
+                  *resize-origin* nil)
+            (activate-window win))
+          (unless grab-active-p
+            (when (and (logbitp 0 buttons)
+                       (logbitp 0 changes)
+                       (not (eql win *active-window*)))
+              ;; On left click press, select window.
+              (activate-window win))
+            (when (and (not (logbitp 0 buttons))
+                       (logbitp 0 changes)
+                       (not (eql win *active-window*))
+                       (not *drag-window*))
+              ;; On left click release, select window, unless dragging.
+              (activate-window win)))
+          (when (and win
+                     (or (not (zerop x-motion))
+                         (not (zerop y-motion))
+                         (not (zerop changes))))
+            (multiple-value-bind (win-x win-y)
+                (screen-to-window-coordinates win *mouse-x* *mouse-y*)
+              (send-event win (make-instance 'mouse-event
+                                             :window win
+                                             :button-state *mouse-buttons*
+                                             :button-change changes
+                                             :x-position win-x
+                                             :y-position win-y
+                                             :x-motion x-motion
+                                             :y-motion y-motion)))
+            (when (not (eql win *previous-mouse-window*))
+              (when (and *previous-mouse-window* (not grab-active-p))
+                (multiple-value-bind (win-x win-y)
+                    (screen-to-window-coordinates *previous-mouse-window* *mouse-x* *mouse-y*)
+                  (send-event *previous-mouse-window*
+                              (make-instance 'mouse-event
+                                             :window *previous-mouse-window*
+                                             :button-state *mouse-buttons*
+                                             :button-change changes
+                                             :x-position win-x
+                                             :y-position win-y
+                                             :x-motion x-motion
+                                             :y-motion y-motion))))
+              (setf *previous-mouse-window* win))))))
     (when (or (not (zerop x-motion))
               (not (zerop y-motion)))
       (when *drag-window*
@@ -595,13 +911,16 @@ so that windows can notice when they lose their mouse visibility.")
                ;; Use clipped mouse coordinates instead of relative motion.
                (setf (window-x *drag-window*) (- *mouse-x* *drag-x*))
                (setf (window-y *drag-window*) (- *mouse-y* *drag-y*))
-               (expand-clip-rectangle-by-window *drag-window*))))
+               (expand-clip-rectangle-by-window *drag-window*)))
+        (when (and (eql *drag-window* *active-window*)
+                   (has-notification-subscribers-p :active-window))
+          (broadcast-active-window)))
       ;; Mouse position changed, redraw the screen.
       ;; Make sure to damage the old cursor before changing the cursor style,
       ;; otherwise it'll use the shape of the new cursor and potentially miss bits.
       (damage-mouse-region old-x old-y)
       (update-mouse-cursor)
-      (damage-mouse-region new-x new-y))
+      (damage-mouse-region *mouse-x* *mouse-y*))
     (when (and (not (logbitp 0 buttons))
                (logbitp 0 changes)
                *drag-window*)
@@ -652,17 +971,39 @@ so that windows can notice when they lose their mouse visibility.")
 (defvar *prev-resize-rect-w* nil)
 (defvar *prev-resize-rect-h* nil)
 
+(defvar *mouse-cursor-presentation-cache* (make-hash-table :test 'eq))
+
+(defun mouse-cursor-presentation (cursor)
+  "Return the scaled cursor surface and hotspot for CURSOR."
+  (let ((scale mezzano.gui.scale:*display-scale*))
+    (if (= scale 1)
+        (values (mouse-cursor-surface cursor)
+                (mouse-cursor-hot-x cursor)
+                (mouse-cursor-hot-y cursor))
+        (let ((cached (gethash cursor *mouse-cursor-presentation-cache*)))
+          (if (and cached (eql (first cached) scale))
+              (values (second cached) (third cached) (fourth cached))
+              (let ((surface (mezzano.gui.scale:scale-surface (mouse-cursor-surface cursor) scale))
+                    (hot-x (mezzano.gui.scale:scale-px (mouse-cursor-hot-x cursor)))
+                    (hot-y (mezzano.gui.scale:scale-px (mouse-cursor-hot-y cursor))))
+                (setf (gethash cursor *mouse-cursor-presentation-cache*)
+                      (list scale surface hot-x hot-y))
+                (values surface hot-x hot-y)))))))
+
 (defun damage-mouse-region (x y)
-  (let* ((cursor-surface (mouse-cursor-surface *mouse-pointer*))
-         (hot-x (mouse-cursor-hot-x *mouse-pointer*))
-         (hot-y (mouse-cursor-hot-y *mouse-pointer*))
-         (cursor-width (mezzano.gui:surface-width cursor-surface))
-         (cursor-height (mezzano.gui:surface-height cursor-surface)))
-    (expand-clip-rectangle (- x hot-x) (- y hot-y) cursor-width cursor-height)))
+  (multiple-value-bind (cursor-surface hot-x hot-y)
+      (mouse-cursor-presentation *mouse-pointer*)
+    (let* ((cursor-width (mezzano.gui:surface-width cursor-surface))
+           (cursor-height (mezzano.gui:surface-height cursor-surface)))
+      (expand-clip-rectangle (- x hot-x) (- y hot-y) cursor-width cursor-height))))
 
 (defun update-mouse-cursor ()
-  ;; Get cursor style under mouse.
-  (let* ((mwin (window-at-point *mouse-x* *mouse-y*))
+  ;; Get cursor style under mouse (or active grabbed window).
+  (let* ((mwin (if (and *active-window*
+                        (window-visible-p *active-window*)
+                        (grabp *active-window*))
+                   *active-window*
+                   (window-at-point *mouse-x* *mouse-y*)))
          (style (if mwin
                     (or (cursor mwin) :default)
                     :default)))
@@ -718,8 +1059,8 @@ so that windows can notice when they lose their mouse visibility.")
     (case (layer win)
       (:bottom
        (setf *window-list* (append *window-list* (list win))))
-      (:top
-       (push win *window-list*))
+      ((:top :overlay)
+       (insert-window-frontmost-in-layer win))
       (t
        (setf (slot-value win '%layer) nil)
        (cond ((and (eql (initial-z-order event) :below-current)
@@ -728,7 +1069,7 @@ so that windows can notice when they lose their mouse visibility.")
               (setf *window-list* (list* (first *window-list*)
                                          win
                                          (rest *window-list*))))
-             (t (push win *window-list*)))
+             (t (insert-window-frontmost-in-layer win)))
        (setf (window-x win) (- (truncate (mezzano.supervisor:framebuffer-width *main-screen*) 2)
                                (truncate (width win) 2))
              (window-y win) (- (truncate (mezzano.supervisor:framebuffer-height *main-screen*) 2)
@@ -736,13 +1077,15 @@ so that windows can notice when they lose their mouse visibility.")
     ;; Send the event back to the window to indicate that the window has
     ;; been created.
     (send-event win event)
-    (when (and *active-window*
+    (when (and (window-focusable-p win)
+               *active-window*
                (eql (initial-z-order event) :top))
       (send-event *active-window* (make-instance 'window-activation-event
                                                  :window *active-window*
                                                  :state nil)))
-    (when (or (not *active-window*)
-              (eql (initial-z-order event) :top))
+    (when (and (window-focusable-p win)
+               (or (not *active-window*)
+                   (eql (initial-z-order event) :top)))
       (setf *active-window* win)
       (send-event win (make-instance 'window-activation-event
                                      :window win
@@ -750,7 +1093,10 @@ so that windows can notice when they lose their mouse visibility.")
     (when (and *m-tab-active*
                (allow-m-tab win))
       (push win *m-tab-list*))
-    (expand-clip-rectangle-by-window win)))
+    (expand-clip-rectangle-by-window win)
+    (broadcast-window-list)
+    (when (window-focusable-p win)
+      (broadcast-active-window))))
 
 (defmacro with-window ((window mailbox width height &rest options) &body body)
   `(let (,window)
@@ -785,23 +1131,31 @@ so that windows can notice when they lose their mouse visibility.")
       (format t "Closing window ~S. Goodbye!~%" win))
     (setf *window-list* (remove win *window-list*))
     (when (eql *drag-window* win)
-      (setf *drag-window* nil))
+      (setf *drag-window* nil
+            *resize-origin* nil))
+    (when (eql *previous-mouse-window* win)
+      (setf *previous-mouse-window* nil))
     (when (eql *active-window* win)
-      (setf *active-window* (first *window-list*))
+      (setf *active-window* (find-if #'window-activatable-fallback-p *window-list*))
       (when *active-window*
         (send-event *active-window* (make-instance 'window-activation-event
                                                    :window *active-window*
-                                                   :state t))))
+                                                   :state t)))
+      (broadcast-active-window))
+    (when (assoc win *window-struts*)
+      (setf *window-struts* (remove win *window-struts* :key #'car))
+      (broadcast-work-area))
     (expand-clip-rectangle-by-window win)
-    (setf *m-tab-list* (remove win *window-list*))
+    (setf *m-tab-list* (remove win *m-tab-list*))
     (send-event win event)
+    (broadcast-window-list)
     (let ((new-mwin (window-at-point *mouse-x* *mouse-y*)))
-      (when (not (eql old-mwin new-mwin))
+      (when (and new-mwin (not (eql old-mwin new-mwin)))
         ;; Mouse is now directly over a different window.
         (multiple-value-bind (win-x win-y)
             (screen-to-window-coordinates new-mwin *mouse-x* *mouse-y*)
           (send-event new-mwin (make-instance 'mouse-event
-                                              :window win
+                                              :window new-mwin
                                               :button-state *mouse-buttons*
                                               :button-change 0
                                               :x-position win-x
@@ -828,12 +1182,13 @@ so that windows can notice when they lose their mouse visibility.")
 
 (defmethod process-event ((event damage-event))
   (let ((window (window event)))
-    (multiple-value-bind (win-x win-y)
-        (window-to-screen-coordinates window (x event) (y event))
-      (multiple-value-bind (clip-x clip-y clip-w clip-h)
-          (clip-rectangle win-x win-y (width event) (height event)
-                          (window-x window) (window-y window) (width window) (height window))
-        (expand-clip-rectangle clip-x clip-y clip-w clip-h)))))
+    (unless (window-minimized-p window)
+      (multiple-value-bind (win-x win-y)
+          (window-to-screen-coordinates window (x event) (y event))
+        (multiple-value-bind (clip-x clip-y clip-w clip-h)
+            (clip-rectangle win-x win-y (width event) (height event)
+                            (window-x window) (window-y window) (width window) (height window))
+          (expand-clip-rectangle clip-x clip-y clip-w clip-h))))))
 
 (defun damage-window (window x y width height)
   "Send a window damage event to the compositor."
@@ -853,6 +1208,7 @@ so that windows can notice when they lose their mouse visibility.")
   (let ((window (window event))
         (mode (mode event)))
     (when (and (eql window *active-window*)
+               (not (overlay-window-p window))
                (not *drag-window*)
                (member mode '(:move
                               :top-left
@@ -958,6 +1314,8 @@ so that windows can notice when they lose their mouse visibility.")
             (grab-y1 window) (min (grab-y1 window) (height window))
             (grab-x2 window) (min (grab-x2 window) (width window))
             (grab-y2 window) (min (grab-y2 window) (height window))))
+    (when (eql window *active-window*)
+      (broadcast-active-window))
     ;; Mouse cursor may or may not be over a different window now.
     (update-mouse-cursor)))
 
@@ -980,7 +1338,9 @@ so that windows can notice when they lose their mouse visibility.")
     (expand-clip-rectangle-by-window window)
     (setf (window-x window) (new-x event)
           (window-y window) (new-y event))
-    (expand-clip-rectangle-by-window window)))
+    (expand-clip-rectangle-by-window window)
+    (when (eql window *active-window*)
+      (broadcast-active-window))))
 
 (defun move-window (window new-x new-y)
   (submit-compositor-event (make-instance 'move-event
@@ -1034,7 +1394,26 @@ so that windows can notice when they lose their mouse visibility.")
           (grab-x1 win) (clamp x1 0 (width win))
           (grab-y1 win) (clamp y1 0 (height win))
           (grab-x2 win) (clamp x2 0 (width win))
-          (grab-y2 win) (clamp y2 0 (height win)))))
+          (grab-y2 win) (clamp y2 0 (height win)))
+    (when (and (eql win *active-window*) (window-visible-p win))
+      (when (grabp win)
+        (let ((old-x *mouse-x*)
+              (old-y *mouse-y*))
+          (multiple-value-bind (sx1 sy1)
+              (window-to-screen-coordinates win (grab-x1 win) (grab-y1 win))
+            (multiple-value-bind (sx2 sy2)
+                (window-to-screen-coordinates win (grab-x2 win) (grab-y2 win))
+              (multiple-value-bind (sw sh) (screen-dimensions)
+                (let* ((max-x (max sx1 (1- sx2)))
+                       (max-y (max sy1 (1- sy2)))
+                       (cx (clamp (truncate (+ sx1 max-x) 2) 0 (max 0 (1- sw))))
+                       (cy (clamp (truncate (+ sy1 max-y) 2) 0 (max 0 (1- sh)))))
+                  (damage-mouse-region old-x old-y)
+                  (setf *mouse-x* cx
+                        *mouse-y* cy)
+                  (damage-mouse-region cx cy)))))))
+      (update-mouse-cursor)
+      (broadcast-active-window))))
 
 (defun grab-cursor (window grabp &optional x y w h)
   "Grab or release the cursor.
@@ -1048,14 +1427,47 @@ Only works when the window is active."
                                           :width w
                                           :height h)))
 
+(defclass warp-cursor-event (event)
+  ((%x :initarg :x :reader x)
+   (%y :initarg :y :reader y)))
+
+(defmethod process-event ((event warp-cursor-event))
+  (let ((win (window event)))
+    (when (and (eql win *active-window*) (window-visible-p win))
+      (let ((old-x *mouse-x*)
+            (old-y *mouse-y*))
+        (multiple-value-bind (sx sy)
+            (window-to-screen-coordinates win (x event) (y event))
+          (when (grabp win)
+            (multiple-value-bind (gx1 gy1)
+                (window-to-screen-coordinates win (grab-x1 win) (grab-y1 win))
+              (multiple-value-bind (gx2 gy2)
+                  (window-to-screen-coordinates win (grab-x2 win) (grab-y2 win))
+                (setf sx (clamp sx gx1 (max gx1 (1- gx2)))
+                      sy (clamp sy gy1 (max gy1 (1- gy2)))))))
+          (multiple-value-bind (sw sh) (screen-dimensions)
+            (setf sx (clamp sx 0 (max 0 (1- sw)))
+                  sy (clamp sy 0 (max 0 (1- sh)))))
+          (unless (and (= sx old-x) (= sy old-y))
+            (damage-mouse-region old-x old-y)
+            (setf *mouse-x* sx
+                  *mouse-y* sy)
+            (update-mouse-cursor)
+            (damage-mouse-region sx sy)))))))
+
+(defun warp-cursor (window x y)
+  "Warp the pointer to window-relative coordinates (X, Y) when WINDOW is active."
+  (submit-compositor-event (make-instance 'warp-cursor-event
+                                          :window window
+                                          :x x
+                                          :y y)))
+
 ;;;; Quit event, sent by the compositor when the user wants to close the window.
 
 (defclass quit-event (event)
   ())
 
 ;;;; Internal redisplay timer event.
-
-(defvar *redisplay-pending* nil)
 
 (defclass redisplay-event (event)
   ((%fullp :initarg :full :reader redisplay-event-fullp))
@@ -1084,7 +1496,16 @@ Only works when the window is active."
     (:screen-geometry
      (send-event (window event) (make-instance 'screen-geometry-update
                                               :width (mezzano.supervisor:framebuffer-width *main-screen*)
-                                              :height (mezzano.supervisor:framebuffer-height *main-screen*))))))
+                                              :height (mezzano.supervisor:framebuffer-height *main-screen*))))
+    (:work-area
+     (multiple-value-bind (x y width height) (work-area)
+       (send-event (window event) (make-instance 'work-area-update
+                                                 :x x :y y :width width :height height))))
+    (:window-list
+     (send-event (window event) (make-instance 'window-list-update
+                                               :windows (build-window-list))))
+    (:active-window
+     (send-event (window event) (make-active-window-update)))))
 
 (defclass unsubscribe-event (event)
   ((%category :initarg :category :reader category)))
@@ -1098,11 +1519,96 @@ Only works when the window is active."
   (setf (slot-value (window event) '%subscribed-notifications)
         (remove (category event) (subscribed-notifications (window event)))))
 
+(defun has-notification-subscribers-p (category)
+  (dolist (win *window-list* nil)
+    (when (member category (subscribed-notifications win))
+      (return t))))
+
 (defun broadcast-notification (category payload)
   (dolist (win *window-list*)
     (when (member category (subscribed-notifications win))
       ;; Maybe copy the payload?
       (send-event win payload))))
+
+;;;; Window struts, work area and window list notifications.
+
+(defclass work-area-update (event)
+  ((%x :initarg :x :reader x)
+   (%y :initarg :y :reader y)
+   (%width :initarg :width :reader width)
+   (%height :initarg :height :reader height)))
+
+(defclass set-strut-event (event)
+  ((%left :initarg :left :initform 0 :reader strut-left)
+   (%top :initarg :top :initform 0 :reader strut-top)
+   (%right :initarg :right :initform 0 :reader strut-right)
+   (%bottom :initarg :bottom :initform 0 :reader strut-bottom)))
+
+(defvar *window-struts* '()
+  "Alist of (window . (:left N :top N :right N :bottom N)).")
+
+(defun window-strut (window)
+  "Return the strut plist reserved by WINDOW, or NIL."
+  (cdr (assoc window *window-struts*)))
+
+(defun set-window-strut (window &key (left 0) (top 0) (right 0) (bottom 0))
+  "Reserve screen space on each edge for WINDOW. Zero clears the strut."
+  (submit-compositor-event (make-instance 'set-strut-event
+                                          :window window
+                                          :left left :top top :right right :bottom bottom)))
+
+(defmethod process-event ((event set-strut-event))
+  (let ((window (window event)))
+    (setf *window-struts* (remove window *window-struts* :key #'car))
+    (when (or (plusp (strut-left event)) (plusp (strut-top event))
+              (plusp (strut-right event)) (plusp (strut-bottom event)))
+      (push (cons window (list :left (strut-left event)
+                               :top (strut-top event)
+                               :right (strut-right event)
+                               :bottom (strut-bottom event)))
+            *window-struts*))
+    (broadcast-work-area)))
+
+(defun work-area ()
+  "Return the screen work area as X, Y, WIDTH, HEIGHT, excluding window struts."
+  (if (not *main-screen*)
+      (values 0 0 0 0)
+      (multiple-value-bind (screen-width screen-height) (screen-dimensions)
+        (let ((left 0) (top 0) (right screen-width) (bottom screen-height))
+          (dolist (entry *window-struts*)
+            (when (member (car entry) *window-list*)
+              (let ((struts (cdr entry)))
+                (setf left (max left (or (getf struts :left) 0))
+                      top (max top (or (getf struts :top) 0))
+                      right (min right (- screen-width (or (getf struts :right) 0)))
+                      bottom (min bottom (- screen-height (or (getf struts :bottom) 0)))))))
+          (values left top (max 1 (- right left)) (max 1 (- bottom top)))))))
+
+(defun broadcast-work-area ()
+  (multiple-value-bind (x y width height) (work-area)
+    (when (and width (plusp width))
+      (broadcast-notification :work-area
+                              (make-instance 'work-area-update
+                                             :x x :y y :width width :height height)))))
+
+(defstruct (window-info (:constructor make-window-info (window kind activep &optional minimizedp)))
+  window kind activep minimizedp)
+
+(defun build-window-list ()
+  (mapcar (lambda (window)
+            (make-window-info window
+                              (kind window)
+                              (eql window *active-window*)
+                              (window-minimized-p window)))
+          *window-list*))
+
+(defclass window-list-update (event)
+  ((%windows :initarg :windows :reader listed-windows)))
+
+(defun broadcast-window-list ()
+  (broadcast-notification :window-list
+                          (make-instance 'window-list-update
+                                         :windows (build-window-list))))
 
 ;;;; Screen geometry change notification.
 
@@ -1144,7 +1650,9 @@ Only works when the window is active."
 
 (defun window-at-point (x y)
   (dolist (win *window-list*)
-    (when (and (>= x (window-x win))
+    (when (and (not (overlay-window-p win))
+               (not (window-minimized-p win))
+               (>= x (window-x win))
                (< x (+ (window-x win) (width win)))
                (>= y (window-y win))
                (< y (+ (window-y win) (height win))))
@@ -1168,7 +1676,7 @@ Only works when the window is active."
     (setf h (- (+ clip-y clip-h) y)))
   (values x y (max w 0) (max h 0)))
 
-(defun blit-with-clip (width height buffer x y)
+(defun blit-with-clip (width height buffer x y &optional (mode :blend))
   "Blit BUFFER to the screen backbuffer, obeying the global clip region."
   (multiple-value-bind (c-x c-y c-width c-height)
       (clip-rectangle x y width height
@@ -1178,7 +1686,7 @@ Only works when the window is active."
                (not (zerop c-height)))
       #+(or)(format t "Blitting with clip. ~D,~D ~D,~D ~D,~D~%"
               c-width c-height (- c-x x) (- c-y y) x y)
-      (bitblt :blend
+      (bitblt mode
               c-width c-height
               buffer (- c-x x) (- c-y y)
               *screen-backbuffer* c-x c-y))))
@@ -1197,6 +1705,40 @@ Only works when the window is active."
               c-width c-height
               colour
               *screen-backbuffer* c-x c-y))))
+
+(defparameter *unresponsive-tint-colour* (mezzano.gui:make-colour 0 0 0 0.5))
+
+(defun draw-window-shadow (window)
+  "Draw a soft elevation shadow halo behind WINDOW on the backbuffer."
+  (let* ((radius (window-shadow-radius))
+         (offset (window-shadow-offset))
+         (x (window-x window))
+         (y (+ (window-y window) offset))
+         (w (width window))
+         (h (height window)))
+    ;; Early reject if the entire shadow bounding box is outside *clip-rect*.
+    (multiple-value-bind (cx cy cw ch)
+        (clip-rectangle (- x radius) (- y radius)
+                        (+ w (* 2 radius)) (+ h (* 2 radius))
+                        *clip-rect-x* *clip-rect-y*
+                        *clip-rect-width* *clip-rect-height*)
+      (declare (ignore cx cy))
+      (when (or (zerop cw) (zerop ch))
+        (return-from draw-window-shadow)))
+    (let ((rings (mezzano.gui.material:elevation-shadow-rings radius)))
+      (dotimes (i radius)
+        (let* ((colour (aref rings i)))
+          (when (plusp (ldb (byte 8 24) colour))
+            (let* ((dist (1+ i))
+                   (ex (- x dist))
+                   (ey (- y dist))
+                   (ew (+ w (* 2 dist)))
+                   (eh (+ h (* 2 dist))))
+              (fill-with-clip ew 1 colour ex ey)
+              (fill-with-clip ew 1 colour ex (+ ey eh -1))
+              (when (> eh 2)
+                (fill-with-clip 1 (- eh 2) colour ex (+ ey 1))
+                (fill-with-clip 1 (- eh 2) colour (+ ex ew -1) (+ ey 1))))))))))
 
 (defvar *postprocess-matrix* nil)
 (defvar *prev-postprocess-matrix* nil)
@@ -1256,29 +1798,37 @@ Only works when the window is active."
   (when (or (zerop *clip-rect-width*)
             (zerop *clip-rect-height*))
     (return-from recompose-windows))
-  (broadcast-notification :screen-updates
-                          (make-instance 'screen-update
-                                         :x *clip-rect-x*
-                                         :y *clip-rect-y*
-                                         :width *clip-rect-width*
-                                         :height *clip-rect-height*))
-  ;; Draw windows back-to-front.
-  (dolist (window (reverse *window-list*))
-    (blit-with-clip (width window) (height window)
-                    (window-buffer window)
-                    (window-x window) (window-y window))
-    (when (window-unresponsive window)
-      (fill-with-clip (width window) (height window)
-                      (mezzano.gui:make-colour 0 0 0 0.5)
-                      (window-x window) (window-y window))))
+  (when (has-notification-subscribers-p :screen-updates)
+    (broadcast-notification :screen-updates
+                            (make-instance 'screen-update
+                                           :x *clip-rect-x*
+                                           :y *clip-rect-y*
+                                           :width *clip-rect-width*
+                                           :height *clip-rect-height*)))
+  ;; Draw visible windows back-to-front without consing a reversed list.
+  (labels ((draw-back-to-front (wins)
+             (when wins
+               (draw-back-to-front (cdr wins))
+               (let ((window (car wins)))
+                 (unless (window-minimized-p window)
+                   (when (window-shadow-p window)
+                     (draw-window-shadow window))
+                   (blit-with-clip (width window) (height window)
+                                   (window-buffer window)
+                                   (window-x window) (window-y window)
+                                   (if (window-opaque-p window) :set :blend))
+                   (when (window-unresponsive window)
+                     (fill-with-clip (width window) (height window)
+                                     *unresponsive-tint-colour*
+                                     (window-x window) (window-y window))))))))
+    (draw-back-to-front *window-list*))
   ;; Resize rect.
   (when (and (not *enable-live-resize*)
              (resize-in-progress-p))
     (draw-resize-rect))
   ;; Then the mouse pointer on top.
-  (let ((mouse-surface (mouse-cursor-surface *mouse-pointer*))
-        (hot-x (mouse-cursor-hot-x *mouse-pointer*))
-        (hot-y (mouse-cursor-hot-y *mouse-pointer*)))
+  (multiple-value-bind (mouse-surface hot-x hot-y)
+      (mouse-cursor-presentation *mouse-pointer*)
     (blit-with-clip (surface-width mouse-surface) (surface-height mouse-surface)
                     mouse-surface
                     (- *mouse-x* hot-x) (- *mouse-y* hot-y)))
@@ -1308,7 +1858,32 @@ Only works when the window is active."
       ;; Changing the postprocess matrix implies redrawing the screen.
       (not (eql *prev-postprocess-matrix* *postprocess-matrix*))))
 
+(defun reset-input-state ()
+  (setf *keyboard-modifier-state* '()
+        *m-tab-active* nil
+        *m-tab-list* '()))
+
+(defvar *compositor-wait-timer* nil)
+
+(defun ensure-compositor-wait-timer ()
+  (or *compositor-wait-timer*
+      (setf *compositor-wait-timer*
+            (mezzano.supervisor:make-timer :name 'compositor-wait))))
+
+(defun compositor-wait-until (deadline)
+  (let ((timer (ensure-compositor-wait-timer)))
+    (mezzano.supervisor:timer-arm-absolute deadline timer)
+    (unwind-protect
+         (mezzano.sync:wait-for-objects timer
+                                        *event-queue*
+                                        (mezzano.supervisor:framebuffer-boot-id *main-screen*))
+      (mezzano.supervisor:timer-disarm-absolute timer))))
+
 (defun compositor-thread-body ()
+  (let ((current-boot-id (mezzano.supervisor:current-boot-id)))
+    (when (not (eql *compositor-boot-id* current-boot-id))
+      (setf *compositor-boot-id* current-boot-id)
+      (reset-input-state)))
   (when (not (eql *main-screen* (mezzano.supervisor:current-framebuffer)))
     ;; Framebuffer changed. Rebuild the screen.
     (reset-idle-time)
@@ -1320,7 +1895,8 @@ Only works when the window is active."
     (broadcast-notification :screen-geometry
                             (make-instance 'screen-geometry-update
                                            :width (mezzano.supervisor:framebuffer-width *main-screen*)
-                                           :height (mezzano.supervisor:framebuffer-height *main-screen*))))
+                                           :height (mezzano.supervisor:framebuffer-height *main-screen*)))
+    (broadcast-work-area))
   ;; Process all pending events, then update the screen if required.
   ;; This folds multiple redisplay events into a single screen update,
   ;; preventing other events from being held up by slow redisplays.
@@ -1331,7 +1907,8 @@ Only works when the window is active."
          (return))
        (mezzano.internals::log-and-ignore-errors
          (process-event event))))
-  (when (and *screensaver-spawn-function*
+  (when (and (not (exclusive-mode-active-p))
+             *screensaver-spawn-function*
              (not (screensaver-running-p)))
     (let ((idle-time (- (get-internal-run-time) *idle-time*)))
       (when (>= idle-time (* *screensaver-time* internal-time-units-per-second))
@@ -1342,37 +1919,29 @@ Only works when the window is active."
                                 internal-time-units-per-second)))
         (ignore-errors
           (funcall *screensaver-spawn-function*)))))
-  (when (or *redisplay-pending*
-            (and (screen-dirty-p)
-                 (>= (- (get-internal-run-time) *last-frame-timestamp*)
-                     (* *compositor-update-interval* internal-time-units-per-second))))
+  (when (and (not (exclusive-mode-active-p))
+             (or *redisplay-pending*
+                 (and (screen-dirty-p)
+                      (>= (- (get-internal-run-time) *last-frame-timestamp*)
+                          (* *compositor-update-interval* internal-time-units-per-second)))))
     (setf *last-frame-timestamp* (get-internal-run-time))
     (recompose-windows (eql *redisplay-pending* :full))
     (setf *redisplay-pending* nil))
-  (cond ((screen-dirty-p)
+  (cond ((exclusive-mode-active-p)
+         (mezzano.sync:wait-for-objects *event-queue*
+                                      (mezzano.supervisor:framebuffer-boot-id *main-screen*)))
+        ((screen-dirty-p)
          ;; Only bother arming the frame timer if there's outstanding stuff to draw.
-         (mezzano.supervisor:with-timer (frame-timer
-                                         ;; Use an absolute time since the last frame instead of a
-                                         ;; relative time to try to get a more consistent frame rate.
-                                         :absolute (+ *last-frame-timestamp*
-                                                       (truncate
-                                                        (* *compositor-update-interval* internal-time-units-per-second)))
-                                         :name 'compositor-redisplay)
-           (mezzano.sync:wait-for-objects frame-timer
-                                          *event-queue*
-                                          (mezzano.supervisor:framebuffer-boot-id *main-screen*))))
+         (compositor-wait-until
+          (+ *last-frame-timestamp*
+             (truncate (* *compositor-update-interval* internal-time-units-per-second)))))
         ((and *screensaver-spawn-function*
               (not (screensaver-running-p)))
          ;; Screensaver enabled, nothing to draw,
          ;; figure out how long until the screensaver needs to open.
-         (mezzano.supervisor:with-timer (idle-timer
-                                         :absolute (truncate
-                                                    (+ *idle-time*
-                                                       (* *screensaver-time* internal-time-units-per-second)))
-                                         :name 'compositor-screensaver-idle)
-           (mezzano.sync:wait-for-objects idle-timer
-                                          *event-queue*
-                                          (mezzano.supervisor:framebuffer-boot-id *main-screen*))))
+         (compositor-wait-until
+          (truncate (+ *idle-time*
+                       (* *screensaver-time* internal-time-units-per-second)))))
         (t
          (mezzano.sync:wait-for-objects *event-queue*
                                          (mezzano.supervisor:framebuffer-boot-id *main-screen*)))))
