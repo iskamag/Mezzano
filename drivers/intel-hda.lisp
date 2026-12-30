@@ -225,24 +225,46 @@
                                                    (lognot 127))))
 (defconstant +io-buffer-size+ (+ +bdl-offset+ (* +maximum-n-streams+ +bdl-entry-size+ +max-bdl-entries+)))
 
+(defvar *hda-enable-msi* t
+  "When true, prefer PCI MSI interrupts over legacy INTx for HDA controllers.")
+
 (defclass hda (mezzano.driver.sound:sound-card)
   ((pci-device :initarg :pci-device :accessor hda-pci-device)
    (register-set :initarg :register-set :accessor hda-register-set)
    ;; CORB, RIRB & DMA Position in Current Buffer share the same DMA allocation.
    ;; CORB starts at 0, RIRB starts at 1k and position starts at 3k.
-   (corb/rirb/dmap :initarg :corb/rirb/dmap :accessor hda-corb/rirb/dmap)
-   (corb/rirb/dmap-physical :initarg :corb/rirb/dmap-physical :accessor hda-corb/rirb/dmap-physical)
-   (corbsize :initarg :corbsize :accessor hda-corbsize)
-   (rirbsize :initarg :rirbsize :accessor hda-rirbsize)
-   (rirb-read-pointer :initarg :rirb-read-pointer :accessor hda-rirb-read-pointer)
+   (corb/rirb/dmap :initarg :corb/rirb/dmap :initform nil :accessor hda-corb/rirb/dmap)
+   (corb/rirb/dmap-physical :initarg :corb/rirb/dmap-physical :initform nil :accessor hda-corb/rirb/dmap-physical)
+   (dma-io-frame :initform nil :accessor hda-dma-io-frame)
+   (dma-io-pages :initform 0 :accessor hda-dma-io-pages)
+   (corbsize :initarg :corbsize :initform 0 :accessor hda-corbsize)
+   (rirbsize :initarg :rirbsize :initform 0 :accessor hda-rirbsize)
+   (rirb-read-pointer :initarg :rirb-read-pointer :initform 0 :accessor hda-rirb-read-pointer)
    (codecs :initarg :codecs :accessor hda-codecs)
-   (irq :initarg :irq :accessor hda-irq)
-   (dma-buffer-phys :initarg :dma-buffer-phys :accessor hda-dma-buffer-phys)
-   (dma-buffer-virt :initarg :dma-buffer-virt :accessor hda-dma-buffer-virt)
-   (dma-buffer-size :initarg :dma-buffer-size :accessor hda-dma-buffer-size)
-   (period-bytes :initarg :period-bytes :accessor hda-period-bytes)
+   (irq :initarg :irq :initform nil :accessor hda-irq)
+   (msi-event :initform nil :accessor hda-msi-event)
+   (msi-vector :initform nil :accessor hda-msi-vector)
+   (msi-attachment :initform nil :accessor hda-msi-attachment)
+   (use-msi-p :initform nil :accessor hda-use-msi-p)
+   (dma-buffer-phys :initarg :dma-buffer-phys :initform nil :accessor hda-dma-buffer-phys)
+   (dma-buffer-virt :initarg :dma-buffer-virt :initform nil :accessor hda-dma-buffer-virt)
+   (dma-buffer-size :initarg :dma-buffer-size :initform 0 :accessor hda-dma-buffer-size)
+   (dma-buf-frame :initform nil :accessor hda-dma-buf-frame)
+   (dma-buf-pages :initform 0 :accessor hda-dma-buf-pages)
+   (period-bytes :initarg :period-bytes :initform 0 :accessor hda-period-bytes)
    (stable-period-bytes :initform nil :accessor hda-stable-period-bytes))
   (:default-initargs :codecs (make-array 15 :initial-element nil)))
+
+(defun wait-for-register-condition (predicate &key (timeout-seconds 0.1) (sleep-seconds 0.001))
+  "Poll PREDICATE until it returns true or TIMEOUT-SECONDS elapses."
+  (let ((deadline (+ (get-internal-run-time)
+                     (max 1 (truncate (* timeout-seconds internal-time-units-per-second))))))
+    (loop
+      (when (funcall predicate)
+        (return t))
+      (when (>= (get-internal-run-time) deadline)
+        (return nil))
+      (sleep sleep-seconds))))
 
 (define-condition device-disconnect () ())
 
@@ -280,6 +302,9 @@
 (defun initialize-corb (hda)
   ;; Stop the CORB if it's running and disable memory error interrupt.
   (setf (global-reg/8 hda +corbctl+) 0)
+  (wait-for-register-condition
+   (lambda () (zerop (corbctl-corbrun (global-reg/8 hda +corbctl+))))
+   :timeout-seconds 0.05 :sleep-seconds 0.0005)
   ;; Configure the CORB size.
   (let ((corbsize (global-reg/8 hda +corbsize+)))
     (multiple-value-bind (thing buffer-size)
@@ -294,7 +319,7 @@
                (values +corbsize-corbsize-8b+ 8))
               (t (format t "Unknown CORB size?~%")
                  (print-corbsize corbsize)
-                 (error "Givin' up (CORBSIZE).")))
+                 (return-from initialize-corb nil)))
       (format t "Using CORBSIZE ~D (~D Bytes).~%" thing buffer-size)
       (setf (corbsize-corbsize corbsize) thing
             (global-reg/8 hda +corbsize+) corbsize)
@@ -303,18 +328,31 @@
   (let ((corb-address (+ (hda-corb/rirb/dmap-physical hda) +corb-offset+)))
     (setf (global-reg/32 hda +corbubase+) (ldb (byte 32 32) corb-address)
           (global-reg/32 hda +corblbase+) (ldb (byte 32 0) corb-address)))
-  ;; Reset CORB read pointer.
+  ;; Reset CORB read pointer (HDA 1.0a 3.3.21): set CORBRPRST, wait briefly
+  ;; for readback 1, clear to 0, then wait for readback 0.
   (setf (corbrp-corbrprst (global-reg/16 hda +corbrp+)) 1)
+  (wait-for-register-condition
+   (lambda () (not (zerop (corbrp-corbrprst (global-reg/16 hda +corbrp+)))))
+   :timeout-seconds 0.002 :sleep-seconds 0.0002)
   (setf (global-reg/16 hda +corbrp+) 0)
+  (wait-for-register-condition
+   (lambda () (zerop (corbrp-corbrprst (global-reg/16 hda +corbrp+))))
+   :timeout-seconds 0.02 :sleep-seconds 0.0005)
+  ;; Clear any latched CORB error status.
+  (setf (global-reg/8 hda +corbsts+) #x01)
   ;; Reset CORB write pointer.
   (setf (global-reg/16 hda +corbwp+) 0)
   ;; TODO: Enable CMEIE.
   ;; Start the DMA engine.
-  (setf (corbctl-corbrun (global-reg/8 hda +corbctl+)) 1))
+  (setf (corbctl-corbrun (global-reg/8 hda +corbctl+)) 1)
+  t)
 
 (defun initialize-rirb (hda)
   ;; Stop the RIRB if it's running and disable memory error interrupt.
   (setf (global-reg/8 hda +rirbctl+) 0)
+  (wait-for-register-condition
+   (lambda () (zerop (rirbctl-rirbdmaen (global-reg/8 hda +rirbctl+))))
+   :timeout-seconds 0.05 :sleep-seconds 0.0005)
   ;; Configure RIRBSIZE.
   (let ((rirbsize (global-reg/8 hda +rirbsize+)))
     (multiple-value-bind (thing buffer-size)
@@ -329,26 +367,28 @@
                (values +rirbsize-rirbsize-16b+ 16))
               (t (format t "Unknown RIRB size?~%")
                  (print-rirbsize rirbsize)
-                 (error "Givin' up (RIRBSIZE).")))
+                 (return-from initialize-rirb nil)))
       (format t "Using RIRBSIZE ~D (~D Bytes).~%" thing buffer-size)
       (setf (rirbsize-rirbsize rirbsize) thing
             (global-reg/8 hda +rirbsize+) rirbsize)
       (setf (hda-rirbsize hda) buffer-size)))
-  ;; Initialize pointer. TODO: DMA64.
+  ;; Initialize pointer.
   (let ((rirb-address (+ (hda-corb/rirb/dmap-physical hda) +rirb-offset+)))
     (setf (global-reg/32 hda +rirbubase+) (ldb (byte 32 32) rirb-address)
           (global-reg/32 hda +rirblbase+) (ldb (byte 32 0) rirb-address)))
-  ;; Reset RIRB write pointer.
-  (setf (rirbwp-rirbwprst (global-reg/16 hda +rirbwp+)) 1)
-  (setf (global-reg/16 hda +rirbwp+) 0)
+  ;; Reset RIRB write pointer (bit 15 is write-only reset).
+  (setf (global-reg/16 hda +rirbwp+) (mask-field +rirbwp-rirbwprst+ -1))
+  ;; Clear any latched RIRB interrupt/overrun status.
+  (setf (global-reg/8 hda +rirbsts+) #x05)
   ;; And the software read pointer.
   (setf (hda-rirb-read-pointer hda) 0)
-  ;; HACK: qemu requires this for RIBR responses to work, even though RIBR
+  ;; HACK: qemu requires this for RIRB responses to work, even though RIRB
   ;; interrupts aren't currently used.
   (setf (global-reg/16 hda +rintcnt+) #xFF)
   ;; TODO: Enable interrupts.
   ;; Start the DMA engine.
-  (setf (rirbctl-rirbdmaen (global-reg/8 hda +rirbctl+)) 1))
+  (setf (rirbctl-rirbdmaen (global-reg/8 hda +rirbctl+)) 1)
+  t)
 
 (defconstant +corb-entry-size+ 4)
 (defconstant +rirb-entry-size+ 8)
@@ -608,7 +648,7 @@ One of :SINK, :SOURCE, :BIDIRECTIONAL, or :UNDIRECTED."))
    (pin-default-device :initarg :pin-default-device :reader pin-default-device)
    (pin-connection-type :initarg :pin-connection-type :reader pin-connection-type)
    (pin-colour :initarg :pin-colour :reader pin-colour)
-  ))
+   (pin-capabilities :initarg :pin-capabilities :initform 0 :reader pin-capabilities)))
 (defclass audio-mixer (audio-widget widget-connections-mixin output-amp-mixin input-amp-mixin)
   ())
 (defclass audio-selector (audio-widget widget-connections-mixin output-amp-mixin)
@@ -753,11 +793,13 @@ One of :SINK, :SOURCE, :BIDIRECTIONAL, or :UNDIRECTED."))
            collect (find c (widgets (function-group widget)) :key #'nid))))
 
 (defmethod enumerate-widget :after ((widget audio-pin-complex))
-  (let ((config (command (hda widget) (cad widget) (nid widget) #xF1C00)))
+  (let ((config (command (hda widget) (cad widget) (nid widget) #xF1C00))
+        (caps (parameter widget +parameter-pin-capabilities+)))
     (setf (slot-value widget 'pin-location) (decode-pin-location (ldb (byte 6 24) config))
           (slot-value widget 'pin-default-device) (aref *pin-default-device* (ldb (byte 4 20) config))
           (slot-value widget 'pin-connection-type) (aref *pin-connection-type* (ldb (byte 4 16) config))
-          (slot-value widget 'pin-colour) (aref *pin-colour* (ldb (byte 4 12) config)))))
+          (slot-value widget 'pin-colour) (aref *pin-colour* (ldb (byte 4 12) config))
+          (slot-value widget 'pin-capabilities) caps)))
 
 (defun get-connections (widget)
   (let* ((hda (hda widget))
@@ -855,69 +897,224 @@ One of :SINK, :SOURCE, :BIDIRECTIONAL, or :UNDIRECTED."))
       (graph-widget widget)))
   (format t "}~%"))
 
+(defun gpu-hdmi-audio-device-p (device)
+  "Return true if DEVICE is a GPU HDMI/DP HDA function sitting alongside a
+same-vendor PCI display controller (class 03) on the same bus/device.
+Leaves AMD Ryzen APU analog HDA (1022:15e3 on bus:dev.6 next to 1002 VGA)
+untouched because its vendor differs from the GPU display function."
+  (multiple-value-bind (bus dev fn) (pci:pci-device-location device)
+    (when (plusp fn)
+      (let ((vendor (pci:pci-config/16 device pci:+pci-config-vendorid+))
+            (found nil))
+        (pci:map-pci-devices
+         (lambda (other)
+           (when (not (eql other device))
+             (multiple-value-bind (ob od of) (pci:pci-device-location other)
+               (declare (ignore of))
+               (when (and (eql ob bus)
+                          (eql od dev)
+                          (eql (pci:pci-base-class other) #x03)
+                          (eql (pci:pci-config/16 other pci:+pci-config-vendorid+) vendor))
+                 (setf found t))))))
+        found))))
+
+(defun setup-hda-interrupt (hda)
+  "Configure PCI MSI interrupts for HDA, falling back cleanly to legacy INTx."
+  (let ((device (hda-pci-device hda)))
+    (when *hda-enable-msi*
+      (let ((event (mezzano.supervisor:make-event :name "Intel HDA MSI")))
+        (multiple-value-bind (attachment irq vector)
+            (pci:pci-enable-msi-event device event hda)
+          (declare (ignore irq))
+          (when attachment
+            (setf (hda-msi-event hda) event
+                  (hda-msi-attachment hda) attachment
+                  (hda-msi-vector hda) vector
+                  (hda-use-msi-p hda) t)
+            (mezzano.supervisor:debug-print-line
+             "HDA using MSI vector " vector " for " device)
+            (return-from setup-hda-interrupt t)))))
+    ;; Fallback to legacy INTx: ensure MSI/MSI-X are disabled and INTx enabled.
+    (pci:pci-disable-msi device nil :enable-legacy-interrupt t)
+    (pci::pci-disable-msix-cap device)
+    (let ((line (pci:pci-intr-line device)))
+      (when (or (null line) (eql line #xFF))
+        (mezzano.supervisor:debug-print-line
+         "HDA has no usable MSI or legacy IRQ for " device)
+        (return-from setup-hda-interrupt nil))
+      (setf (hda-irq hda) (mezzano.supervisor:make-simple-irq line)
+            (hda-use-msi-p hda) nil)
+      (mezzano.supervisor:simple-irq-attach (hda-irq hda))
+      (mezzano.supervisor:debug-print-line
+       "HDA using legacy IRQ " line " for " device)
+      t)))
+
+(defun hda-irq-arm (hda)
+  (cond ((hda-use-msi-p hda)
+         (setf (mezzano.supervisor:event-state (hda-msi-event hda)) nil))
+        ((hda-irq hda)
+         (mezzano.supervisor:simple-irq-unmask (hda-irq hda)))))
+
+(defun hda-irq-disarm (hda)
+  (cond ((hda-use-msi-p hda)
+         (setf (mezzano.supervisor:event-state (hda-msi-event hda)) nil))
+        ((hda-irq hda)
+         (mezzano.supervisor:simple-irq-mask (hda-irq hda)))))
+
+(defun hda-teardown-probe (hda)
+  "Cleanly release resources when HDA probing is aborted or skipped."
+  (let ((device (hda-pci-device hda)))
+    (ignore-errors
+      (with-hda-access (hda)
+        (setf (global-reg/32 hda +intctl+) 0
+              (global-reg/8 hda +corbctl+) 0
+              (global-reg/8 hda +rirbctl+) 0)))
+    (when (hda-msi-vector hda)
+      (pci:pci-disable-msi device (hda-msi-vector hda) :enable-legacy-interrupt nil)
+      (setf (hda-msi-vector hda) nil
+            (hda-msi-event hda) nil
+            (hda-msi-attachment hda) nil
+            (hda-use-msi-p hda) nil))
+    (when (hda-irq hda)
+      (mezzano.supervisor:simple-irq-mask (hda-irq hda))
+      (setf (hda-irq hda) nil))
+    (let ((io-frame (hda-dma-io-frame hda))
+          (io-pages (hda-dma-io-pages hda))
+          (buf-frame (hda-dma-buf-frame hda))
+          (buf-pages (hda-dma-buf-pages hda)))
+      (setf (hda-dma-io-frame hda) nil
+            (hda-dma-io-pages hda) 0
+            (hda-corb/rirb/dmap hda) nil
+            (hda-corb/rirb/dmap-physical hda) nil
+            (hda-dma-buf-frame hda) nil
+            (hda-dma-buf-pages hda) 0
+            (hda-dma-buffer-phys hda) nil
+            (hda-dma-buffer-virt hda) nil
+            (hda-dma-buffer-size hda) 0)
+      (mezzano.supervisor:with-device-access ((pci:pci-device-boot-id device) nil)
+        (when io-frame
+          (mezzano.supervisor::release-physical-pages io-frame io-pages))
+        (when buf-frame
+          (mezzano.supervisor::release-physical-pages buf-frame buf-pages))))
+    (ignore-errors
+      (setf (pci:pci-bus-master-enabled device) nil)))
+  nil)
+
 (defun intel-hda-probe (device)
-  (let* ((bar0 (pci:pci-io-region device 0))
-         (hda (make-instance 'hda :pci-device device :register-set bar0)))
-    (setf (hda-irq hda) (mezzano.supervisor:make-simple-irq (pci:pci-intr-line device)))
-    (format t "Found Intel HDA controller at ~S.~%" device)
-    (setf (pci:pci-bus-master-enabled device) t)
-    ;; Clear TCSEL PCI register bits 0-2 to fix playback static on ICH.
-    (let ((tcel (pci:pci-config/8 device #x44)))
-      (setf (pci:pci-config/8 device #x44) (logand tcel #b11111000)))
-    ;; Perform a controller reset by pulsing crst to 0.
-    (format t "Begin reset.~%")
-    (setf (global-reg/32 hda +gctl+) 0)
-    ;; Wait for it to read back 0.
-    (loop while (not (zerop (gctl-crst (global-reg/32 hda +gctl+)))))
-    (format t "Leaving reset.~%")
-    (setf (global-reg/32 hda +gctl+) (mask-field +gctl-crst+ -1))
-    ;; Wait for it to read 1. FIXME: Timeouts...
-    (loop while (zerop (gctl-crst (global-reg/32 hda +gctl+))))
-    (format t "Waiting for codecs.~%")
-    ;; Wait for the codecs to report in. 521µs.
-    (sleep 0.000521)
-    (format t "HDA version ~D.~D~%" (global-reg/8 hda +vmaj+) (global-reg/8 hda +vmin+))
-    (print-gcap (global-reg/16 hda +gcap+))
-    (format t "OUTPAY: ~D  INPAY: ~D~%"
-            (global-reg/16 hda +outpay+) (global-reg/16 hda +inpay+))
-    (format t "OUTSTRMPAY: ~D  INSTRMPAY: ~D~%"
-            (global-reg/16 hda +outstrmpay+) (global-reg/16 hda +instrmpay+))
-    (format t "STATEST: ~D~%" (global-reg/16 hda +statest+))
-    (format t "Walclk1 ~D   Walclk1 ~D~%"
-            (global-reg/32 hda +walclk+) (global-reg/32 hda +walclk+))
-    (print-icis (global-reg/16 hda +icis+))
-    (let* ((dma-phys (* (or (mezzano.supervisor::allocate-physical-pages
-                             (ceiling +io-buffer-size+ mezzano.supervisor::+4k-page-size+)
-                             :32-bit-only (zerop (gcap-64ok (global-reg/16 hda +gcap+))))
-                            (error "Unable to allocate DMA buffer!"))
-                        mezzano.supervisor::+4k-page-size+))
-           (dma-virt (mezzano.supervisor::convert-to-pmap-address dma-phys)))
-      (setf (hda-corb/rirb/dmap hda) dma-virt
-            (hda-corb/rirb/dmap-physical hda) dma-phys))
-    (let* ((buf-size #x20000)
-           (buf-phys (* (or (mezzano.supervisor::allocate-physical-pages
-                             (ceiling buf-size mezzano.supervisor::+4k-page-size+)
-                             :32-bit-only (zerop (gcap-64ok (global-reg/16 hda +gcap+))))
-                            (error "Unable to allocate stream buffer!"))
-                        mezzano.supervisor::+4k-page-size+))
-           (buf-virt (mezzano.supervisor::convert-to-pmap-address buf-phys)))
-      (setf (hda-dma-buffer-size hda) buf-size
-            (hda-dma-buffer-phys hda) buf-phys
-            (hda-dma-buffer-virt hda) buf-virt))
-    (mezzano.supervisor:simple-irq-attach (hda-irq hda))
-    (initialize-corb hda)
-    (initialize-rirb hda)
-    (let ((dmap-address (logior (+ (hda-corb/rirb/dmap-physical hda) +dmap-offset+)
-                                (mask-field +dplbase-enable+ -1))))
-      (setf (global-reg/32 hda +dpubase+) (ldb (byte 32 32) dmap-address)
-            (global-reg/32 hda +dplbase+) (ldb (byte 32 0) dmap-address)))
-    (loop
-       with statest = (global-reg/16 hda +statest+)
-       for i from 0 below +maximum-n-codecs+
-       when (logbitp i statest)
-       do (setf (aref (hda-codecs hda) i) (enumerate-codec hda i)))
-    (mezzano.driver.sound:register-sound-card hda))
-  t)
+  (when (gpu-hdmi-audio-device-p device)
+    (mezzano.supervisor:debug-print-line
+     "HDA skipping GPU HDMI/DP audio controller at " device)
+    (return-from intel-hda-probe nil))
+  (let ((bar0 (pci:pci-io-region device 0)))
+    (unless (pci:pci-mmio-region-p bar0)
+      (mezzano.supervisor:debug-print-line
+       "HDA BAR 0 is not MMIO for " device)
+      (return-from intel-hda-probe nil))
+    (let ((hda (make-instance 'hda :pci-device device :register-set bar0))
+          (vendor-id (pci:pci-config/16 device pci:+pci-config-vendorid+)))
+      (handler-case
+          (with-hda-access (hda)
+            (format t "Found HD Audio controller at ~S (vendor #x~4,'0X).~%" device vendor-id)
+            (setf (pci:pci-bus-master-enabled device) t)
+            ;; Clear TCSEL PCI register bits 0-2 to fix playback static on Intel ICH.
+            ;; Register #x44 is vendor-specific; never touch it on non-Intel devices.
+            (when (eql vendor-id #x8086)
+              (let ((tcel (pci:pci-config/8 device #x44)))
+                (setf (pci:pci-config/8 device #x44) (logand tcel #b11111000))))
+            ;; Perform a controller reset by pulsing CRST to 0, then 1.
+            (format t "Begin reset.~%")
+            (setf (global-reg/32 hda +intctl+) 0
+                  (global-reg/32 hda +gctl+) 0)
+            (unless (wait-for-register-condition
+                     (lambda () (zerop (gctl-crst (global-reg/32 hda +gctl+))))
+                     :timeout-seconds 0.1 :sleep-seconds 0.001)
+              (mezzano.supervisor:debug-print-line "HDA timeout entering reset for " device)
+              (return-from intel-hda-probe (hda-teardown-probe hda)))
+            (format t "Leaving reset.~%")
+            (setf (global-reg/32 hda +gctl+) (mask-field +gctl-crst+ -1))
+            (unless (wait-for-register-condition
+                     (lambda () (not (zerop (gctl-crst (global-reg/32 hda +gctl+)))))
+                     :timeout-seconds 0.1 :sleep-seconds 0.001)
+              (mezzano.supervisor:debug-print-line "HDA timeout leaving reset for " device)
+              (return-from intel-hda-probe (hda-teardown-probe hda)))
+            (format t "Waiting for codecs.~%")
+            ;; Wait for codecs to report in (spec minimum 521us; wait 2ms for real HW).
+            (sleep 0.002)
+            (let* ((gcap (global-reg/16 hda +gcap+))
+                   (oss (gcap-oss gcap))
+                   (statest (global-reg/16 hda +statest+)))
+              (format t "HDA version ~D.~D~%" (global-reg/8 hda +vmaj+) (global-reg/8 hda +vmin+))
+              (print-gcap gcap)
+              (format t "OUTPAY: ~D  INPAY: ~D~%"
+                      (global-reg/16 hda +outpay+) (global-reg/16 hda +inpay+))
+              (format t "OUTSTRMPAY: ~D  INSTRMPAY: ~D~%"
+                      (global-reg/16 hda +outstrmpay+) (global-reg/16 hda +instrmpay+))
+              (format t "STATEST: ~D~%" statest)
+              (format t "Walclk1 ~D   Walclk1 ~D~%"
+                      (global-reg/32 hda +walclk+) (global-reg/32 hda +walclk+))
+              (print-icis (global-reg/16 hda +icis+))
+              (when (zerop oss)
+                (mezzano.supervisor:debug-print-line "HDA controller has 0 output streams: " device)
+                (return-from intel-hda-probe (hda-teardown-probe hda)))
+              (when (zerop statest)
+                (mezzano.supervisor:debug-print-line "HDA controller reports no codecs (STATEST=0): " device)
+                (return-from intel-hda-probe (hda-teardown-probe hda)))
+              (let* ((32-bit-only (zerop (gcap-64ok gcap)))
+                     (io-pages (ceiling +io-buffer-size+ mezzano.supervisor::+4k-page-size+))
+                     (io-frame (mezzano.supervisor::allocate-physical-pages
+                                io-pages :32-bit-only 32-bit-only)))
+                (unless io-frame
+                  (mezzano.supervisor:debug-print-line "HDA unable to allocate DMA IO buffer for " device)
+                  (return-from intel-hda-probe (hda-teardown-probe hda)))
+                (let* ((dma-phys (* io-frame mezzano.supervisor::+4k-page-size+))
+                       (dma-virt (mezzano.supervisor::convert-to-pmap-address dma-phys)))
+                  (setf (hda-dma-io-frame hda) io-frame
+                        (hda-dma-io-pages hda) io-pages
+                        (hda-corb/rirb/dmap hda) dma-virt
+                        (hda-corb/rirb/dmap-physical hda) dma-phys)))
+              (let* ((32-bit-only (zerop (gcap-64ok gcap)))
+                     (buf-size #x20000)
+                     (buf-pages (ceiling buf-size mezzano.supervisor::+4k-page-size+))
+                     (buf-frame (mezzano.supervisor::allocate-physical-pages
+                                 buf-pages :32-bit-only 32-bit-only)))
+                (unless buf-frame
+                  (mezzano.supervisor:debug-print-line "HDA unable to allocate stream buffer for " device)
+                  (return-from intel-hda-probe (hda-teardown-probe hda)))
+                (let* ((buf-phys (* buf-frame mezzano.supervisor::+4k-page-size+))
+                       (buf-virt (mezzano.supervisor::convert-to-pmap-address buf-phys)))
+                  (setf (hda-dma-buf-frame hda) buf-frame
+                        (hda-dma-buf-pages hda) buf-pages
+                        (hda-dma-buffer-size hda) buf-size
+                        (hda-dma-buffer-phys hda) buf-phys
+                        (hda-dma-buffer-virt hda) buf-virt)))
+              (unless (and (initialize-corb hda)
+                           (initialize-rirb hda))
+                (return-from intel-hda-probe (hda-teardown-probe hda)))
+              (let ((dmap-address (logior (+ (hda-corb/rirb/dmap-physical hda) +dmap-offset+)
+                                          (mask-field +dplbase-enable+ -1))))
+                (setf (global-reg/32 hda +dpubase+) (ldb (byte 32 32) dmap-address)
+                      (global-reg/32 hda +dplbase+) (ldb (byte 32 0) dmap-address)))
+              (loop for i from 0 below +maximum-n-codecs+
+                    when (logbitp i statest)
+                    do (handler-case
+                           (setf (aref (hda-codecs hda) i) (enumerate-codec hda i))
+                         (error (c)
+                           (mezzano.supervisor:debug-print-line
+                            "HDA codec " i " enumeration failed on " device ": " c))))
+              (unless (default-output-pin hda)
+                (mezzano.supervisor:debug-print-line
+                 "HDA controller has no playable analog output pin; skipping " device)
+                (return-from intel-hda-probe (hda-teardown-probe hda)))
+              (unless (setup-hda-interrupt hda)
+                (return-from intel-hda-probe (hda-teardown-probe hda)))
+              (mezzano.driver.sound:register-sound-card hda)
+              t))
+        (device-disconnect ()
+          (hda-teardown-probe hda))
+        (error (c)
+          (mezzano.supervisor:debug-print-line
+           "HDA probe error on " device ": " c)
+          (hda-teardown-probe hda))))))
 
 (defun write-bdl (hda entry base length)
   (let ((array (hda-corb/rirb/dmap hda))
@@ -932,7 +1129,7 @@ One of :SINK, :SOURCE, :BIDIRECTIONAL, or :UNDIRECTED."))
   (let ((array (hda-corb/rirb/dmap hda))
         (offset (+ (/ +bdl-offset+ 4) (* entry 4))))
     (values (logior (sys.int::memref-unsigned-byte-32 array (+ offset 0))
-                    (ash (sys.int::memref-unsigned-byte-32 array (+ offset 0)) 32))
+                    (ash (sys.int::memref-unsigned-byte-32 array (+ offset 1)) 32))
             (sys.int::memref-unsigned-byte-32 array (+ offset 2))
             (sys.int::memref-unsigned-byte-32 array (+ offset 3)))))
 
@@ -956,19 +1153,26 @@ One of :SINK, :SOURCE, :BIDIRECTIONAL, or :UNDIRECTED."))
           (sd-reg/16 hda stream-id +sdnlvi+) (1- bdl-length)
           (sd-reg/32 hda stream-id +sdncbl+) cb-length)
     ;; Poll FIFO size until non-zero (FIFO ready after format is set).
-    (loop while (zerop (sd-reg/16 hda stream-id +sdnfifos+)))))
+    (wait-for-register-condition
+     (lambda () (not (zerop (sd-reg/16 hda stream-id +sdnfifos+))))
+     :timeout-seconds 0.05 :sleep-seconds 0.0005)))
 
 (defun stream-reset (hda stream-id)
-  ;; Clear the run bit before doing anything.
+  ;; Clear the run bit and stream interrupt enables before resetting.
   (setf (sd-reg/32 hda stream-id +sdnctlsts+)
         (logand (sd-reg/32 hda stream-id +sdnctlsts+)
-                (lognot 2)))
-  ;; Reset the stream.
+                (lognot (logior (ash 1 4) (ash 1 3) (ash 1 2) (ash 1 1)))))
+  ;; Reset the stream and wait for SRST=1.
   (setf (sd-reg/32 hda stream-id +sdnctlsts+) 1)
-  (loop
-     (when (logtest (sd-reg/32 hda stream-id +sdnctlsts+) 1)
-       (return)))
+  (wait-for-register-condition
+   (lambda () (logtest (sd-reg/32 hda stream-id +sdnctlsts+) 1))
+   :timeout-seconds 0.05 :sleep-seconds 0.0005)
+  ;; Clear SRST and wait for hardware to exit reset.
   (setf (sd-reg/32 hda stream-id +sdnctlsts+) 0)
+  (wait-for-register-condition
+   (lambda () (not (logtest (sd-reg/32 hda stream-id +sdnctlsts+) 1)))
+   :timeout-seconds 0.05 :sleep-seconds 0.0005)
+  (clear-pending-interrupt hda stream-id)
   (setf (global-reg/32 hda +intctl+) 0))
 
 (defun stream-go (hda stream-id)
@@ -985,8 +1189,9 @@ One of :SINK, :SOURCE, :BIDIRECTIONAL, or :UNDIRECTED."))
   0)
 
 (defun first-output-stream (hda)
+  ;; HDA 1.0a 3.3.2 / 3.3.35: input streams occupy 0..ISS-1, output streams start at ISS.
   (with-hda-access (hda)
-    (gcap-oss (global-reg/16 hda +gcap+))))
+    (gcap-iss (global-reg/16 hda +gcap+))))
 
 (defun compute-period-bytes (hda stream-id)
   (with-hda-access (hda)
@@ -1026,8 +1231,10 @@ One of :SINK, :SOURCE, :BIDIRECTIONAL, or :UNDIRECTED."))
           (command hda codec pin #x3b07f) ; unmute L/R out
           (command hda codec pin #x70740))) ; enable output
     ;; Enable global and stream interrupts.
+    (hda-irq-arm hda)
     (setf (global-reg/32 hda +intctl+) (logior #x80000000 (ash 1 (first-output-stream hda))))
-    (mezzano.supervisor:simple-irq-unmask (hda-irq hda))
+    ;; Flush posted MMIO write before starting DMA.
+    (global-reg/32 hda +intctl+)
     (sys.int::dma-write-barrier)
     (when (plusp startup-delay-seconds)
       (sleep startup-delay-seconds))
@@ -1042,22 +1249,42 @@ One of :SINK, :SOURCE, :BIDIRECTIONAL, or :UNDIRECTED."))
                 (ash 1 2)))) ; bcis
 
 (defun wait-for-buffer-interrupt (hda)
-  (let ((irq (hda-irq hda))
-        (stream (first-output-stream hda)))
+  (let* ((msi-p (hda-use-msi-p hda))
+         (wait-obj (if msi-p (hda-msi-event hda) (hda-irq hda)))
+         (boot-id (pci:pci-device-boot-id (hda-pci-device hda)))
+         (stream (first-output-stream hda)))
     (loop
        (multiple-value-bind (objects remaining)
-           (sync:wait-for-objects-with-timeout 0.02
-                                              irq
-                                              (pci:pci-device-boot-id (hda-pci-device hda)))
+           (sync:wait-for-objects-with-timeout 0.02 wait-obj boot-id)
          (declare (ignore remaining))
+         (when (member boot-id objects)
+           (signal 'device-disconnect))
          (when (null objects)
+           ;; Re-check INTSTS once on timeout so a lost edge never stalls playback.
+           (with-hda-access (hda)
+             (when (logbitp stream (global-reg/32 hda +intsts+))
+               (when msi-p
+                 (setf (mezzano.supervisor:event-state wait-obj) nil))
+               (clear-pending-interrupt hda stream)
+               (sd-reg/8 hda stream (+ +sdnctlsts+ 3))
+               (unless msi-p
+                 (mezzano.supervisor:simple-irq-unmask wait-obj))
+               (return :interrupt)))
            (return :timeout)))
        (with-hda-access (hda)
+         ;; Clear the edge-triggered MSI event latch before reading/clearing hardware
+         ;; status so any new edge arriving after clear-pending-interrupt is retained.
+         (when msi-p
+           (setf (mezzano.supervisor:event-state wait-obj) nil))
          (when (logbitp stream (global-reg/32 hda +intsts+))
            (clear-pending-interrupt hda stream)
-           (mezzano.supervisor:simple-irq-unmask irq)
+           ;; Flush posted status clear to re-arm edge-triggered MSI.
+           (sd-reg/8 hda stream (+ +sdnctlsts+ 3))
+           (unless msi-p
+             (mezzano.supervisor:simple-irq-unmask wait-obj))
            (return :interrupt)))
-     (mezzano.supervisor:simple-irq-unmask irq))))
+       (unless msi-p
+         (mezzano.supervisor:simple-irq-unmask wait-obj)))))
 
 ;; Return a list of all pin widgets.
 (defun pin-widgets (hda)
@@ -1072,32 +1299,46 @@ One of :SINK, :SOURCE, :BIDIRECTIONAL, or :UNDIRECTED."))
                 (push widget result)))))
     result))
 
+(defun analog-output-pin-p (pin)
+  (let ((caps (pin-capabilities pin)))
+    (and (not (zerop (parameter-pin-capabilities-output-capable caps)))
+         (zerop (parameter-pin-capabilities-hdmi caps))
+         (zerop (parameter-pin-capabilities-dp caps))
+         (not (member (pin-default-device pin)
+                      '(:spdif-out :digital-other-out :modem-line-side :modem-handset-side))))))
+
 (defun pin-output-priority (pin)
   (case (pin-default-device pin)
     (:line-out
+     (case (pin-colour pin)
+       (:green 5)
+       (t 3)))
+    (:headphones-out
      (case (pin-colour pin)
        (:green 4)
        (t 2)))
     (:speaker
      (case (pin-colour pin)
        (:green 4)
-       (t 0)))
-    (:headphones-out
-     (case (pin-colour pin)
-       (:green 3)
-       (t 1)))
+       (t 2)))
     (t 0)))
 
 (defun default-output-pin (hda)
-  (first (sort (remove-if-not #'output-path (pin-widgets hda)) #'>
+  (first (sort (remove-if-not (lambda (pin)
+                                (and (analog-output-pin-p pin)
+                                     (output-path pin)))
+                              (pin-widgets hda))
+               #'>
                :key #'pin-output-priority)))
 
 (defun output-path (pin)
-  "Return two values, an output converter and an optional mixer, for this pin.
+  "Return two values, an output converter and an optional mixer/selector, for this pin.
 Returns NIL if there is no output path."
   (let ((direct-converters (remove-if-not (lambda (x) (typep x 'audio-output-converter))
                                           (connections pin)))
-        (direct-mixers (remove-if-not (lambda (x) (typep x 'audio-mixer))
+        (direct-mixers (remove-if-not (lambda (x)
+                                        (or (typep x 'audio-mixer)
+                                            (typep x 'audio-selector)))
                                       (connections pin))))
     (cond ((endp direct-converters)
            (dolist (mixer direct-mixers
@@ -1137,10 +1378,11 @@ Returns NIL if there is no output path."
     (dotimes (i period-count)
       (write-bdl hda i (+ buffer (* i period-bytes)) period-bytes))
     (prep-stream hda stream 0 period-count buf-len)
+    (clear-pending-interrupt hda stream)
+    (hda-irq-arm hda)
     (setf (global-reg/32 hda +intctl+)
           (logior #x80000000 (ash 1 stream)))
-    (clear-pending-interrupt hda stream)
-    (mezzano.supervisor:simple-irq-unmask (hda-irq hda))
+    (global-reg/32 hda +intctl+)
     (sys.int::dma-write-barrier)
     (stream-go hda stream)))
 
@@ -1207,17 +1449,29 @@ Returns NIL if there is no output path."
           (dotimes (i bl) (setf (mezzano.supervisor::physical-memref-unsigned-byte-8 buffer i) 0))
           (with-hda-access (hda)
             (clear-pending-interrupt hda stream)
-            (mezzano.supervisor:simple-irq-unmask (hda-irq hda))
+            (hda-irq-arm hda)
             (setf fifo (1+ (sd-reg/16 hda stream +sdnfifos+))))
           (unless muted (dotimes (i pc) (refill)))
           ;; Output path + start.
           (multiple-value-bind (c m) (output-path pin)
             (unless c (error "HDA output pin ~D has no converter." (nid pin)))
             (log-selected-output-path pin c m)
-            (set-widget-power-state-d0 pin)
-            (set-widget-power-state-d0 c)
-            (when m (set-widget-power-state-d0 m))
-            (maybe-enable-eapd pin)
+            (with-hda-access (hda)
+              (set-widget-power-state-d0 pin)
+              (set-widget-power-state-d0 c)
+              (when m
+                (set-widget-power-state-d0 m)
+                (when (typep m 'audio-selector)
+                  (let ((idx (position c (connections m))))
+                    (when idx
+                      (command hda (cad m) (nid m) (logior #x70100 idx))))))
+              (when (typep pin 'audio-pin-complex)
+                (let ((target (or m c)))
+                  (when (> (length (connections pin)) 1)
+                    (let ((idx (position target (connections pin))))
+                      (when idx
+                        (command hda (cad pin) (nid pin) (logior #x70100 idx)))))))
+              (maybe-enable-eapd pin))
             (when muted
               (setf udac (nid c) upin (nid pin) ucad (cad pin)))
             (start-playback hda buffer bl (cad pin) (nid c) (nid pin)
@@ -1225,15 +1479,17 @@ Returns NIL if there is no output path."
                             :period-bytes pb :period-count pc
                             :startup-delay-seconds startup-sec
                             :mute-for-startup muted))
-          (mezzano.supervisor:debug-print-line
-           "HDA entering loop, lpib=" (sd-reg/32 hda stream +sdnlpib+))
+          (with-hda-access (hda)
+            (mezzano.supervisor:debug-print-line
+             "HDA entering loop, lpib=" (sd-reg/32 hda stream +sdnlpib+)))
           ;; Loop.
           (unwind-protect
                (loop
                   (ecase (wait-for-buffer-interrupt hda)
                     (:timeout)
                      (:interrupt
-                      (let* ((lp (sd-reg/32 hda stream +sdnlpib+))
+                      (let* ((lp (with-hda-access (hda)
+                                   (sd-reg/32 hda stream +sdnlpib+)))
                              (lpf (mod (+ lp fifo) bl))
                              (co (truncate lpf pb)))
                         (unless (eql co (truncate woff pb))
@@ -1243,7 +1499,8 @@ Returns NIL if there is no output path."
                           (refill)
                           ;; If the hardware crossed into the next period
                           ;; while we were refilling, we're falling behind.
-                          (let* ((lp2 (sd-reg/32 hda stream +sdnlpib+))
+                          (let* ((lp2 (with-hda-access (hda)
+                                        (sd-reg/32 hda stream +sdnlpib+)))
                                  (lpf2 (mod (+ lp2 fifo) bl))
                                  (co2 (truncate lpf2 pb)))
                             (when (not (eql co2 co))
@@ -1261,18 +1518,21 @@ Returns NIL if there is no output path."
                              woff 0 ucd (* 8 pc) ucnt 0)
                        (hda-restart-stream hda stream buffer pb pc bl)
                        (fill-silence))))
-            (with-hda-access (hda)
-              (stream-reset hda (first-output-stream hda))
-              (mezzano.supervisor:simple-irq-mask (hda-irq hda))))))
+            (ignore-errors
+              (with-hda-access (hda)
+                (stream-reset hda stream)
+                (hda-irq-disarm hda))))))
     (device-disconnect ()
       (format t "HDA ~S disconnected.~%" hda)
+      (when (hda-msi-vector hda)
+        (pci:pci-disable-msi (hda-pci-device hda) (hda-msi-vector hda))
+        (setf (hda-msi-vector hda) nil))
+      (mezzano.driver.sound:unregister-sound-card hda)
       (throw 'mezzano.supervisor:terminate-thread nil))))
 
 (defmethod mezzano.driver.sound:sound-card-presence-event ((hda hda))
   (pci:pci-device-boot-id (hda-pci-device hda)))
 
 (pci:define-pci-driver intel-hda intel-hda-probe
-  ((#x8086 #x2668) ; ICH6 HDA
-   (#x8086 #x27D8) ; ICH7 HDA
-   (#x8086 #x293E)); ICH9 HDA
-  ())
+  ()
+  ((#x04 #x03 nil)))

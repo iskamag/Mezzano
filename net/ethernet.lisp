@@ -10,11 +10,18 @@
                                                :initial-element #xFF))
 
 (defun ethernet-mac (nic)
-  (let ((mac (make-array 6 :element-type '(unsigned-byte 8)))
-        (mac-int (mezzano.driver.network-card:mac-address nic)))
-    (dotimes (i 6)
-      (setf (aref mac i) (ldb (byte 8 (* i 8)) mac-int)))
-    mac))
+  (mezzano.driver.network-card:mac-address-octets nic))
+
+(declaim (inline mac-equal-p))
+(defun mac-equal-p (a b)
+  (declare (type (simple-array (unsigned-byte 8) (*)) a b)
+           (optimize (speed 3) (safety 0)))
+  (and (eql (aref a 0) (aref b 0))
+       (eql (aref a 1) (aref b 1))
+       (eql (aref a 2) (aref b 2))
+       (eql (aref a 3) (aref b 3))
+       (eql (aref a 4) (aref b 4))
+       (eql (aref a 5) (aref b 5))))
 
 (defun format-mac-address (stream mac &optional colon-p at-sign-p)
   (declare (ignore colon-p at-sign-p))
@@ -32,31 +39,33 @@
   nil)
 
 (defun receive-ethernet-packet (interface packet)
-  (ethernet-receive (ub16ref/be packet 12) interface packet 14 (length packet)))
+  (let ((len (length packet)))
+    (when (< len 14)
+      (return-from receive-ethernet-packet nil))
+    (ethernet-receive (ub16ref/be packet 12) interface packet 14 len)))
 
 (defun ethernet-loopback (interface packet)
-  ;; This is a bit hacky... (less than it was before!)
   (let ((loopback-packet (make-array (net::packet-length packet)
                                      :element-type '(unsigned-byte 8))))
     (net::copy-packet loopback-packet packet)
-    (mezzano.sync.dispatch:dispatch-async
-     (lambda ()
-       (sys.int::log-and-ignore-errors
-         (receive-ethernet-packet interface loopback-packet)))
-     net::*network-serial-queue*)))
+    ;; Route through bounded loopback mailbox so deferred TCP ACKs are flushed at batch end.
+    (net::enqueue-loopback-packet interface loopback-packet)))
 
 (defun transmit-ethernet-packet (interface destination ethertype packet)
+  (check-type destination (simple-array (unsigned-byte 8) (*)))
+  (assert (>= (length destination) 6))
   (let* ((ethernet-header (make-array 14 :element-type '(unsigned-byte 8)))
          (packet (cons ethernet-header packet))
          (source (ethernet-mac interface)))
+    (declare (type (simple-array (unsigned-byte 8) (*)) ethernet-header destination source))
     (dotimes (i 6)
       (setf (aref ethernet-header i) (aref destination i)
             (aref ethernet-header (+ i 6)) (aref source i)))
     (setf (ub16ref/be ethernet-header 12) ethertype)
-    (cond ((equalp destination source)
+    (cond ((mac-equal-p destination source)
            ;; Loopback, don't hit the wire.
            (ethernet-loopback interface packet))
-          ((equalp destination *ethernet-broadcast*)
+          ((mac-equal-p destination *ethernet-broadcast*)
            ;; Broadcast, loopback and send over the wire.
            (ethernet-loopback interface packet)
            (transmit-packet interface packet))

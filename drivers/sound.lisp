@@ -6,6 +6,7 @@
                     (:sup :mezzano.supervisor))
   (:export #:sound-card
            #:register-sound-card
+           #:unregister-sound-card
            #:sound-card-run
            #:sound-card-presence-event
            #:master-volume
@@ -66,6 +67,7 @@
                  :reader sound-format-error-sample-rate)))
 
 (defvar *cards* '())
+(defvar *cards-lock* (sup:make-mutex "Sound cards lock"))
 
 (defvar *sinks* '())
 (defvar *sink-lock* (sup:make-mutex "Sound output sink lock"))
@@ -187,11 +189,17 @@
 
 (defun register-sound-card (device)
   (format t "Registered sound card ~S~%" device)
-  (push device *cards*)
+  (sup:with-mutex (*cards-lock*)
+    (push device *cards*))
   (mezzano.supervisor:make-thread
    (lambda () (sound-worker device))
    :name (format nil "Sound worker for ~S" device)
    :priority :high))
+
+(defun unregister-sound-card (device)
+  (sup:with-mutex (*cards-lock*)
+    (setf *cards* (remove device *cards*)))
+  (values))
 
 (defgeneric transcode (sink audio-format audio-buffer data-buffer
                        &key (start1 0) end1 (start2 0) end2))
@@ -200,8 +208,11 @@
 (defmacro define-audio-transcoder (name (input-elements element-type) &body body)
   `(progn
      (defmethod transcode (sink (audio-format (eql ',name)) audio-buffer data-buffer &key (start1 0) end1 (start2 0) end2)
-       (check-type data-buffer (array ,element-type (*)))
-       (check-type audio-buffer (array single-float (*)))
+       (declare (optimize (speed 3) (safety 0) (debug 0))
+                (type (simple-array single-float (*)) audio-buffer)
+                (type (simple-array ,element-type (*)) data-buffer))
+       (check-type data-buffer (simple-array ,element-type (*)))
+       (check-type audio-buffer (simple-array single-float (*)))
        (setf end1 (or end1 (length audio-buffer)))
        (setf end2 (or end2 (length data-buffer)))
        (assert (<= 0 start1 end1 (length audio-buffer)))
@@ -213,25 +224,36 @@
              (phase (sink-resample-phase sink))
              (next-samples (sink-resample-next sink))
              (prev-samples (sink-resample-prev sink)))
-         (labels ((read-element ()
-                    (assert (< start2 end2))
-                    (prog1
-                        (aref data-buffer start2)
-                      (incf start2)
-                      (incf n-elements-read)))
-                  (read-sample ()
-                    (let ,(loop
-                            for elt in input-elements
-                            collect `(,elt (read-element)))
-                      ,@body)))
+         (declare (type fixnum n-samples-written n-elements-read
+                        in-rate out-rate phase
+                        start1 end1 start2 end2)
+                  (type (simple-array single-float (2))
+                        next-samples prev-samples))
+         (when (= in-rate out-rate)
+           (let ((eps ,(length input-elements)))
+             (declare (type fixnum eps))
+             (loop while (and (< start1 end1)
+                              (<= (+ start2 eps) end2))
+                   do (setf (aref audio-buffer start1)
+                            (let ,(loop for elt in input-elements
+                                        collect `(,elt (prog1
+                                                            (aref data-buffer start2)
+                                                          (incf start2)
+                                                          (incf n-elements-read))))
+                              ,@body))
+                      (incf start1)
+                      (incf n-samples-written)))
+           (return-from transcode (values n-samples-written n-elements-read)))
+         (let ((eps ,(length input-elements)))
+           (declare (type fixnum eps))
            (loop
-             (when (>= start1 end1)
+             (when (> (+ start1 2) end1)
                (return))
-             (when (>= start2 end2)
+             (when (> (+ start2 (* 2 eps)) end2)
                (return))
              ;; Resample audio
              (loop while (and (< phase out-rate)
-                              (< start1 end1))
+                              (<= (+ start1 2) end1))
                    for f = (/ (float phase 0.0f0) out-rate)
                    do (loop for channel below 2
                             for next = (aref next-samples channel)
@@ -242,7 +264,7 @@
                                (incf n-samples-written))
                       (incf phase in-rate))
              (when (>= phase out-rate)
-               ;; Need to read a new sample.
+               ;; Need to read a new stereo frame.
                (decf phase out-rate)
                ;; Swap the next/prev buffers so we don't have to copy new to old.
                (rotatef next-samples prev-samples)
@@ -251,10 +273,16 @@
                ;; output channels, if more than 2 channels then
                ;; drop the excess.
                (loop for channel below 2
-                     do (setf (aref next-samples channel) (read-sample)))))
-           (setf (sink-resample-phase sink) phase
-                 (sink-resample-next sink) next-samples
-                 (sink-resample-prev sink) prev-samples))
+                     do (setf (aref next-samples channel)
+                              (let ,(loop for elt in input-elements
+                                          collect `(,elt (prog1
+                                                              (aref data-buffer start2)
+                                                            (incf start2)
+                                                            (incf n-elements-read))))
+                                ,@body))))))
+         (setf (sink-resample-phase sink) phase
+               (sink-resample-next sink) next-samples
+               (sink-resample-prev sink) prev-samples)
          (values n-samples-written
                  n-elements-read)))
      (defmethod elements-per-sample ((audio-format (eql ',name)))
@@ -266,13 +294,80 @@
 (define-audio-transcoder :pcm-u8 ((octet) (unsigned-byte 8))
   (/ (float (- octet 128)) 128.0))
 
-(define-audio-transcoder :pcm-s16le ((octet-1 octet-2) (unsigned-byte 8))
-  (let* ((raw-sample (logior octet-1
-                             (ash octet-2 8))))
-    (/ (if (> raw-sample 32767)
-           (logior raw-sample (ash -1 16))
-           raw-sample)
-       32768.0)))
+(defmethod transcode (sink (audio-format (eql :pcm-s16le)) audio-buffer data-buffer
+                      &key (start1 0) end1 (start2 0) end2)
+  (declare (optimize (speed 3) (safety 0) (debug 0))
+           (type (simple-array single-float (*)) audio-buffer)
+           (type (simple-array (unsigned-byte 8) (*)) data-buffer))
+  (check-type data-buffer (simple-array (unsigned-byte 8) (*)))
+  (check-type audio-buffer (simple-array single-float (*)))
+  (setf end1 (or end1 (length audio-buffer)))
+  (setf end2 (or end2 (length data-buffer)))
+  (assert (<= 0 start1 end1 (length audio-buffer)))
+  (assert (<= 0 start2 end2 (length data-buffer)))
+  (let ((n-samples-written 0)
+        (n-elements-read 0)
+        (in-rate (sink-sample-rate sink))
+        (out-rate 44100)
+        (phase (sink-resample-phase sink))
+        (next-samples (sink-resample-next sink))
+        (prev-samples (sink-resample-prev sink))
+        (scale #.(/ 1.0f0 32768.0f0)))
+    (declare (type fixnum n-samples-written n-elements-read
+                   in-rate out-rate phase
+                   start1 end1 start2 end2)
+             (type single-float scale)
+             (type (simple-array single-float (2))
+                   next-samples prev-samples))
+    (when (= in-rate out-rate)
+      (let* ((max-out-frames (ash (- end1 start1) -1))
+             (max-in-frames (ash (- end2 start2) -2))
+             (frames (if (< max-out-frames max-in-frames) max-out-frames max-in-frames))
+             (count (ash frames 1)))
+        (declare (type fixnum max-out-frames max-in-frames frames count))
+        (dotimes (i count)
+          (declare (type fixnum i))
+          (let ((s (mezzano.internals::%%object-ref-signed-byte-16-unscaled data-buffer start2)))
+            (declare (type fixnum s))
+            (setf (aref audio-buffer start1) (* (float s 0.0f0) scale))
+            (incf start1)
+            (incf start2 2)))
+        (return-from transcode (values count (ash count 1)))))
+    (loop
+      (when (> (+ start1 2) end1)
+        (return))
+      (when (> (+ start2 4) end2)
+        (return))
+      ;; Resample audio
+      (loop while (and (< phase out-rate)
+                       (<= (+ start1 2) end1))
+            for f of-type single-float = (* (float phase 0.0f0) #.(/ 1.0f0 44100.0f0))
+            do (loop for channel fixnum below 2
+                     for next of-type single-float = (aref next-samples channel)
+                     for prev of-type single-float = (aref prev-samples channel)
+                     do (setf (aref audio-buffer start1)
+                              (+ prev (* f (- next prev))))
+                        (incf start1)
+                        (incf n-samples-written))
+               (incf phase in-rate))
+      (when (>= phase out-rate)
+        ;; Need to read a new stereo frame.
+        (decf phase out-rate)
+        (rotatef next-samples prev-samples)
+        (loop for channel fixnum below 2
+              do (let ((s (mezzano.internals::%%object-ref-signed-byte-16-unscaled data-buffer start2)))
+                   (declare (type fixnum s))
+                   (setf (aref next-samples channel) (* (float s 0.0f0) scale))
+                   (incf start2 2)
+                   (incf n-elements-read 2)))))
+    (setf (sink-resample-phase sink) phase
+          (sink-resample-next sink) next-samples
+          (sink-resample-prev sink) prev-samples)
+    (values n-samples-written
+            n-elements-read)))
+
+(defmethod elements-per-sample ((audio-format (eql :pcm-s16le)))
+  2)
 
 (defun make-sound-output-sink (&key
                                  (buffer-duration 0.2)
@@ -293,7 +388,7 @@
                  :n-channels channels
                  :sample-rate sample-rate
                  :buffer (make-array (or buffer-size-in-samples
-                                         (* (truncate (* sample-rate buffer-duration))
+                                         (* (truncate (* 44100 buffer-duration))
                                             channels))
                                      :element-type 'single-float)
                  :buffer-empty t
@@ -313,8 +408,12 @@
         (values 0 0)))
     (when (>= (buffer-tail sink) (buffer-head sink))
       ;; Head behind tail, copy to end of sink buffer.
-      (let ((n-to-copy (min (/ (- end start) (elements-per-sample (sink-format sink)))
-                            (- buffer-size (buffer-tail sink)))))
+      (let* ((available (- buffer-size (buffer-tail sink)))
+             (n-to-copy (if (= (sink-sample-rate sink) 44100)
+                            (min (truncate (- end start) (elements-per-sample (sink-format sink)))
+                                 available)
+                            available))
+             (n-to-copy (logand n-to-copy -2)))
         (unless (eql n-to-copy 0)
           (multiple-value-bind (n-samples-sourced
                                 n-elements-consumed)
@@ -323,7 +422,8 @@
                          buffer samples
                          :start1 (buffer-tail sink)
                          :end1 (+ (buffer-tail sink) n-to-copy)
-                         :start2 start)
+                         :start2 start
+                         :end2 end)
             (incf start n-elements-consumed)
             (incf total-copied n-samples-sourced)
             (incf elements-consumed n-elements-consumed)
@@ -333,8 +433,12 @@
               (setf (buffer-empty sink) nil))))))
     (when (< (buffer-tail sink) (buffer-head sink))
       ;; Tail behind head, copy to head.
-      (let ((n-to-copy (min (/ (- end start) (elements-per-sample (sink-format sink)))
-                            (- (buffer-head sink) (buffer-tail sink)))))
+      (let* ((available (- (buffer-head sink) (buffer-tail sink)))
+             (n-to-copy (if (= (sink-sample-rate sink) 44100)
+                            (min (truncate (- end start) (elements-per-sample (sink-format sink)))
+                                 available)
+                            available))
+             (n-to-copy (logand n-to-copy -2)))
         (unless (eql n-to-copy 0)
           (multiple-value-bind (n-samples-sourced
                                 n-elements-consumed)
@@ -343,7 +447,8 @@
                          buffer samples
                          :start1 (buffer-tail sink)
                          :end1 (+ (buffer-tail sink) n-to-copy)
-                         :start2 start)
+                         :start2 start
+                         :end2 end)
             (incf start n-elements-consumed)
             (incf total-copied n-samples-sourced)
             (incf elements-consumed n-elements-consumed)
@@ -366,28 +471,27 @@ Consumes all SAMPLES if WAIT-P is true, otherwise returns early if SINK is full.
   (mezzano.supervisor:with-mutex (*sink-lock*)
     (let ((offset start))
       (loop
-          (when (buffer-empty sink)
-            ;; Buffer is currently empty, sink is not live.
-            ;; Only add to the sink list if not already present — the
-            ;; callback may have left it if it was re-filled concurrently.
-            (unless (member sink *sinks*)
-              (setf (sup:event-state *sinks-present-event*) t)
-              (push sink *sinks*)))
-         ;; Fill the buffer as much as possible.
+         ;; Fill the buffer first so we never publish an empty sink onto *SINKS*.
          (multiple-value-bind (total-samples-copied
                                total-elements-consumed)
              (copy-into-sink sink samples offset end)
            (incf offset total-elements-consumed)
+           (when (and (not (buffer-empty sink))
+                      (not (member sink *sinks*)))
+             (setf (sup:event-state *sinks-present-event*) t)
+             (push sink *sinks*))
            (when (not (eql total-samples-copied 0))
              (mezzano.supervisor:condition-notify *sink-cvar* t))
-           (when (and (eql (buffer-tail sink) (buffer-head sink))
-                      (>= offset end))
-             (setf (sup:event-state (sink-not-full-event sink)) nil))
-           (when (or (not wait-p)
-                     (>= offset end))
-             (return offset))
-           ;; Buffer must be full now.
-           (assert (eql (buffer-tail sink) (buffer-head sink)))
+           (let ((full-p (and (not (buffer-empty sink))
+                              (eql (buffer-tail sink) (buffer-head sink)))))
+             (when full-p
+               (setf (sup:event-state (sink-not-full-event sink)) nil))
+             (when (or (not wait-p)
+                       (>= offset end)
+                       (and (eql total-samples-copied 0)
+                            (eql total-elements-consumed 0)
+                            (not full-p)))
+               (return offset)))
            ;; Wait for the buffer to be consumed.
            (mezzano.supervisor:condition-wait *sink-cvar* *sink-lock*))))))
 
@@ -430,12 +534,16 @@ Consumes all SAMPLES if WAIT-P is true, otherwise returns early if SINK is full.
 For testing the driver. Blocks until the samples have been queued.
 A frequency of 0 plays silence."
   (let* ((channels 2)
-         (n-samples (* seconds sample-rate channels))
+         (n-frames (truncate (* seconds sample-rate)))
+         (n-samples (* n-frames channels))
          (sink (make-sound-output-sink :buffer-duration 0.2 :sample-rate sample-rate))
          (samples (make-array n-samples :element-type 'single-float))
-         (phase-increment (/ (* 2.0 (float pi 0.0) frequency) sample-rate))
-         (phase 0.0))
-    (dotimes (i n-samples)
-      (setf (aref samples i) (* amplitude (sin phase)))
+         (phase-increment (/ (* 2.0f0 (float pi 0.0f0) frequency) sample-rate))
+         (phase 0.0f0))
+    (dotimes (i n-frames)
+      (let ((v (* (float amplitude 0.0f0) (sin phase)))
+            (base (* i 2)))
+        (setf (aref samples base) v
+              (aref samples (1+ base)) v))
       (incf phase phase-increment))
     (output-sound samples sink)))

@@ -5,11 +5,15 @@
 ;; Everything in the network stack uses a single serial queue for the moment...
 (defvar *network-serial-queue*)
 
-;; These three variables are only accessed from the network serial queue
+;; These variables are only accessed from the network serial queue
 ;; and don't need additional synchronization.
 (defvar *receive-sources* (make-hash-table))
 (defvar *boot-source* nil)
 (defvar *interface-config* (make-hash-table))
+(defvar *loopback-mailbox* nil)
+(defvar *loopback-source* nil)
+
+(defconstant +rx-drain-batch-limit+ 64)
 
 (defvar *static-configurations*
   '((t :dhcp) ; match all interfaces
@@ -65,18 +69,38 @@
       (mezzano.network.dns:remove-dns-server dns-server interface))
     (mezzano.network.ip::ifdown interface)))
 
+(defun drain-nic-receive-mailbox (nic)
+  (let ((mbox (mezzano.driver.network-card:receive-mailbox nic)))
+    (dotimes (i +rx-drain-batch-limit+)
+      (let ((packet (mezzano.sync:mailbox-receive mbox :wait-p nil)))
+        (when (not packet)
+          (return))
+        (sys.int::log-and-ignore-errors
+          (mezzano.network.ethernet::receive-ethernet-packet nic packet))))
+    (sys.int::log-and-ignore-errors
+      (mezzano.network.tcp::flush-pending-acks))))
+
+(defun enqueue-loopback-packet (interface packet)
+  (when *loopback-mailbox*
+    (mezzano.sync:mailbox-send (cons interface packet) *loopback-mailbox* :wait-p nil)))
+
+(defun drain-loopback-mailbox ()
+  (let ((mbox *loopback-mailbox*))
+    (dotimes (i +rx-drain-batch-limit+)
+      (let ((item (mezzano.sync:mailbox-receive mbox :wait-p nil)))
+        (when (not item)
+          (return))
+        (sys.int::log-and-ignore-errors
+          (mezzano.network.ethernet::receive-ethernet-packet (car item) (cdr item)))))
+    (sys.int::log-and-ignore-errors
+      (mezzano.network.tcp::flush-pending-acks))))
+
 (defun nic-added (nic)
-  ;; Do receive work for this nic.
+  ;; Drain received packets in batches to avoid per-packet dispatch overhead.
   (let ((source (mezzano.sync.dispatch:make-source
                  (mezzano.driver.network-card:receive-mailbox nic)
                  (lambda ()
-                   (sys.int::log-and-ignore-errors
-                     (let ((packet (mezzano.sync:mailbox-receive
-                                    (mezzano.driver.network-card:receive-mailbox nic)
-                                    :wait-p nil)))
-                       (when packet
-                         (mezzano.network.ethernet::receive-ethernet-packet
-                          nic packet)))))
+                   (drain-nic-receive-mailbox nic))
                  :target *network-serial-queue*)))
     (setf (gethash nic *receive-sources*) source))
   ;; Bring this interface up.
@@ -93,20 +117,23 @@
       (apply #'deconfigure-interface nic (first conf) (rest conf))
       (remhash nic *interface-config*)))
   ;; Stop trying to receive packets on this interface.
-  (mezzano.sync.dispatch:cancel (gethash nic *receive-sources*))
-  (remhash nic *receive-sources*))
+  (let ((src (gethash nic *receive-sources*)))
+    (when src
+      (mezzano.sync.dispatch:cancel src)
+      (remhash nic *receive-sources*))))
 
 (defun network-boot-handler ()
   (mezzano.supervisor:with-snapshot-inhibited ()
     (mezzano.network.tcp::flush-stale-connections)
+    (mezzano.network.arp::flush-arp-cache)
+    (mezzano.network.ip::flush-outstanding-sends)
+    (mezzano.network.dns::flush-dns-cache)
     (mezzano.sync.dispatch:cancel *boot-source*)
     (setf *boot-source* (mezzano.sync.dispatch:make-source
                          (mezzano.supervisor:current-boot-id)
                          'network-boot-handler
                          :target *network-serial-queue*))))
 
-;; ARP expiration disabled.
-;; It's causing the IP layer to drop packets which breaks long-running TCP connections.
 (defun initialize-network-stack ()
   (setf *network-serial-queue* (mezzano.sync.dispatch:make-queue
                                 :name "Main network stack queue"
@@ -114,13 +141,22 @@
                                 ;; Start suspended so tasks aren't run
                                 ;; during initialization.
                                 :suspended t))
+  ;; Create batched loopback receive channel.
+  (setf *loopback-mailbox* (mezzano.sync:make-mailbox :name "Loopback mailbox" :capacity 512)
+        *loopback-source* (mezzano.sync.dispatch:make-source
+                           *loopback-mailbox*
+                           #'drain-loopback-mailbox
+                           :target *network-serial-queue*))
+  ;; Wire ARP expiration timer onto the network serial queue.
+  (setf mezzano.network.arp::*arp-expiration-timer*
+        (mezzano.supervisor:make-timer :name "ARP expiration timer"))
+  (mezzano.sync.dispatch:make-source
+   mezzano.network.arp::*arp-expiration-timer*
+   #'mezzano.network.arp::arp-expiration
+   :target *network-serial-queue*)
   ;; Create sources for NIC addition/removal.
   (let ((nic-add-mailbox (mezzano.sync:make-mailbox :name "NIC add mailbox"))
-        (nic-rem-mailbox (mezzano.sync:make-mailbox :name "NIC rem mailbox"))
-        #+(or)
-        (arp-expiration-timer (mezzano.supervisor:make-timer :name "ARP expiration timer")))
-    #+(or)
-    (setf mezzano.network.arp::*arp-expiration-timer* arp-expiration-timer)
+        (nic-rem-mailbox (mezzano.sync:make-mailbox :name "NIC rem mailbox")))
     (mezzano.sync.dispatch:make-source
      nic-add-mailbox
      (lambda ()
@@ -130,12 +166,6 @@
      nic-rem-mailbox
      (lambda ()
        (nic-removed (mezzano.sync:mailbox-receive nic-rem-mailbox)))
-     :target *network-serial-queue*)
-    #+(or)
-    (mezzano.sync.dispatch:make-source
-     arp-expiration-timer
-     (lambda ()
-       (mezzano.network.arp::arp-expiration))
      :target *network-serial-queue*)
     (mezzano.driver.network-card:add-nic-watchers
      nic-add-mailbox nic-rem-mailbox))
@@ -151,7 +181,7 @@
   (let ((loopback-interface (make-instance 'loopback-interface)))
     (mezzano.network.ip::ifup loopback-interface "127.0.0.1" 8)
     (mezzano.network.ip:add-route "127.0.0.0" 8 loopback-interface))
-  ;; All initialzation work complete, now safe to run tasks.
+  ;; All initialization work complete, now safe to run tasks.
   (mezzano.sync.dispatch:resume *network-serial-queue*))
 
 (defvar *network-dispatch-context*

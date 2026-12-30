@@ -343,6 +343,14 @@
   (/ (bytes-per-block superblock)
      (block-device-sector-size disk)))
 
+(defun read-block-into (disk superblock block-n buffer &optional (n-blocks 1) (offset 0))
+  (let* ((n-sectors (sectors-per-block disk superblock))
+         (sector-n (* n-sectors
+                      (if (= (superblock-log-block-size superblock) 1)
+                          (1+ block-n) block-n))))
+    (block-device-read disk sector-n (* n-blocks n-sectors) buffer :offset offset)
+    buffer))
+
 (defun read-block (disk superblock block-n &optional (n-blocks 1))
   (let* ((n-sectors (sectors-per-block disk superblock))
          (sector-n (* n-sectors
@@ -531,7 +539,7 @@
     (when (> length 32768)
       ;; TODO: support uninitialized extent
       (error "Uninitialized extent not suported"))
-    (make-extent :n-block (sys.int::ub16ref/le inode-block offset)
+    (make-extent :n-block (sys.int::ub32ref/le inode-block offset)
                  :length length
                  :start-block (logior (ash (sys.int::ub16ref/le inode-block (+ 6 offset)) 32)
                                       (sys.int::ub32ref/le inode-block (+ 8 offset))))))
@@ -573,12 +581,110 @@
                  (never (zerop block-n))
                  (follow-pointer disk superblock block-n fn indirection))))))
 
+(defun zero-block (superblock)
+  (make-array (bytes-per-block superblock) :element-type '(unsigned-byte 8) :initial-element 0))
+
+(defun find-extent-phys-block (disk superblock node-bytes logical-block)
+  "Look up LOGICAL-BLOCK in an ext4 extent tree node. Returns physical block or NIL (sparse hole)."
+  (let* ((hdr (read-extent-header node-bytes))
+         (entries (extent-header-entries hdr))
+         (depth (extent-header-depth hdr)))
+    (if (zerop depth)
+        ;; Leaf node: 12-byte ext4_extent entries
+        (loop for i below entries
+              for off = (+ 12 (* i 12))
+              for ee-block = (sys.int::ub32ref/le node-bytes off)
+              for raw-len = (sys.int::ub16ref/le node-bytes (+ off 4))
+              for ee-len = (if (> raw-len 32768) (- raw-len 32768) raw-len)
+              when (and (<= ee-block logical-block)
+                        (< logical-block (+ ee-block ee-len)))
+              return (if (> raw-len 32768)
+                         nil ; unwritten/zeroed extent
+                         (+ (logior (ash (sys.int::ub16ref/le node-bytes (+ off 6)) 32)
+                                    (sys.int::ub32ref/le node-bytes (+ off 8)))
+                            (- logical-block ee-block))))
+        ;; Internal index node: 12-byte ext4_extent_idx entries (sorted by ei_block)
+        (let ((child-phys nil))
+          (loop for i below entries
+                for off = (+ 12 (* i 12))
+                for ei-block = (sys.int::ub32ref/le node-bytes off)
+                if (<= ei-block logical-block)
+                  do (setf child-phys
+                           (logior (ash (sys.int::ub16ref/le node-bytes (+ off 8)) 32)
+                                   (sys.int::ub32ref/le node-bytes (+ off 4))))
+                else
+                  do (return))
+          (when (and child-phys (plusp child-phys))
+            (find-extent-phys-block disk superblock
+                                    (read-block disk superblock child-phys)
+                                    logical-block))))))
+
+(defun find-indirect-phys-block (disk superblock inode-block logical-block)
+  "O(1) direct / single / double / triple indirect lookup for ext2/ext3/ext4.
+Returns physical block number, or 0 for sparse holes."
+  (let* ((ptrs-per-block (truncate (bytes-per-block superblock) 4))
+         (p2 (* ptrs-per-block ptrs-per-block)))
+    (cond
+      ((< logical-block 12)
+       (sys.int::ub32ref/le inode-block (* logical-block 4)))
+      ((< logical-block (+ 12 ptrs-per-block))
+       (let ((ind1 (sys.int::ub32ref/le inode-block 48)))
+         (if (zerop ind1)
+             0
+             (let ((b1 (read-block disk superblock ind1)))
+               (sys.int::ub32ref/le b1 (* (- logical-block 12) 4))))))
+      ((< logical-block (+ 12 ptrs-per-block p2))
+       (let ((ind2 (sys.int::ub32ref/le inode-block 52)))
+         (if (zerop ind2)
+             0
+             (multiple-value-bind (i1 i2)
+                 (floor (- logical-block 12 ptrs-per-block) ptrs-per-block)
+               (let* ((b1 (read-block disk superblock ind2))
+                      (ind1 (sys.int::ub32ref/le b1 (* i1 4))))
+                 (if (zerop ind1)
+                     0
+                     (let ((b2 (read-block disk superblock ind1)))
+                       (sys.int::ub32ref/le b2 (* i2 4)))))))))
+      (t
+       (let ((ind3 (sys.int::ub32ref/le inode-block 56)))
+         (if (zerop ind3)
+             0
+             (multiple-value-bind (i1 rem)
+                 (floor (- logical-block 12 ptrs-per-block p2) p2)
+               (multiple-value-bind (i2 i3)
+                   (floor rem ptrs-per-block)
+                 (let* ((b1 (read-block disk superblock ind3))
+                        (ind2 (sys.int::ub32ref/le b1 (* i1 4))))
+                   (if (zerop ind2)
+                       0
+                       (let* ((b2 (read-block disk superblock ind2))
+                              (ind1 (sys.int::ub32ref/le b2 (* i2 4))))
+                         (if (zerop ind1)
+                             0
+                             (let ((b3 (read-block disk superblock ind1)))
+                               (sys.int::ub32ref/le b3 (* i3 4)))))))))))))))
+
 (defun read-block-n (disk superblock inode block-n)
-  (let ((n -1))
-    (do-file #'(lambda (block)
-                 (when (= (incf n) block-n)
-                   (return-from read-block-n block)))
-      disk superblock inode)))
+  (let ((inode-block (inode-block inode))
+        (inode-flags (inode-flags inode)))
+    (cond
+      ((and (logbitp +incompat-extents+ (superblock-feature-incompat superblock))
+            (logbitp +extents-flag+ inode-flags))
+       (let ((phys (find-extent-phys-block disk superblock inode-block block-n)))
+         (if (and phys (plusp phys))
+             (read-block disk superblock phys)
+             (zero-block superblock))))
+      ((logbitp +inline-data-flag+ inode-flags)
+       (if (zerop block-n)
+           (let ((z (zero-block superblock)))
+             (replace z inode-block)
+             z)
+           (zero-block superblock)))
+      (t
+       (let ((phys (find-indirect-phys-block disk superblock inode-block block-n)))
+         (if (plusp phys)
+             (read-block disk superblock phys)
+             (zero-block superblock)))))))
 
 (defmacro do-files ((arg var) disk superblock inode finally &body body)
   `(unless (do-file (lambda (,arg)
@@ -760,22 +866,261 @@
                     (return-from find-file
                       (read-inode disk superblock bgdt (linked-directory-entry-inode directory-entry))))))))))
 
+(defstruct ext-block-cache
+  (ind1-num -1 :type integer)
+  (ind1-buf nil)
+  (ind2-num -1 :type integer)
+  (ind2-buf nil)
+  (ind3-num -1 :type integer)
+  (ind3-buf nil)
+  (ext-num -1 :type integer)
+  (ext-buf nil))
+
 (defclass ext-file-stream (file-cache-stream)
   ((pathname :initarg :pathname :reader file-stream-pathname)
    (host :initarg :host :reader host)
    (file-inode :initarg :file-inode :accessor file-inode)
-   (abort-action :initarg :abort-action :accessor abort-action)))
+   (abort-action :initarg :abort-action :accessor abort-action)
+   (block-cache :initform nil :accessor ext-stream-block-cache)))
 
 (defclass ext-file-character-stream (ext-file-stream
                                      file-cache-character-stream)
   ())
 
+(defun ensure-ext-block-cache (stream)
+  (if (and (slot-boundp stream 'block-cache)
+           (ext-stream-block-cache stream))
+      (ext-stream-block-cache stream)
+      (setf (ext-stream-block-cache stream) (make-ext-block-cache))))
+
+(defun read-cached-ind1 (disk superblock cache block-n)
+  (if (and (= block-n (ext-block-cache-ind1-num cache))
+           (ext-block-cache-ind1-buf cache))
+      (ext-block-cache-ind1-buf cache)
+      (let ((buf (or (ext-block-cache-ind1-buf cache)
+                     (setf (ext-block-cache-ind1-buf cache)
+                           (make-array (bytes-per-block superblock)
+                                       :element-type '(unsigned-byte 8))))))
+        (read-block-into disk superblock block-n buf)
+        (setf (ext-block-cache-ind1-num cache) block-n)
+        buf)))
+
+(defun read-cached-ind2 (disk superblock cache block-n)
+  (if (and (= block-n (ext-block-cache-ind2-num cache))
+           (ext-block-cache-ind2-buf cache))
+      (ext-block-cache-ind2-buf cache)
+      (let ((buf (or (ext-block-cache-ind2-buf cache)
+                     (setf (ext-block-cache-ind2-buf cache)
+                           (make-array (bytes-per-block superblock)
+                                       :element-type '(unsigned-byte 8))))))
+        (read-block-into disk superblock block-n buf)
+        (setf (ext-block-cache-ind2-num cache) block-n)
+        buf)))
+
+(defun read-cached-ind3 (disk superblock cache block-n)
+  (if (and (= block-n (ext-block-cache-ind3-num cache))
+           (ext-block-cache-ind3-buf cache))
+      (ext-block-cache-ind3-buf cache)
+      (let ((buf (or (ext-block-cache-ind3-buf cache)
+                     (setf (ext-block-cache-ind3-buf cache)
+                           (make-array (bytes-per-block superblock)
+                                       :element-type '(unsigned-byte 8))))))
+        (read-block-into disk superblock block-n buf)
+        (setf (ext-block-cache-ind3-num cache) block-n)
+        buf)))
+
+(defun read-cached-ext (disk superblock cache block-n)
+  (if (and (= block-n (ext-block-cache-ext-num cache))
+           (ext-block-cache-ext-buf cache))
+      (ext-block-cache-ext-buf cache)
+      (let ((buf (or (ext-block-cache-ext-buf cache)
+                     (setf (ext-block-cache-ext-buf cache)
+                           (make-array (bytes-per-block superblock)
+                                       :element-type '(unsigned-byte 8))))))
+        (read-block-into disk superblock block-n buf)
+        (setf (ext-block-cache-ext-num cache) block-n)
+        buf)))
+
+(defun find-extent-phys-block-cached (disk superblock cache node-bytes logical-block)
+  (let* ((hdr (read-extent-header node-bytes))
+         (entries (extent-header-entries hdr))
+         (depth (extent-header-depth hdr)))
+    (if (zerop depth)
+        (loop for i below entries
+              for off = (+ 12 (* i 12))
+              for ee-block = (sys.int::ub32ref/le node-bytes off)
+              for raw-len = (sys.int::ub16ref/le node-bytes (+ off 4))
+              for ee-len = (if (> raw-len 32768) (- raw-len 32768) raw-len)
+              when (and (<= ee-block logical-block)
+                        (< logical-block (+ ee-block ee-len)))
+              return (if (> raw-len 32768)
+                         nil
+                         (+ (logior (ash (sys.int::ub16ref/le node-bytes (+ off 6)) 32)
+                                    (sys.int::ub32ref/le node-bytes (+ off 8)))
+                            (- logical-block ee-block))))
+        (let ((child-phys nil))
+          (loop for i below entries
+                for off = (+ 12 (* i 12))
+                for ei-block = (sys.int::ub32ref/le node-bytes off)
+                if (<= ei-block logical-block)
+                  do (setf child-phys
+                           (logior (ash (sys.int::ub16ref/le node-bytes (+ off 8)) 32)
+                                   (sys.int::ub32ref/le node-bytes (+ off 4))))
+                else
+                  do (return))
+          (when (and child-phys (plusp child-phys))
+            (find-extent-phys-block-cached disk superblock cache
+                                           (read-cached-ext disk superblock cache child-phys)
+                                           logical-block))))))
+
+(defun find-indirect-phys-block-cached (disk superblock cache inode-block logical-block)
+  "O(1) cached direct/single/double/triple indirect lookup (zero per-block allocation)."
+  (let* ((ptrs-per-block (truncate (bytes-per-block superblock) 4))
+         (p2 (* ptrs-per-block ptrs-per-block)))
+    (cond
+      ((< logical-block 12)
+       (sys.int::ub32ref/le inode-block (* logical-block 4)))
+      ((< logical-block (+ 12 ptrs-per-block))
+       (let ((ind1 (sys.int::ub32ref/le inode-block 48)))
+         (if (zerop ind1)
+             0
+             (let ((b1 (read-cached-ind1 disk superblock cache ind1)))
+               (sys.int::ub32ref/le b1 (* (- logical-block 12) 4))))))
+      ((< logical-block (+ 12 ptrs-per-block p2))
+       (let ((ind2 (sys.int::ub32ref/le inode-block 52)))
+         (if (zerop ind2)
+             0
+             (multiple-value-bind (i1 i2)
+                 (floor (- logical-block 12 ptrs-per-block) ptrs-per-block)
+               (let* ((b1 (read-cached-ind2 disk superblock cache ind2))
+                      (ind1 (sys.int::ub32ref/le b1 (* i1 4))))
+                 (if (zerop ind1)
+                     0
+                     (let ((b2 (read-cached-ind1 disk superblock cache ind1)))
+                       (sys.int::ub32ref/le b2 (* i2 4)))))))))
+      (t
+       (let ((ind3 (sys.int::ub32ref/le inode-block 56)))
+         (if (zerop ind3)
+             0
+             (multiple-value-bind (i1 rem)
+                 (floor (- logical-block 12 ptrs-per-block p2) p2)
+               (multiple-value-bind (i2 i3)
+                   (floor rem ptrs-per-block)
+                 (let* ((b1 (read-cached-ind3 disk superblock cache ind3))
+                        (ind2 (sys.int::ub32ref/le b1 (* i1 4))))
+                   (if (zerop ind2)
+                       0
+                       (let* ((b2 (read-cached-ind2 disk superblock cache ind2))
+                              (ind1 (sys.int::ub32ref/le b2 (* i2 4))))
+                         (if (zerop ind1)
+                             0
+                             (let ((b3 (read-cached-ind1 disk superblock cache ind1)))
+                               (sys.int::ub32ref/le b3 (* i3 4)))))))))))))))
+
+(defun resolve-stream-phys-block (disk superblock inode cache block-n)
+  (let ((inode-block (inode-block inode))
+        (inode-flags (inode-flags inode)))
+    (cond
+      ((and (logbitp +incompat-extents+ (superblock-feature-incompat superblock))
+            (logbitp +extents-flag+ inode-flags))
+       (find-extent-phys-block-cached disk superblock cache inode-block block-n))
+      ((logbitp +inline-data-flag+ inode-flags)
+       :inline)
+      (t
+       (find-indirect-phys-block-cached disk superblock cache inode-block block-n)))))
+
 (defmethod read-file-block ((stream ext-file-stream) block-n)
-  (let ((host (host stream)))
-    (read-block-n (file-host-mount-device host)
-                  (superblock host)
-                  (file-inode stream)
-                  block-n)))
+  (let* ((host (host stream))
+         (disk (file-host-mount-device host))
+         (superblock (superblock host))
+         (inode (file-inode stream))
+         (bsize (bytes-per-block superblock))
+         (cache (ensure-ext-block-cache stream))
+         (buf (mezzano.file-system-cache::file-%buffer stream)))
+    (unless (and buf (= (length buf) bsize))
+      (setf buf (make-array bsize :element-type '(unsigned-byte 8))
+            (mezzano.file-system-cache::file-%buffer stream) buf))
+    (let ((phys (resolve-stream-phys-block disk superblock inode cache block-n)))
+      (cond
+        ((eq phys :inline)
+         (fill buf 0)
+         (when (zerop block-n)
+           (replace buf (inode-block inode)))
+         buf)
+        ((and phys (plusp phys))
+         (read-block-into disk superblock phys buf))
+        (t
+         (fill buf 0)
+         buf)))))
+
+(defmethod mezzano.gray:stream-read-sequence ((stream ext-file-stream) sequence &optional (start 0) end)
+  (when (or (typep stream 'ext-file-character-stream)
+            (not (typep sequence '(simple-array (unsigned-byte 8) (*)))))
+    (return-from mezzano.gray:stream-read-sequence (call-next-method)))
+  (let* ((host (host stream))
+         (disk (file-host-mount-device host))
+         (superblock (superblock host))
+         (inode (file-inode stream))
+         (cache (ensure-ext-block-cache stream))
+         (end (or end (length sequence)))
+         (block-size (mezzano.file-system-cache::file-%block-size stream))
+         (file-len (mezzano.file-system-cache::file-%length stream))
+         (pos (mezzano.file-system-cache::file-%position stream))
+         (dst-idx start))
+    (loop while (and (< dst-idx end) (< pos file-len)) do
+      (multiple-value-bind (block-n block-offset)
+          (floor pos block-size)
+        (let* ((avail-in-file (- file-len pos))
+               (need (- end dst-idx))
+               (max-take (min avail-in-file need)))
+          (if (and (zerop block-offset)
+                   (>= max-take block-size))
+              ;; Fast path: coalesce contiguous physical blocks and read directly into SEQUENCE!
+              (let ((phys0 (resolve-stream-phys-block disk superblock inode cache block-n)))
+                (cond
+                  ((and (integerp phys0) (plusp phys0))
+                   (let* ((max-blocks (min 16 (truncate max-take block-size)))
+                          (run 1))
+                     (loop while (< run max-blocks)
+                           for next-phys = (resolve-stream-phys-block disk superblock inode cache (+ block-n run))
+                           while (eql next-phys (+ phys0 run))
+                           do (incf run))
+                     (read-block-into disk superblock phys0 sequence run dst-idx)
+                     (let ((bytes (* run block-size)))
+                       (incf dst-idx bytes)
+                       (incf pos bytes)
+                       (setf (mezzano.file-system-cache::file-%position stream) pos))))
+                  ((or (null phys0) (eql phys0 0))
+                   (fill sequence 0 :start dst-idx :end (+ dst-idx block-size))
+                   (incf dst-idx block-size)
+                   (incf pos block-size)
+                   (setf (mezzano.file-system-cache::file-%position stream) pos))
+                  (t
+                   ;; Inline data fallback
+                   (when (/= block-n (mezzano.file-system-cache::file-%block-n stream))
+                     (setf (mezzano.file-system-cache::file-%block-n stream) block-n
+                           (mezzano.file-system-cache::file-%buffer stream) (read-file-block stream block-n)))
+                   (let ((take (min (- block-size block-offset) max-take)))
+                     (replace sequence (mezzano.file-system-cache::file-%buffer stream)
+                              :start1 dst-idx :end1 (+ dst-idx take)
+                              :start2 block-offset :end2 (+ block-offset take))
+                     (incf dst-idx take)
+                     (incf pos take)
+                     (setf (mezzano.file-system-cache::file-%position stream) pos)))))
+              ;; Partial leading/trailing block: use stream's cached single-block buffer
+              (progn
+                (when (/= block-n (mezzano.file-system-cache::file-%block-n stream))
+                  (setf (mezzano.file-system-cache::file-%block-n stream) block-n
+                        (mezzano.file-system-cache::file-%buffer stream) (read-file-block stream block-n)))
+                (let ((take (min (- block-size block-offset) max-take)))
+                  (when (<= take 0) (return))
+                  (replace sequence (mezzano.file-system-cache::file-%buffer stream)
+                           :start1 dst-idx :end1 (+ dst-idx take)
+                           :start2 block-offset :end2 (+ block-offset take))
+                  (incf dst-idx take)
+                  (incf pos take)
+                  (setf (mezzano.file-system-cache::file-%position stream) pos)))))))
+    dst-idx))
 
 (defmethod write-file-block ((stream ext-file-stream) buffer block-n)
   nil)
@@ -832,7 +1177,7 @@
 
 (defmethod probe-using-host ((host ext4-host) pathname)
   (multiple-value-bind (inode) (find-file host pathname)
-    (if inode t nil)))
+    (if inode pathname nil)))
 
 (defmethod directory-using-host ((host ext4-host) pathname &key)
   (let ((inode (find-file host pathname))
