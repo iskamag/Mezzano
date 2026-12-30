@@ -11,17 +11,23 @@
                     (:gpu :mezzano.supervisor.virtio-gpu)
                     (:ext :mezzano.extensions)
                     (:sup :mezzano.supervisor))
-  (:export #:test-clear
+  (:export #:test-texture-transfer
+           #:test-clear
+           #:test-clear-exclusive
            #:test-triangle
            #:test-spin
            #:test-cube
            #:test-texture
+           #:demo-shader
+           #:demo-shadertoy
+           #:demo-cdak
+           #:demo-exclusive
            #:demo))
 
 (in-package :mezzano.gui.virgl.test)
 
 ;;; Demo framework.
-(defmacro with-demo-gui ((context window-texture &key title (width 800) (height 600)) &body body)
+(defmacro with-windowed-demo-gui ((context window-texture &key title (width 800) (height 600)) &body body)
   (let ((width-sym (gensym "WIDTH"))
         (height-sym (gensym "HEIGHT"))
         (window (gensym "WINDOW"))
@@ -65,27 +71,78 @@
                    (catch 'quit
                      ,@body))))))))))
 
+(defmacro with-demo-gui ((context texture &key title (width 800) (height 600) exclusive) &body body)
+  (let ((mailbox (gensym "MAILBOX")))
+    `(if ,exclusive
+         (let ((,mailbox (sync:make-mailbox :capacity 50)))
+           (virgl:with-exclusive-scanout (,mailbox ,context ,texture :name ',title)
+             (macrolet ((window-loop (&body forms)
+                          `(loop
+                             (progn ,@forms)
+                             (window-loop-process-events ,',mailbox nil)
+                             (virgl:scanout-flush ,',texture 0 0
+                                                 (virgl:width ,',texture)
+                                                 (virgl:height ,',texture))
+                             (sleep 1/60))))
+               (catch 'quit ,@body))))
+         (with-windowed-demo-gui (,context ,texture :title ,title :width ,width :height ,height)
+           ,@body))))
+
 (defmacro window-loop (&body body)
   (declare (ignore body))
   (error "WINDOW-LOOP must only be used within WITH-DEMO-GUI"))
 
-(defun window-loop-process-events (mailbox frame)
+(defmacro with-exclusive-demo-gui ((mailbox context scanout-surface scanout-texture &key title) &body body)
+  `(let ((,mailbox (sync:make-mailbox :capacity 50)))
+     (virgl:with-exclusive-scanout (,mailbox ,context ,scanout-texture :name ,title)
+       (virgl:with-resource (,scanout-surface (virgl:make-surface ,context ,scanout-texture))
+         (catch 'quit
+           ,@body)))))
+
+(defun window-loop-process-events (mailbox frame &key return-on-quit)
   (loop
-     (let ((evt (sync:mailbox-receive mailbox :wait-p nil)))
-       (when (not evt) (return))
-       (typecase evt
-         ((or comp:quit-event comp:window-close-event)
-          (throw 'quit nil))
-         (comp:window-activation-event
-          (setf (widgets:activep frame) (comp:state evt))
-          (widgets:draw-frame frame))
-         (comp:mouse-event
-          (handler-case
-              (widgets:frame-mouse-event frame evt)
-            (widgets:close-button-clicked ()
-              (throw 'quit nil))))))))
+    for evt = (sync:mailbox-receive mailbox :wait-p nil)
+    while evt
+    do (flet ((quit ()
+                (if return-on-quit
+                    (return-from window-loop-process-events t)
+                    (throw 'quit nil))))
+         (typecase evt
+           ((or comp:quit-event comp:window-close-event)
+            (quit))
+           (comp:key-event
+            (when (and (not (comp:key-releasep evt))
+                       (member (comp:key-key evt) '(#\q #\Q #\Esc)))
+              (quit)))
+           (comp:window-activation-event
+            (when frame
+              (setf (widgets:activep frame) (comp:state evt))
+              (widgets:draw-frame frame)))
+           (comp:mouse-event
+            (when frame
+              (handler-case
+                  (widgets:frame-mouse-event frame evt)
+                (widgets:close-button-clicked () (quit))))))))
+  nil)
 
 ;;; The tests.
+
+(defun test-texture-transfer ()
+  "Check a native virgl upload and readback without opening a window."
+  (virgl:with-context (context :name "Texture transfer test")
+    (virgl:with-resource (texture (virgl:make-texture context :r8g8b8a8-unorm '(64 64)
+                                                      :render-target t))
+      (let ((pixels (make-array (* 64 64) :element-type '(unsigned-byte 32)
+                                          :memory (virgl:resource-dma-buffer texture))))
+        (dotimes (i (length pixels))
+          (setf (aref pixels i) (logior #xFF800000 i)))
+        (virgl:transfer-to-gpu texture)
+        ;; A failed host transfer can still return OK_NODATA. Make sure
+        ;; readback actually replaces every pixel in the guest backing.
+        (fill pixels 0)
+        (virgl:transfer-from-gpu texture)
+        (dotimes (i (length pixels) t)
+          (assert (= (aref pixels i) (logior #xFF800000 i))))))))
 
 (defun test-clear (&optional (red 0.25) (green 0.33) (blue 0.66))
   "Clear the window."
@@ -102,6 +159,22 @@
       (virgl:command-buffer-finalize cmd-buf)
       (virgl:command-buffer-submit cmd-buf)
       (window-loop))))
+
+(defun test-clear-exclusive (&optional (red 0.25) (green 0.33) (blue 0.66))
+  "Clear the fullscreen scanout directly, bypassing the compositor."
+  (with-exclusive-demo-gui (mailbox context scanout-surface scanout-texture :title "Clear test exclusive")
+    (let ((cmd-buf (virgl:make-command-buffer context)))
+      (virgl:add-command-set-framebuffer-state cmd-buf nil scanout-surface)
+      (virgl:add-command-clear
+       cmd-buf :color red green blue 1.0 0.0d0 0)
+      (virgl:command-buffer-finalize cmd-buf)
+      (virgl:command-buffer-submit cmd-buf))
+    (loop
+       (window-loop-process-events mailbox nil)
+       (virgl:scanout-flush scanout-texture 0 0
+                           (virgl:width scanout-texture)
+                           (virgl:height scanout-texture))
+       (sleep 1/60))))
 
 (defun test-triangle ()
   "Draw a simple triangle."
@@ -575,6 +648,243 @@
                      (or *load-pathname*
                          *default-pathname-defaults*)))))
 
+(defun demo-shader (shader-path &key token-count-path)
+  "Load and run an external fragment shader on the exclusive scanout. Press q to quit."
+  (let ((shader-path (pathname shader-path))
+        (token-count-path (and token-count-path (pathname token-count-path)))
+        (mailbox (sync:make-mailbox :capacity 50)))
+    (virgl:with-exclusive-scanout (mailbox context scanout-texture :name "Shader demo")
+      (catch 'quit
+        (let ((test-data '(-1.0 -1.0 0.0 1.0
+                           1.0 -1.0 0.0 1.0
+                           1.0 1.0 0.0 1.0
+                           -1.0 1.0 0.0 1.0))
+              (test-indices '(0 1 2 0 2 3))
+              (width (virgl:width scanout-texture))
+              (height (virgl:height scanout-texture)))
+          (virgl:with-resources ((vertex-buffer (virgl:make-vertex-buffer context (* (length test-data) 4) :name "Shader demo vertex buffer"))
+                                 (index-buffer (virgl:make-index-buffer context (* (length test-indices) 2) :name "Shader demo index buffer"))
+                                 (rt-texture (virgl:make-texture context
+                                                                 (virgl::texture-format scanout-texture)
+                                                                 (list width height)
+                                                                 :name "Shader demo render target"
+                                                                 :render-target t
+                                                                 :host-only t)))
+            (let* ((vertex-dma-buf (virgl:resource-dma-buffer vertex-buffer))
+                   (vertex-buf (make-array (sup:dma-buffer-length vertex-dma-buf)
+                                           :element-type '(unsigned-byte 8)
+                                           :fill-pointer 0
+                                           :memory vertex-dma-buf)))
+              (dolist (val test-data)
+                (virgl::vector-push-extend-single/le val vertex-buf))
+              (virgl:transfer-to-gpu vertex-buffer))
+            (let* ((index-dma-buf (virgl:resource-dma-buffer index-buffer))
+                   (index-buf (make-array (sup:dma-buffer-length index-dma-buf)
+                                          :element-type '(unsigned-byte 8)
+                                          :fill-pointer 0
+                                          :memory index-dma-buf)))
+              (dolist (val test-indices)
+                (virgl::vector-push-extend-ub16/le val index-buf))
+              (virgl:transfer-to-gpu index-buffer))
+            (virgl:with-object (rt-surface (virgl:make-surface context rt-texture :name "Shader demo RT surface"))
+              (let* ((vertex-shader (virgl:make-shader context
+                                                       :vertex
+                                                       '((tgsi:dcl (:in 0))
+                                                         (tgsi:dcl (:out 0) :position)
+                                                         (tgsi:mov (:out 0) (:in 0))
+                                                         (tgsi:end))))
+                     (fragment-shader (virgl:make-shader-from-tgsi-file context
+                                                                        :fragment
+                                                                        shader-path
+                                                                        :name "External fragment shader"
+                                                                        :token-count-path token-count-path))
+                     (vertex-elements (virgl:make-vertex-elements context nil '(0 0 0 :r32g32b32a32-float)))
+                     (blend (virgl:make-blend context :colormask :rgba))
+                     (rasterizer (virgl:make-rasterizer context
+                                                        :front-ccw t
+                                                        :cull-face :none))
+                     (dsa (virgl:make-dsa context
+                                          :depth-enabled nil
+                                          :depth-writemask nil
+                                          :depth-func :always))
+                     (setup-cmd-buf (virgl:make-command-buffer context)))
+                (virgl:add-command-set-framebuffer-state setup-cmd-buf nil rt-surface)
+                (virgl:add-command-set-viewport-state
+                 setup-cmd-buf
+                 (/ width 2.0) (/ height 2.0) 0.5
+                 (/ width 2.0) (/ height 2.0) 0.5)
+                (virgl:add-command-set-vertex-buffers setup-cmd-buf `(16 0 ,vertex-buffer))
+                (virgl:add-command-bind-vertex-elements setup-cmd-buf vertex-elements)
+                (virgl:add-command-bind-shader setup-cmd-buf vertex-shader)
+                (virgl:add-command-bind-shader setup-cmd-buf fragment-shader)
+                (virgl:add-command-bind-blend setup-cmd-buf blend)
+                (virgl:add-command-bind-rasterizer setup-cmd-buf rasterizer)
+                (virgl:add-command-bind-dsa setup-cmd-buf dsa)
+                (virgl:add-command-set-index-buffer setup-cmd-buf index-buffer 2 0)
+                (virgl:command-buffer-finalize setup-cmd-buf)
+                (virgl:command-buffer-submit setup-cmd-buf)
+                (let ((cmd-buf (virgl:make-command-buffer context))
+                      (start-time (get-internal-real-time)))
+                  (loop
+                     (when (window-loop-process-events mailbox nil :return-on-quit t)
+                       (return))
+                     (virgl:command-buffer-reset cmd-buf)
+                     ;; Feed resolution.x, resolution.y, unused.z, time.
+                     (virgl:add-command-set-constant-buffer
+                      cmd-buf :fragment
+                      (float width 0.0f0)
+                      (float height 0.0f0)
+                      0.0f0
+                      (/ (- (get-internal-real-time) start-time)
+                         (float internal-time-units-per-second 0.0f0)))
+                     (virgl:add-command-draw-vbo cmd-buf 0 (length test-indices) :triangles :indexed t)
+                     ;; Copy completed offscreen frame to live scanout before flushing.
+                     (virgl::add-command-resource-copy-region
+                      cmd-buf
+                      scanout-texture 0 0 0 0
+                      rt-texture 0 0 0 0
+                      width height 1)
+                     (virgl:command-buffer-finalize cmd-buf)
+                     (virgl:command-buffer-submit cmd-buf)
+                     (virgl:scanout-flush scanout-texture 0 0 width height)
+                     (sleep 1/60)))))))))))
+
+(defparameter *starfield-shader-path*
+  #p"SYS:SOURCE;GUI;VIRGL;SHADERS;STARFIELD.TGSI"
+  "Bundled Shadertoy fragment shader compiled with tools/shadertoy-to-tgsi.")
+
+(defun demo-shadertoy (&optional (shader-path *starfield-shader-path*) &key token-count-path)
+  "Run a Shadertoy-style fragment shader fullscreen. Press q to quit.
+SHADER-PATH defaults to the bundled starfield shader. The shader is expected
+to define mainImage() and may use iResolution, iTime and iMouse; compile it
+with tools/shadertoy-to-tgsi."
+  (demo-shader shader-path :token-count-path token-count-path))
+
+(defun demo-cdak (pass1-path pass2-path &key pass1-token-count-path pass2-token-count-path)
+  "Run the two-pass cdak shader demo. Pass 2 samples pass 1 via iChannel0. Press q to quit."
+  (let ((pass1-path (pathname pass1-path))
+        (pass1-token-count-path (and pass1-token-count-path (pathname pass1-token-count-path)))
+        (pass2-path (pathname pass2-path))
+        (pass2-token-count-path (and pass2-token-count-path (pathname pass2-token-count-path))))
+    (with-exclusive-demo-gui (mailbox context scanout-surface scanout-texture :title "cdak demo")
+      (let ((test-data '(-1.0 -1.0 0.0 1.0
+                         1.0 -1.0 0.0 1.0
+                         1.0 1.0 0.0 1.0
+                         -1.0 1.0 0.0 1.0))
+            (test-indices '(0 1 2 0 2 3)))
+        (virgl:with-resources ((vertex-buffer (virgl:make-vertex-buffer context (* (length test-data) 4) :name "cdak vertex buffer"))
+                               (index-buffer (virgl:make-index-buffer context (* (length test-indices) 2) :name "cdak index buffer"))
+                               (sampler-state (virgl:make-sampler-state context :name "cdak sampler")))
+          (virgl:with-resource (history-texture (virgl:make-texture context :r32g32b32a32-float
+                                                                     (list (virgl:width scanout-texture) (virgl:height scanout-texture))
+                                                                     :name "cdak history texture"
+                                                                     :render-target t))
+            (virgl:with-resource (output-texture (virgl:make-texture context :r32g32b32a32-float
+                                                                    (list (virgl:width scanout-texture) (virgl:height scanout-texture))
+                                                                    :name "cdak output texture"
+                                                                    :render-target t))
+              (virgl:with-resources ((history-surface (virgl:make-surface context history-texture :name "cdak history surface"))
+                                     (output-surface (virgl:make-surface context output-texture :name "cdak output surface"))
+                                     (history-view (virgl:make-sampler-view context history-texture :name "cdak history view"))
+                                     (output-view (virgl:make-sampler-view context output-texture :name "cdak output view"))
+                                     (vertex-shader (virgl:make-shader context
+                                                                       :vertex
+                                                                       '((tgsi:dcl (:in 0))
+                                                                         (tgsi:dcl (:out 0) :position)
+                                                                         (tgsi:mov (:out 0) (:in 0))
+                                                                         (tgsi:end))))
+                                     (fragment-shader-1 (virgl:make-shader-from-tgsi-file context :fragment pass1-path
+                                                                                          :name "cdak pass1"
+                                                                                          :token-count-path pass1-token-count-path))
+                                     (fragment-shader-2 (virgl:make-shader-from-tgsi-file context :fragment pass2-path
+                                                                                          :name "cdak pass2"
+                                                                                          :token-count-path pass2-token-count-path))
+                                     (vertex-elements (virgl:make-vertex-elements context nil '(0 0 0 :r32g32b32a32-float)))
+                                     (blend (virgl:make-blend context :colormask :rgba))
+                                     (setup-cmd-buf (virgl:make-command-buffer context))
+                                     (init-cmd-buf (virgl:make-command-buffer context))
+                                     (pass1-cmd-buf (virgl:make-command-buffer context))
+                                     (pass2-cmd-buf (virgl:make-command-buffer context)))
+                (let* ((vertex-dma-buf (virgl:resource-dma-buffer vertex-buffer))
+                       (vertex-buf (make-array (sup:dma-buffer-length vertex-dma-buf)
+                                               :element-type '(unsigned-byte 8)
+                                               :fill-pointer 0
+                                               :memory vertex-dma-buf)))
+                  (dolist (val test-data)
+                    (virgl::vector-push-extend-single/le val vertex-buf))
+                  (virgl:transfer-to-gpu vertex-buffer))
+                (let* ((index-dma-buf (virgl:resource-dma-buffer index-buffer))
+                       (index-buf (make-array (sup:dma-buffer-length index-dma-buf)
+                                              :element-type '(unsigned-byte 8)
+                                              :fill-pointer 0
+                                              :memory index-dma-buf)))
+                  (dolist (val test-indices)
+                    (virgl::vector-push-extend-ub16/le val index-buf))
+                  (virgl:transfer-to-gpu index-buffer))
+                (virgl:add-command-set-viewport-state
+                 setup-cmd-buf
+                 (/ (virgl:width scanout-texture) 2.0) (/ (virgl:height scanout-texture) 2.0) 0.5
+                 (/ (virgl:width scanout-texture) 2.0) (/ (virgl:height scanout-texture) 2.0) 0.5)
+                (virgl:add-command-set-vertex-buffers setup-cmd-buf `(16 0 ,vertex-buffer))
+                (virgl:add-command-bind-vertex-elements setup-cmd-buf vertex-elements)
+                (virgl:add-command-bind-blend setup-cmd-buf blend)
+                (virgl:add-command-set-index-buffer setup-cmd-buf index-buffer 2 0)
+                (virgl:command-buffer-finalize setup-cmd-buf)
+                (virgl:command-buffer-submit setup-cmd-buf)
+                ;; Clear both temporal buffers so the first feedback sample is defined.
+                (dolist (surface (list history-surface output-surface))
+                  (virgl:command-buffer-reset init-cmd-buf)
+                  (virgl:add-command-set-framebuffer-state init-cmd-buf nil surface)
+                  (virgl:add-command-clear init-cmd-buf :color 0.0 0.0 0.0 1.0 0.0d0 0)
+                  (virgl:command-buffer-finalize init-cmd-buf)
+                  (virgl:command-buffer-submit init-cmd-buf))
+                (let ((previous-surface history-surface)
+                      (current-surface output-surface)
+                      (previous-view history-view)
+                      (current-view output-view)
+                      (start-time (get-internal-real-time)))
+                  (loop
+                     (when (window-loop-process-events mailbox nil :return-on-quit t)
+                       (return))
+                     (virgl:command-buffer-reset pass1-cmd-buf)
+                     (virgl:add-command-set-framebuffer-state pass1-cmd-buf nil current-surface)
+                     (virgl:add-command-bind-shader pass1-cmd-buf vertex-shader)
+                     (virgl:add-command-bind-shader pass1-cmd-buf fragment-shader-1)
+                     (virgl:add-command-bind-sampler-states pass1-cmd-buf :fragment 0 sampler-state)
+                     (virgl:add-command-set-sampler-views pass1-cmd-buf :fragment 0 previous-view)
+                     (virgl:add-command-set-constant-buffer
+                      pass1-cmd-buf :fragment
+                      (float (virgl:width scanout-texture) 0.0f0)
+                      (float (virgl:height scanout-texture) 0.0f0)
+                      0.0f0
+                      (/ (- (get-internal-real-time) start-time)
+                     (float internal-time-units-per-second 0.0f0)))
+                     (virgl:add-command-draw-vbo pass1-cmd-buf 0 (length test-indices) :triangles :indexed t)
+                     (virgl:command-buffer-finalize pass1-cmd-buf)
+                     (virgl:command-buffer-submit pass1-cmd-buf)
+                     (virgl:command-buffer-reset pass2-cmd-buf)
+                     (virgl:add-command-set-framebuffer-state pass2-cmd-buf nil scanout-surface)
+                     (virgl:add-command-bind-shader pass2-cmd-buf vertex-shader)
+                     (virgl:add-command-bind-shader pass2-cmd-buf fragment-shader-2)
+                     (virgl:add-command-bind-sampler-states pass2-cmd-buf :fragment 0 sampler-state)
+                     (virgl:add-command-set-sampler-views pass2-cmd-buf :fragment 0 current-view)
+                     (virgl:add-command-set-constant-buffer
+                      pass2-cmd-buf :fragment
+                      (float (virgl:width scanout-texture) 0.0f0)
+                      (float (virgl:height scanout-texture) 0.0f0)
+                      0.0f0
+                      (/ (- (get-internal-real-time) start-time)
+                     (float internal-time-units-per-second 0.0f0)))
+                     (virgl:add-command-draw-vbo pass2-cmd-buf 0 (length test-indices) :triangles :indexed t)
+                     (virgl:command-buffer-finalize pass2-cmd-buf)
+                     (virgl:command-buffer-submit pass2-cmd-buf)
+                     (virgl:scanout-flush scanout-texture 0 0
+                                         (virgl:width scanout-texture)
+                                         (virgl:height scanout-texture))
+                     (rotatef previous-surface current-surface)
+                     (rotatef previous-view current-view)
+                         (sleep 1/60)))))))))))
+
 (defvar *alien-logo* (load-test-image "lisplogo_alien_256.png"))
 (defvar *made-with-lisp* (load-test-image "made-with-lisp_256.png"))
 
@@ -688,9 +998,9 @@
           (virgl:command-buffer-submit cmd-buf)
           (window-loop))))))
 
-(defun demo ()
+(defun demo (&key exclusive)
   "A fun demo!"
-  (with-demo-gui (context window-texture :title "Demo")
+  (with-demo-gui (context window-texture :title "Demo" :exclusive exclusive)
     ;; A cube is made of 8 vertices, formed into 6 faces, made of 2 tris each.
     (let ((test-data '(+0.5 +0.5 +0.5 1.0   ; 0 Position RUF (right upper front)
                         1.0  0.0  0.0 1.0   ;   Colour
@@ -952,3 +1262,7 @@
               (virgl:command-buffer-finalize cmd-buf)
               (virgl:command-buffer-submit cmd-buf)
               (incf i))))))))
+
+(defun demo-exclusive ()
+  "Run the textured cube demo fullscreen. Press Q or Escape to quit."
+  (demo :exclusive t))

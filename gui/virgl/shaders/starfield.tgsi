@@ -1,0 +1,237 @@
+FRAG
+PROPERTY FS_COORD_ORIGIN LOWER_LEFT
+PROPERTY FS_COORD_PIXEL_CENTER HALF_INTEGER
+DCL IN[0], POSITION, LINEAR
+DCL OUT[0], COLOR
+DCL CONST[0][0..3]
+DCL TEMP[0..185]
+IMM[0] UINT32 {1056964608, 1024685245, 0, 1099956224}
+IMM[1] UINT32 {1031127695, 1028443341, 1077936128, 1022739087}
+IMM[2] UINT32 {3212836864, 3184315600, 1073741824, 1082130432}
+IMM[3] UINT32 {1075419546, 1138923930, 4294967295, 1110788014}
+IMM[4] UINT32 {1123462676, 1139022561, 3210320282, 1041865112}
+IMM[5] UINT32 {1135388918, 1107820544, 1051931443, 1086918440}
+IMM[6] UINT32 {1058642330, 1148846080, 1065353216, 1050253722}
+IMM[7] UINT32 {1060439285, 3207922929, 1060439281, 3209481421}
+IMM[8] UINT32 {0, 1051260355, 1059816735, 1040187392}
+IMM[9] UINT32 {1086918608, 1048576000, 1, 1566444395}
+IMM[10] UINT32 {3158754981, 1029431553, 3186644317, 1044810689}
+IMM[11] UINT32 {3198833782, 1065352869, 3217625051, 2147483648}
+IMM[12] UINT32 {2147483647, 1070141403, 1042469093, 3214514586}
+IMM[13] FLT32 {0x3f800000, 0x00000000, 0x00000000, 0x00000000}
+IMM[14] UINT32 {1034147594, 1055437881, 0, 0}
+  0: MUL TEMP[14].xyz, IMM[0].xxyx, CONST[0][0].xyww
+  1: ADD TEMP[16].xy, IN[0].xyxx, -TEMP[14].xyxx
+  2: DIV TEMP[17].xy, TEMP[16].xyyy, CONST[0][0].yyxx
+  3: ADD TEMP[18].xy, CONST[0][0].xyxx, -TEMP[14].xyxx
+  4: DIV TEMP[19].xy, TEMP[18].xyyy, CONST[0][0].yyxx
+  5: FSLT TEMP[20].x, IMM[0].zzzz, CONST[0][0].zxxx
+  6: UCMP TEMP[21].xy, TEMP[20].xxxx, TEMP[19].xyxx, IMM[0].zzzz
+  7: MUL TEMP[22], CONST[0][0].wwww, IMM[1]
+  8: COS TEMP[23].x, TEMP[14].zzzz
+  9: SIN TEMP[24].x, TEMP[14].zzzz
+ 10: MOV TEMP[7].y, -TEMP[24].xxxx
+ 11: MOV TEMP[7].x, TEMP[23].xxxx
+ 12: DP2 TEMP[25].x, TEMP[17].xyyy, TEMP[7].xyyy
+ 13: MOV TEMP[6].x, TEMP[24].xxxx
+ 14: MOV TEMP[6].y, TEMP[23].xxxx
+ 15: DP2 TEMP[26].x, TEMP[17].xyyy, TEMP[6].xyyy
+ 16: MOV TEMP[12].x, IMM[0].zzzz
+ 17: MOV TEMP[13].xyz, IMM[0].zzzz
+ 18: BGNLOOP :0
+ 19:   ADD TEMP[27].x, TEMP[12].xxxx, TEMP[22].xxxx
+ 20:   FRC TEMP[28].x, TEMP[27].xxxx
+ 21:   LRP TEMP[29].x, TEMP[28].xxxx, IMM[0].xxxx, IMM[0].wwww
+ 22:   ADD TEMP[30].x, TEMP[28].xxxx, IMM[2].xxxx
+ 23:   DIV_SAT TEMP[31].x, TEMP[30].xxxx, IMM[2].yyyy
+ 24:   MUL TEMP[32].x, IMM[2].zzzz, TEMP[31].xxxx
+ 25:   ADD TEMP[34].x, IMM[1].zzzz, -TEMP[32].xxxx
+ 26:   MUL TEMP[35].x, TEMP[31].xxxx, TEMP[34].xxxx
+ 27:   MUL TEMP[36].x, TEMP[31].xxxx, TEMP[35].xxxx
+ 28:   MUL TEMP[37].x, TEMP[28].xxxx, TEMP[36].xxxx
+ 29:   MUL TEMP[38].xy, TEMP[12].xxzw, IMM[3].xyxx
+ 30:   COS TEMP[39].x, TEMP[38].xxxx
+ 31:   SIN TEMP[40].x, TEMP[38].xxxx
+ 32:   MOV TEMP[5].y, -TEMP[40].xxxx
+ 33:   MOV TEMP[5].x, TEMP[39].xxxx
+ 34:   MOV TEMP[4].x, TEMP[25].xxxx
+ 35:   MOV TEMP[4].y, TEMP[26].xxxx
+ 36:   DP2 TEMP[41].x, TEMP[4].xyyy, TEMP[5].xyyy
+ 37:   MOV TEMP[3].x, TEMP[40].xxxx
+ 38:   MOV TEMP[3].y, TEMP[39].xxxx
+ 39:   DP2 TEMP[42].x, TEMP[4].xyyy, TEMP[3].xyyy
+ 40:   MOV TEMP[2].x, TEMP[41].xxxx
+ 41:   MOV TEMP[2].y, TEMP[42].xxxx
+ 42:   MUL TEMP[43].xy, TEMP[2].xyyy, TEMP[29].xxxx
+ 43:   ADD TEMP[44].xy, TEMP[43].xyyy, TEMP[38].yyxx
+ 44:   MUL TEMP[45].xy, TEMP[21].xyxx, IMM[2].wwww
+ 45:   MUL TEMP[46].xy, TEMP[45].xyxx, TEMP[28].xxxx
+ 46:   ADD TEMP[48].xy, TEMP[44].xyxx, -TEMP[46].xyxx
+ 47:   MUL TEMP[49].x, TEMP[28].xxxx, IMM[0].xxxx
+ 48:   FRC TEMP[50].xy, TEMP[48].xyyy
+ 49:   FLR TEMP[51].xy, TEMP[48].xyyy
+ 50:   MOV TEMP[9].x, IMM[3].zzzz
+ 51:   MOV TEMP[10].xyz, IMM[0].zzzz
+ 52:   BGNLOOP :0
+ 53:     MOV TEMP[8].x, IMM[3].zzzz
+ 54:     BGNLOOP :0
+ 55:       I2F TEMP[1].x, TEMP[8].xxxx
+ 56:       I2F TEMP[1].y, TEMP[9].xxxx
+ 57:       ADD TEMP[52].xy, TEMP[51].xyyy, TEMP[1].xyyy
+ 58:       MUL TEMP[53].xy, TEMP[52].xyyy, IMM[4].xyyy
+ 59:       FRC TEMP[54].xy, TEMP[53].xyyy
+ 60:       ADD TEMP[55].xy, TEMP[54].xyyy, IMM[3].wwww
+ 61:       DP2 TEMP[56].x, TEMP[54].xyyy, TEMP[55].xyyy
+ 62:       ADD TEMP[57].xy, TEMP[54].xyyy, TEMP[56].xxxx
+ 63:       MUL TEMP[58].x, TEMP[57].xxxx, TEMP[57].yxxx
+ 64:       FRC TEMP[59].x, TEMP[58].xxxx
+ 65:       MUL TEMP[60], TEMP[59].xxxx, IMM[5]
+ 66:       FRC TEMP[61].xy, TEMP[60]
+ 67:       ADD TEMP[62].x, TEMP[61].xxxx, IMM[4].zzzz
+ 68:       DIV_SAT TEMP[63].x, TEMP[62].xxxx, IMM[4].wwww
+ 69:       MOV TEMP[0].x, TEMP[59].xxxx
+ 70:       MOV TEMP[0].y, TEMP[61].xyyy
+ 71:       ADD TEMP[64].xy, TEMP[50].xyxx, -TEMP[1].xyxx
+ 72:       ADD TEMP[65].xy, TEMP[64].xyxx, -TEMP[0].xyxx
+ 73:       MUL TEMP[66].x, IMM[2].zzzz, TEMP[63].xxxx
+ 74:       ADD TEMP[68].x, IMM[1].zzzz, -TEMP[66].xxxx
+ 75:       MUL TEMP[69].x, TEMP[63].xxxx, TEMP[68].xxxx
+ 76:       MUL TEMP[70].x, TEMP[63].xxxx, IMM[6].xxxx
+ 77:       MUL TEMP[71].x, TEMP[70].xxxx, TEMP[69].xxxx
+ 78:       DP2 TEMP[72].x, TEMP[65].xyyy, TEMP[65].xyyy
+ 79:       RSQ TEMP[73].x, TEMP[72].xxxx
+ 80:       RCP TEMP[74].x, TEMP[73].xxxx
+ 81:       DIV TEMP[75].x, IMM[1].yyyy, TEMP[74].xxxx
+ 82:       MUL TEMP[76].x, TEMP[65].xxxx, IMM[6].yyyy
+ 83:       MUL TEMP[77].x, TEMP[76].xxxx, TEMP[65].yxxx
+ 84:       MAX TEMP[78].x, TEMP[77].xxxx, -TEMP[77].xxxx
+ 85:       ADD_SAT TEMP[80].x, IMM[6].zzzz, -TEMP[78].xxxx
+ 86:       MUL TEMP[81].x, TEMP[80].xxxx, TEMP[71].xxxx
+ 87:       ADD TEMP[82].x, TEMP[75].xxxx, TEMP[81].xxxx
+ 88:       DP2 TEMP[83].x, TEMP[65].xyyy, IMM[7].xyyy
+ 89:       DP2 TEMP[84].x, TEMP[65].xyyy, IMM[7].zxxx
+ 90:       MUL TEMP[85].x, TEMP[83].xxxx, IMM[6].yyyy
+ 91:       MUL TEMP[86].x, TEMP[85].xxxx, TEMP[84].xxxx
+ 92:       MAX TEMP[87].x, TEMP[86].xxxx, -TEMP[86].xxxx
+ 93:       ADD_SAT TEMP[89].x, IMM[6].zzzz, -TEMP[87].xxxx
+ 94:       MUL TEMP[90].x, TEMP[89].xxxx, IMM[6].wwww
+ 95:       MUL TEMP[91].x, TEMP[90].xxxx, TEMP[71].xxxx
+ 96:       ADD TEMP[92].x, TEMP[82].xxxx, TEMP[91].xxxx
+ 97:       ADD TEMP[93].x, TEMP[74].xxxx, IMM[2].xxxx
+ 98:       DIV_SAT TEMP[94].x, TEMP[93].xxxx, IMM[7].wwww
+ 99:       MUL TEMP[95].x, IMM[2].zzzz, TEMP[94].xxxx
+100:       ADD TEMP[97].x, IMM[1].zzzz, -TEMP[95].xxxx
+101:       MUL TEMP[98].x, TEMP[94].xxxx, TEMP[97].xxxx
+102:       MUL TEMP[99].x, TEMP[94].xxxx, TEMP[98].xxxx
+103:       MUL TEMP[100].x, TEMP[92].xxxx, TEMP[99].xxxx
+104:       ADD TEMP[101], TEMP[12].xxxx, IMM[8]
+105:       ADD TEMP[102].xyz, TEMP[101], TEMP[22].yyyx
+106:       ADD TEMP[103].xyz, TEMP[102].xyzx, TEMP[49].xxxx
+107:       ADD TEMP[104].xyz, TEMP[103].xyzx, TEMP[60].zzzx
+108:       MUL TEMP[105].xyz, IMM[9].xxxx, TEMP[104].xyzz
+109:       COS TEMP[106].x, TEMP[105].xxxx
+110:       COS TEMP[106].y, TEMP[105].yyyy
+111:       COS TEMP[106].z, TEMP[105].zzzz
+112:       MUL TEMP[107].xyz, IMM[0].xxxx, TEMP[106].xyzz
+113:       ADD TEMP[108].xyz, IMM[0].xxxx, TEMP[107].xyzz
+114:       LRP TEMP[109].xyz, IMM[9].yyyy, IMM[6].zzzz, TEMP[108].xyzz
+115:       ADD TEMP[110].x, TEMP[22].zxxx, TEMP[60].wxxx
+116:       SIN TEMP[111].x, TEMP[110].xxxx
+117:       MUL TEMP[112].x, TEMP[111].xxxx, IMM[0].xxxx
+118:       ADD TEMP[113].x, TEMP[112].xxxx, IMM[6].zzzz
+119:       MUL TEMP[114].x, TEMP[100].xxxx, TEMP[113].xxxx
+120:       MUL TEMP[115].x, TEMP[114].xxxx, TEMP[61].xxxx
+121:       MUL TEMP[116].xyz, TEMP[115].xxxx, TEMP[109].xyzz
+122:       ADD TEMP[10].xyz, TEMP[10].xyzz, TEMP[116].xyzz
+123:       UADD TEMP[8].x, TEMP[8].xxxx, IMM[9].zzzz
+124:       ISLT TEMP[117].x, IMM[9].zzzz, TEMP[8].xxxx
+125:       MOV TEMP[11].x, TEMP[101].wxxx
+126:       UIF TEMP[117].xxxx :128
+127:         BRK
+128:       ENDIF
+129:     ENDLOOP :0
+130:     UADD TEMP[9].x, TEMP[9].xxxx, IMM[9].zzzz
+131:     ISLT TEMP[118].x, IMM[9].zzzz, TEMP[9].xxxx
+132:     UIF TEMP[118].xxxx :134
+133:       BRK
+134:     ENDIF
+135:   ENDLOOP :0
+136:   MUL TEMP[119].xyz, TEMP[10].xyzz, TEMP[37].xxxx
+137:   ADD TEMP[13].xyz, TEMP[13].xyzz, TEMP[119].xyzz
+138:   FSGE TEMP[120].x, TEMP[101].wxxx, IMM[6].zzzz
+139:   UIF TEMP[120].xxxx :141
+140:     BRK
+141:   ENDIF
+142:   MOV TEMP[12].x, TEMP[11].xxxx
+143: ENDLOOP :0
+144: DP2 TEMP[121].x, TEMP[4].xyyy, TEMP[4].xyyy
+145: RSQ TEMP[122].x, TEMP[121].xxxx
+146: RCP TEMP[123].x, TEMP[122].xxxx
+147: MUL TEMP[124].x, TEMP[123].xxxx, IMM[6].xxxx
+148: MAX TEMP[125].x, TEMP[25].xxxx, -TEMP[25].xxxx
+149: FSGE TEMP[126].x, IMM[0].zzzz, TEMP[25].xxxx
+150: UCMP TEMP[127].x, TEMP[126].xxxx, TEMP[125].xxxx, TEMP[26].xxxx
+151: UCMP TEMP[128].x, TEMP[126].xxxx, TEMP[26].xxxx, TEMP[125].xxxx
+152: MAX TEMP[129].x, TEMP[128].xxxx, -TEMP[128].xxxx
+153: FSGE TEMP[130].x, TEMP[129].xxxx, IMM[9].wwww
+154: UCMP TEMP[131].x, TEMP[130].xxxx, IMM[9].yyyy, IMM[6].zzzz
+155: MUL TEMP[132].x, TEMP[128].xxxx, TEMP[131].xxxx
+156: RCP TEMP[133].x, TEMP[132].xxxx
+157: MAX TEMP[134].x, TEMP[133].xxxx, -TEMP[133].xxxx
+158: MUL TEMP[135].x, TEMP[127].xxxx, TEMP[131].xxxx
+159: MAX TEMP[136].x, TEMP[135].xxxx, -TEMP[135].xxxx
+160: MUL TEMP[137].x, TEMP[136].xxxx, TEMP[134].xxxx
+161: MAX TEMP[138].x, TEMP[26].xxxx, -TEMP[26].xxxx
+162: FSEQ TEMP[139].x, TEMP[125].xxxx, TEMP[138].xxxx
+163: UCMP TEMP[140].x, TEMP[139].xxxx, IMM[6].zzzz, TEMP[137].xxxx
+164: RCP TEMP[141].x, TEMP[140].xxxx
+165: FSGE TEMP[142].x, IMM[6].zzzz, TEMP[140].xxxx
+166: UCMP TEMP[143].x, TEMP[142].xxxx, TEMP[140].xxxx, TEMP[141].xxxx
+167: MUL TEMP[144].x, TEMP[143].xxxx, TEMP[143].xxxx
+168: MUL TEMP[145].x, IMM[10].xxxx, TEMP[144].xxxx
+169: ADD TEMP[146].x, TEMP[145].xxxx, IMM[10].yyyy
+170: MUL TEMP[147].x, TEMP[146].xxxx, TEMP[144].xxxx
+171: ADD TEMP[148].x, TEMP[147].xxxx, IMM[10].zzzz
+172: MUL TEMP[149].x, TEMP[148].xxxx, TEMP[144].xxxx
+173: ADD TEMP[150].x, TEMP[149].xxxx, IMM[10].wwww
+174: MUL TEMP[151].x, TEMP[150].xxxx, TEMP[144].xxxx
+175: ADD TEMP[152].x, TEMP[151].xxxx, IMM[11].xxxx
+176: MUL TEMP[153].x, TEMP[152].xxxx, TEMP[144].xxxx
+177: ADD TEMP[154].x, TEMP[153].xxxx, IMM[11].yyyy
+178: UCMP TEMP[155].x, TEMP[142].xxxx, IMM[0].zzzz, IMM[11].zzzz
+179: MUL TEMP[156].x, TEMP[143].xxxx, TEMP[154].xxxx
+180: ADD TEMP[157].x, TEMP[156].xxxx, TEMP[155].xxxx
+181: AND TEMP[158].x, TEMP[140].xxxx, IMM[11].wwww
+182: AND TEMP[159].x, TEMP[157].xxxx, IMM[12].xxxx
+183: OR TEMP[160].x, TEMP[159].xxxx, TEMP[158].xxxx
+184: AND TEMP[161].x, TEMP[126].xxxx, IMM[13].xxxx
+185: MUL TEMP[162].x, TEMP[161].xxxx, IMM[12].yyyy
+186: ADD TEMP[163].x, TEMP[162].xxxx, TEMP[160].xxxx
+187: MOV TEMP[164].x, -TEMP[163].xxxx
+188: MIN TEMP[165].x, TEMP[26].xxxx, TEMP[133].xxxx
+189: FSLT TEMP[166].x, TEMP[165].xxxx, IMM[0].zzzz
+190: UCMP TEMP[167].x, TEMP[166].xxxx, TEMP[164].xxxx, TEMP[163].xxxx
+191: MUL TEMP[168].x, TEMP[167].xxxx, IMM[12].zzzz
+192: ADD TEMP[169].xyz, TEMP[22].wwwx, IMM[8].xyzx
+193: ADD TEMP[170].xyz, TEMP[169].xyzx, TEMP[124].xxxx
+194: ADD TEMP[171].xyz, TEMP[170].xyzx, TEMP[168].xxxx
+195: MUL TEMP[172].xyz, IMM[9].xxxx, TEMP[171].xyzz
+196: COS TEMP[173].x, TEMP[172].xxxx
+197: COS TEMP[173].y, TEMP[172].yyyy
+198: COS TEMP[173].z, TEMP[172].zzzz
+199: MUL TEMP[174].xyz, IMM[0].xxxx, TEMP[173].xyzz
+200: ADD TEMP[175].xyz, IMM[0].xxxx, TEMP[174].xyzz
+201: ADD TEMP[176].x, TEMP[123].xxxx, IMM[12].wwww
+202: DIV_SAT TEMP[177].x, TEMP[176].xxxx, IMM[12].wwww
+203: MUL TEMP[178].xyz, TEMP[175].xyzz, IMM[14].xxxx
+204: MUL TEMP[179].x, IMM[2].zzzz, TEMP[177].xxxx
+205: ADD TEMP[181].x, IMM[1].zzzz, -TEMP[179].xxxx
+206: MUL TEMP[182].x, TEMP[177].xxxx, TEMP[181].xxxx
+207: MUL TEMP[183].x, TEMP[177].xxxx, TEMP[182].xxxx
+208: MUL TEMP[184].xyz, TEMP[178].xyzz, TEMP[183].xxxx
+209: ADD TEMP[185].xyz, TEMP[13].xyzz, TEMP[184].xyzz
+210: POW OUT[0].x, TEMP[185].xxxx, IMM[14].yyyy
+211: POW OUT[0].y, TEMP[185].yyyy, IMM[14].yyyy
+212: POW OUT[0].z, TEMP[185].zzzz, IMM[14].yyyy
+213: MOV OUT[0].w, IMM[6].zzzz
+214: END

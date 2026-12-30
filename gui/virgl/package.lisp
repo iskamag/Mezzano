@@ -8,6 +8,7 @@
            #:virgl
            #:virgl-scanout
            #:scanout-flush
+           #:with-exclusive-scanout
            #:destroy
            #:width
            #:height
@@ -30,6 +31,8 @@
            #:with-resources
 
            #:make-shader
+           #:make-shader-from-tgsi-text
+           #:make-shader-from-tgsi-file
            #:make-surface
            #:make-vertex-elements
            #:make-blend

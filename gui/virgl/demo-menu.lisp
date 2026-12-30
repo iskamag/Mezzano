@@ -11,7 +11,8 @@
                     (:widgets :mezzano.gui.widgets)
                     (:virgl :mezzano.gui.virgl)
                     (:sync :mezzano.sync))
-  (:export #:spawn))
+  (:export #:spawn
+           #:spawn-shadertoy))
 
 (in-package :mezzano.gui.virgl.demo-menu)
 
@@ -49,7 +50,10 @@
 (defun get-virgl-demos ()
   (let ((demos '()))
     (do-external-symbols (sym :mezzano.gui.virgl.test)
-      (push sym demos))
+      ;; External shader demos require caller-supplied file paths.
+      (unless (member sym '(mezzano.gui.virgl.test:demo-shader
+                           mezzano.gui.virgl.test:demo-cdak))
+        (push sym demos)))
     (sort demos #'string< :key #'symbol-name)))
 
 (defun run-demo (demo-menu fn)
@@ -119,14 +123,26 @@
               (loop
                  (dispatch-event demo-menu (sync:mailbox-receive mbox)))))))))
 
-(defun spawn ()
-  (mezzano.supervisor:make-thread 'demo-menu
-                                  :name "Virgl Demos"
+(defun spawn-demo-thread (name function)
+  (mezzano.supervisor:make-thread function
+                                  :name name
                                   :initial-bindings `((*terminal-io* ,(make-instance 'mezzano.gui.popup-io-stream:popup-io-stream
-                                                                                     :title "Virgl Demos"))
+                                                                                     :title name))
                                                       (*standard-input* ,(make-synonym-stream '*terminal-io*))
                                                       (*standard-output* ,(make-synonym-stream '*terminal-io*))
                                                       (*error-output* ,(make-synonym-stream '*terminal-io*))
                                                       (*trace-output* ,(make-synonym-stream '*terminal-io*))
                                                       (*debug-io* ,(make-synonym-stream '*terminal-io*))
                                                       (*query-io* ,(make-synonym-stream '*terminal-io*)))))
+
+(defun spawn ()
+  (spawn-demo-thread "Virgl Demos" 'demo-menu))
+
+(defun run-shadertoy ()
+  (handler-case
+      (mezzano.gui.virgl.test:demo-shadertoy)
+    (mezzano.gui.virgl:virgl-unsupported-error (c)
+      (format t "~&Shader Demo requires VirGL 3D acceleration: ~A~%" c))))
+
+(defun spawn-shadertoy ()
+  (spawn-demo-thread "Shader Demo" 'run-shadertoy))

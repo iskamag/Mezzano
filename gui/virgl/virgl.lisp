@@ -351,62 +351,94 @@
                              num-tokens
                              ;; Only for stream-output
                              so-stride so-outputs)
+  (check-type num-tokens (integer 1 #xffffffff))
+  (when (find #\Null tgsi-text)
+    (error "TGSI text must not contain a NUL character."))
+  (when (> (length so-outputs) 64)
+    (error "Too many shader stream outputs: ~D." (length so-outputs)))
+  (when so-outputs
+    (assert (= (length so-stride) 4)))
   (let* ((tgsi-text-bytes (mezzano.internals::encode-utf-8-string
                            tgsi-text
                            :eol-style :lf
                            :nul-terminate t))
-         (text-words (truncate (+ (length tgsi-text-bytes) 3) 4))
-         (cmd-buf (make-array 100
-                              :element-type '(unsigned-byte 8)
-                              :adjustable t
-                              :fill-pointer 0)))
-    (when (> (length tgsi-text-bytes) 1500)
-      ;; There's a send limit, but the create shader call supports sending
-      ;; the text over in multiple commands.
-      (error "Shader too large"))
-    (vector-push-extend-ub32/le (pack-command +virgl-ccmd-create-object+
-                                              +virgl-object-shader+
-                                              (+ (1- 6) ; header word is implicit
-                                                 (if so-outputs
-                                                     (+ 4 ; stride
-                                                        (* (length so-outputs) 2))
-                                                     0)
-                                                 text-words))
-                                cmd-buf)
-  (vector-push-extend-ub32/le handle cmd-buf)
-  (vector-push-extend-ub32/le type cmd-buf)
-  ;; Also used as continuation offset, must have high bit set in that case.
-  (vector-push-extend-ub32/le (length tgsi-text-bytes) cmd-buf)
-  (vector-push-extend-ub32/le num-tokens cmd-buf)
-  (cond ((null so-outputs)
-         (vector-push-extend-ub32/le 0 cmd-buf)) ; no stream-outputs
-        (t
-         (vector-push-extend-ub32/le (length so-outputs) cmd-buf)
-         (vector-push-extend-ub32/le (elt so-stride 0) cmd-buf)
-         (vector-push-extend-ub32/le (elt so-stride 1) cmd-buf)
-         (vector-push-extend-ub32/le (elt so-stride 2) cmd-buf)
-         (vector-push-extend-ub32/le (elt so-stride 3) cmd-buf)
-         (loop
-            for (register-index start-component num-components buffer dst-offset stream) in so-outputs
-            do
-              (check-type register-index (unsigned-byte 8))
-              (check-type start-component (unsigned-byte 2))
-              (check-type num-components (unsigned-byte 3))
-              (check-type buffer (unsigned-byte 3))
-              (check-type dst-offset (unsigned-byte 16))
-              (check-type stream (unsigned-byte 2))
-              (vector-push-extend-ub32/le (logior register-index
-                                                  (ash start-component 8)
-                                                  (ash num-components 10)
-                                                  (ash buffer 13)
-                                                  (ash dst-offset 16))
-                                          cmd-buf)
-              (vector-push-extend-ub32/le stream cmd-buf))))
-  ;; Copy shader text into the buffer.
-  (let ((current (length cmd-buf)))
-    (adjust-array cmd-buf (+ current (* text-words 4)) :fill-pointer t)
-    (replace cmd-buf tgsi-text-bytes :start1 current))
-  cmd-buf))
+         (cmd-bufs '())
+         ;; Leave room for SET_SUB_CTX within VIRTIO-GPU-SUBMIT-3D's 2000-byte limit.
+         (max-command-bytes 1500))
+    (labels ((append-chunk (chunk-start chunk-end &optional continuationp)
+               (let* ((chunk-length (- chunk-end chunk-start))
+                      (chunk-words (truncate (+ chunk-length 3) 4))
+                      (so-words (if (and so-outputs (not continuationp))
+                                    (+ 4 (* (length so-outputs) 2))
+                                    0))
+                      (length-field (+ 5 chunk-words so-words))
+                      (cmd-buf (make-array 100
+                                           :element-type '(unsigned-byte 8)
+                                           :adjustable t
+                                           :fill-pointer 0)))
+                 (vector-push-extend-ub32/le (pack-command +virgl-ccmd-create-object+
+                                                           +virgl-object-shader+
+                                                           length-field)
+                                             cmd-buf)
+                 (vector-push-extend-ub32/le handle cmd-buf)
+                 (vector-push-extend-ub32/le type cmd-buf)
+                 ;; Initial packet carries the total byte length. Continuations carry
+                 ;; the byte offset with the high bit set.
+                 (vector-push-extend-ub32/le (if continuationp
+                                                 (logior #x80000000 chunk-start)
+                                                 (length tgsi-text-bytes))
+                                             cmd-buf)
+                 (vector-push-extend-ub32/le num-tokens cmd-buf)
+                 (cond ((or continuationp (null so-outputs))
+                        (vector-push-extend-ub32/le 0 cmd-buf))
+                       (t
+                        (vector-push-extend-ub32/le (length so-outputs) cmd-buf)
+                        (vector-push-extend-ub32/le (elt so-stride 0) cmd-buf)
+                        (vector-push-extend-ub32/le (elt so-stride 1) cmd-buf)
+                        (vector-push-extend-ub32/le (elt so-stride 2) cmd-buf)
+                        (vector-push-extend-ub32/le (elt so-stride 3) cmd-buf)
+                        (loop
+                           for (register-index start-component num-components buffer dst-offset stream) in so-outputs
+                           do
+                             (check-type register-index (unsigned-byte 8))
+                             (check-type start-component (unsigned-byte 2))
+                             (check-type num-components (unsigned-byte 3))
+                             (check-type buffer (unsigned-byte 3))
+                             (check-type dst-offset (unsigned-byte 16))
+                             (check-type stream (unsigned-byte 2))
+                             (vector-push-extend-ub32/le (logior register-index
+                                                                 (ash start-component 8)
+                                                                 (ash num-components 10)
+                                                                 (ash buffer 13)
+                                                                 (ash dst-offset 16))
+                                                         cmd-buf)
+                             (vector-push-extend-ub32/le stream cmd-buf))))
+                 (let ((current (length cmd-buf)))
+                   (adjust-array cmd-buf (+ current (* chunk-words 4))
+                                 :fill-pointer t :initial-element 0)
+                   (replace cmd-buf tgsi-text-bytes
+                            :start1 current
+                            :start2 chunk-start
+                            :end2 chunk-end))
+                 (push cmd-buf cmd-bufs)))
+             (max-payload-bytes (&optional continuationp)
+               (let* ((so-words (if (and so-outputs (not continuationp))
+                                    (+ 4 (* (length so-outputs) 2))
+                                    0))
+                      ;; command header + fixed shader header + optional SO words.
+                      (overhead-bytes (* (+ 1 5 so-words) 4)))
+                 (- max-command-bytes overhead-bytes))))
+      (let ((offset 0)
+            (initial-payload (max-payload-bytes nil))
+            (continuation-payload (max-payload-bytes t))
+            (total-length (length tgsi-text-bytes)))
+        (append-chunk 0 (min total-length initial-payload))
+        (setf offset (min total-length initial-payload))
+        (loop while (< offset total-length)
+              for next-offset = (min total-length (+ offset continuation-payload))
+              do (append-chunk offset next-offset t)
+                 (setf offset next-offset))))
+    (nreverse cmd-bufs)))
 
 ;; For texture surfaces, not buffer surfaces.
 ;; Not sure what a buffer surface is, but they seem to exist.
@@ -634,7 +666,8 @@ Avoid using context 0 because that's what the compositor and 2D rendering uses."
    (%contexts :initform (make-hash-table) :reader virgl-contexts)
    (%next-context-id :initform 0 :accessor virgl-next-context-id)
    (%resources :initform (make-hash-table) :reader virgl-resources)
-   (%next-resource-id :initform gpu:+virtio-gpu-internal-resource-max+ :accessor virgl-next-resource-id)))
+   (%next-resource-id :initform gpu:+virtio-gpu-internal-resource-max+ :accessor virgl-next-resource-id)
+   (%next-fence-id :initform 1 :accessor virgl-next-fence-id)))
 
 (defmethod initialize-instance :after ((instance virgl) &key)
   (setf (slot-value instance '%lock) (sup:make-mutex instance)))
@@ -753,12 +786,21 @@ Avoid using context 0 because that's what the compositor and 2D rendering uses."
        (when (not (gethash id (virgl-contexts virgl)))
          (return id)))))
 
+(defun allocate-fence-id (virgl)
+  (assert (sup:mutex-held-p (virgl-lock virgl)))
+  (let ((id (virgl-next-fence-id virgl)))
+    (setf (virgl-next-fence-id virgl)
+          (if (>= id #xFFFFFFFF) 1 (1+ id)))
+    id))
+
 (defun virgl-submit-simple-command-buffer-1 (virgl cmd-buf)
   (assert (sup:mutex-held-p (virgl-lock virgl)))
   (multiple-value-bind (successp error)
       (gpu:virtio-gpu-submit-3d (virgl-gpu virgl)
                                 cmd-buf
-                                :context +virgl-gpu-context+)
+                                :context +virgl-gpu-context+
+                                :flags gpu:+virtio-gpu-flag-fence+
+                                :fence (allocate-fence-id virgl))
     (when (not successp)
       (simple-virgl-error virgl nil "Command buffer submission failed: ~D" error))))
 
@@ -1277,7 +1319,9 @@ Avoid using context 0 because that's what the compositor and 2D rendering uses."
           (gpu:virtio-gpu-resource-flush
            (virgl-gpu virgl)
            x y w h
-           (resource-id scanout))
+           (resource-id scanout)
+           :flags gpu:+virtio-gpu-flag-fence+
+           :fence (allocate-fence-id virgl))
         (when (not successp)
           (simple-virgl-error
            virgl (context scanout)
@@ -1287,6 +1331,15 @@ Avoid using context 0 because that's what the compositor and 2D rendering uses."
   "Return the scanout texture associated with the specified scanout."
   (ecase index
     (0 (virgl-%scanout virgl))))
+
+(defmacro with-exclusive-scanout ((mailbox context scanout &key virgl name) &body body)
+  "Run BODY with a fresh CONTEXT and the display SCANOUT texture.
+Pause compositor presentation and forward input to MAILBOX until BODY exits.
+The context is destroyed and compositor presentation resumes on unwind."
+  `(with-context (,context :virgl ,virgl :name ,name)
+     (let ((,scanout (virgl-scanout (virgl ,context))))
+       (mezzano.gui.compositor:with-exclusive-mode (,mailbox)
+         ,@body))))
 
 (defun make-texture (context format dimensions &key name render-target depth/stencil host-only)
   (encode-texture-format format) ; check format is valid
@@ -1529,6 +1582,21 @@ Avoid using context 0 because that's what the compositor and 2D rendering uses."
 (defclass vertex-shader (shader) ())
 (defclass fragment-shader (shader) ())
 
+(defun read-text-file (path)
+  (with-open-file (stream path :direction :input)
+    (with-output-to-string (out)
+      (loop
+         for line = (read-line stream nil nil)
+         while line
+         do (write-line line out)))))
+
+(defun default-tgsi-token-count-path (path)
+  (make-pathname :type "tok" :defaults path))
+
+(defun read-tgsi-token-count (path)
+  (with-open-file (stream path :direction :input)
+    (parse-integer (read-line stream))))
+
 (defun encode-shader-type (shader-type)
   (ecase shader-type
     (:vertex +pipe-shader-vertex+)
@@ -1538,27 +1606,57 @@ Avoid using context 0 because that's what the compositor and 2D rendering uses."
     (:tess-eval +pipe-shader-tess-eval+)
     (:compute +pipe-shader-compute+)))
 
+(defun %make-shader-from-tgsi-text (context processor source tgsi-text n-tokens &key name)
+  (check-type n-tokens (integer 1 #xffffffff))
+  (unless (member processor '(:vertex :fragment))
+    (error "Unsupported shader processor ~S." processor))
+  (let ((virgl (virgl context)))
+    (sup:with-mutex ((virgl-lock virgl) :resignal-errors virgl-error)
+      (let* ((id (allocate-object-id context))
+             (cmd-bufs (encode-create-shader
+                        id
+                        (encode-shader-type processor)
+                        tgsi-text n-tokens
+                        nil nil)))
+        (dolist (chunk cmd-bufs)
+          (let ((cmd-buf (make-array (+ 8 (length chunk))
+                                     :element-type '(unsigned-byte 8)
+                                     :adjustable t :fill-pointer 0)))
+            (encode-set-sub-ctx cmd-buf (context-id context))
+            (loop for byte across chunk
+                  do (vector-push-extend byte cmd-buf))
+            (virgl-submit-simple-command-buffer-1 virgl cmd-buf)))
+        (setf (gethash id (context-objects context))
+              (make-instance (ecase processor
+                               (:vertex 'vertex-shader)
+                               (:fragment 'fragment-shader))
+                             :context context
+                             :name name
+                             :id id
+                             :source source))))))
+
+(defun make-shader-from-tgsi-text (context processor tgsi-text &key name token-count)
+  "Create a vertex or fragment shader from TGSI-TEXT.
+TOKEN-COUNT is required and specifies the number of binary TGSI tokens,
+including the header and processor tokens, as reported by the translator."
+  (%make-shader-from-tgsi-text context processor tgsi-text tgsi-text token-count :name name))
+
+(defun make-shader-from-tgsi-file (context processor path &key name token-count-path)
+  "Load TGSI text from PATH and a binary token count from TOKEN-COUNT-PATH.
+The token count defaults to a sibling file with type tok."
+  (let* ((pathname (pathname path))
+         (token-count-path (or token-count-path
+                               (default-tgsi-token-count-path pathname)))
+         (tgsi-text (read-text-file pathname))
+         (token-count (read-tgsi-token-count token-count-path)))
+    (make-shader-from-tgsi-text context processor tgsi-text
+                                :name (or name (namestring pathname))
+                                :token-count token-count)))
+
 (defun make-shader (context processor source &key name)
   (multiple-value-bind (tgsi-text n-tokens)
       (mezzano.gui.virgl.tgsi:assemble processor source)
-    (let ((virgl (virgl context)))
-      (sup:with-mutex ((virgl-lock virgl) :resignal-errors virgl-error)
-        (let* ((id (allocate-object-id context))
-               (cmd-buf (encode-create-shader
-                         id
-                         (encode-shader-type processor)
-                         tgsi-text n-tokens
-                         nil nil)))
-          (encode-set-sub-ctx cmd-buf (context-id context))
-          (virgl-submit-simple-command-buffer-1 virgl cmd-buf)
-          (setf (gethash id (context-objects context))
-                (make-instance (ecase processor
-                                 (:vertex 'vertex-shader)
-                                 (:fragment 'fragment-shader))
-                               :context context
-                               :name name
-                               :id id
-                               :source source)))))))
+    (%make-shader-from-tgsi-text context processor source tgsi-text n-tokens :name name)))
 
 (defclass surface (object)
   ((%texture :initarg :texture :reader surface-texture)))
@@ -2093,6 +2191,32 @@ Avoid using context 0 because that's what the compositor and 2D rendering uses."
         (virgl-submit-simple-command-buffer-1 virgl cmd-buf)
         (setf (gethash id (context-objects context)) sampler-view)))))
 
+(defmethod destroy ((object object))
+  (let* ((context (context object))
+         (virgl (virgl context)))
+    (sup:with-mutex ((virgl-lock virgl) :resignal-errors virgl-error)
+      (when (object-id object)
+        (let ((cmd-buf (make-array 64
+                                   :element-type '(unsigned-byte 8)
+                                   :adjustable t
+                                   :fill-pointer 0)))
+          (encode-set-sub-ctx cmd-buf (context-id context))
+          (encode-destroy-object
+           cmd-buf
+           (object-id object)
+           (etypecase object
+             (shader +virgl-object-shader+)
+             (surface +virgl-object-surface+)
+             (vertex-elements +virgl-object-vertex-elements+)
+             (blend +virgl-object-blend+)
+             (rasterizer +virgl-object-rasterizer+)
+             (dsa +virgl-object-dsa+)
+             (sampler-state +virgl-object-sampler-state+)
+             (sampler-view +virgl-object-sampler-view+)))
+          (virgl-submit-simple-command-buffer-1 virgl cmd-buf)
+          (remhash (object-id object) (context-objects context))
+          (setf (slot-value object '%id) nil))))))
+
 (defclass command-buffer ()
   ((%context :initarg :context :reader context)
    (%name :initarg :name :reader name)
@@ -2414,4 +2538,18 @@ reused without consing."
                                               1)
                                 buf)
     (vector-push-extend-ub32/le 0 buf))
+  (values))
+
+(defun add-command-resource-copy-region (command-buffer
+                                         dst-resource dst-level dst-x dst-y dst-z
+                                         src-resource src-level src-x src-y src-z
+                                         w h d)
+  (check-command-buffer-not-finalized command-buffer)
+  (check-type dst-resource resource)
+  (check-type src-resource resource)
+  (encode-resource-copy-region
+   (command-buffer-data-array command-buffer)
+   (resource-id dst-resource) dst-level dst-x dst-y dst-z
+   (resource-id src-resource) src-level src-x src-y src-z
+   w h d)
   (values))
