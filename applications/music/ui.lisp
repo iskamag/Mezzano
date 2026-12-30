@@ -278,6 +278,7 @@
 ;;; =========================================================================
 
 (defconstant +liquid-nodes+ 128)
+(defvar *liquid-v-prev* (make-array +liquid-nodes+ :element-type 'single-float :initial-element 0.0f0))
 
 ;; Precomputed exact zero-mean spatial harmonics & smooth wall taper (zero sin/cos in hot loop!)
 (defvar *liquid-mode2*
@@ -369,44 +370,42 @@ exact zero net DC momentum so the waterline can NEVER drift or stick to the bott
               for w single-float = (- (* (- 1.0f0 r2) (exp (* -0.5f0 r2))) mean-w)
               do (incf (aref v i) (* velocity-delta w)))))))
 
-(defun step-liquid-sim (sim playing-p bass-env bass-flux mid-flux)
-  "Advance volume-conserving 1D shallow-water wave PDE by one fixed 60 Hz substep (0 B/f).
-Uses true loudness-respecting log-linear excitation + soft hyperbolic headroom + zero-mean
-Ricker impulses + well-damped harmonic breathing so quiet ambient piano stays glass-calm
-(~1..4 px) while loud punchy tracks stay expressive (~5..10 px) with zero flat clipping."
-  (declare (type single-float bass-env bass-flux mid-flux)
+(defun step-liquid-sim (sim playing-p bass-env bass-flux mid-flux &optional (hover-damp 1.0f0))
+  "Advance volume-conserving 1D shallow-water ripple PDE by one fixed 60 Hz substep (0 B/f).
+Pure glassy ripples driven strictly by real log-linear audio transients (zero fake sine slosh),
+with subtle Navier-Stokes viscosity (v * laplacian(v)) and gentle hover stillness for scrubbing."
+  (declare (type single-float bass-env bass-flux mid-flux hover-damp)
            (optimize (speed 3) (safety 0) (debug 0)))
   (when sim
     (let* ((h (the (simple-array single-float (128)) (liquid-sim-h sim)))
            (v (the (simple-array single-float (128)) (liquid-sim-v sim)))
+           (vp (the (simple-array single-float (128)) *liquid-v-prev*))
            (hn (the (simple-array single-float (128)) (liquid-sim-h-next sim)))
-           (m2 (the (simple-array single-float (128)) *liquid-mode2*))
-           (m4 (the (simple-array single-float (128)) *liquid-mode4*))
            (taper (the (simple-array single-float (128)) *liquid-dc-taper*))
            (n +liquid-nodes+)
            (v2p (liquid-sim-v2-p sim))
-           ;; Calibrated propagation stiffness, buoyant gravity, and clean water damping.
+           ;; Calm shallow-water propagation, buoyant restoring gravity, gentle viscosity, clean settle.
            (c2 0.19f0)
-           (k-grav 0.022f0)
-           (damp (if playing-p 0.938f0 0.875f0)))
+           (k-grav 0.020f0)
+           (visc 0.045f0)
+           (damp (if playing-p 0.946f0 0.875f0)))
       (declare (type fixnum n)
-               (type single-float c2 k-grav damp))
-      ;; 1. Loudness-respecting audio excitation (strictly zero-mean, strictly zero when silent)
+               (type single-float c2 k-grav visc damp))
+      ;; 1. Calm loudness-respecting ripple drops (zero fake sine-wave breathing!)
       (when playing-p
         (let* ((gate (max 0.0f0 (min 1.0f0 (* (- bass-env 0.015f0) 14.0f0))))
                (loud (min 1.0f0 (* bass-env 1.35f0)))
+               (hd (max 0.0f0 (min 1.0f0 hover-damp)))
                (f-low-base (if v2p (max 0.040f0 (liquid-sim-v2-energy-agc sim)) 0.055f0))
                (f-mid-base (if v2p (max 0.040f0 (liquid-sim-v2-flux-agc sim)) 0.055f0))
                (low-cd (if v2p (liquid-sim-v2-low-cd sim) 0))
                (mid-cd (if v2p (liquid-sim-v2-mid-cd sim) 0))
                (hsign (if v2p (liquid-sim-v2-hit-sign sim) 1.0f0))
                (prev-bf (liquid-sim-prev-bass-flux sim)))
-          (declare (type single-float gate loud f-low-base f-mid-base hsign prev-bf)
+          (declare (type single-float gate loud hd f-low-base f-mid-base hsign prev-bf)
                    (type fixnum low-cd mid-cd))
           (when (plusp low-cd) (decf low-cd))
           (when (plusp mid-cd) (decf mid-cd))
-          ;; Track slow onset-flux baselines ONLY on fresh FFT ticks, floored at 0.040
-          ;; so quiet tracks are never boosted into full-scale earthquakes.
           (when (> bass-flux 0.0f0)
             (let ((a (if (> bass-flux f-low-base) 0.06f0 0.012f0)))
               (declare (type single-float a))
@@ -415,7 +414,7 @@ Ricker impulses + well-damped harmonic breathing so quiet ambient piano stays gl
             (let ((a (if (> mid-flux f-mid-base) 0.06f0 0.012f0)))
               (declare (type single-float a))
               (setf f-mid-base (max 0.040f0 (+ f-mid-base (* (- mid-flux f-mid-base) a))))))
-          ;; 1a. Primary low/body onset -> graceful zero-mean Ricker swell with soft ceiling!
+          ;; 1a. Primary low/body onset -> calm traveling Ricker ripple
           (let ((low-thresh (max 0.028f0 (* f-low-base 1.12f0))))
             (declare (type single-float low-thresh))
             (when (and (> gate 0.08f0)
@@ -429,13 +428,13 @@ Ricker impulses + well-damped harmonic breathing so quiet ambient piano stays gl
                 (setf (liquid-sim-hit-pos sim) next-hp)
                 (let* ((u (+ 0.18f0 (* next-hp 0.64f0)))
                        (excess (max 0.0f0 (- bass-flux (max 0.022f0 (* f-low-base 0.85f0)))))
-                       (raw-v (* (+ 0.30f0 (* excess 7.5f0)) (+ 0.35f0 (* 0.95f0 loud)) gate))
-                       (mag (* 2.45f0 (/ raw-v (+ raw-v 1.15f0)))))
+                       (raw-v (* (+ 0.28f0 (* excess 7.0f0)) (+ 0.35f0 (* 0.90f0 loud)) gate))
+                       (mag (* 2.05f0 (/ raw-v (+ raw-v 1.15f0)) hd)))
                   (declare (type single-float u excess raw-v mag))
                   (inject-liquid-impulse sim u 9.5f0 (* hsign mag))
                   (setf hsign (- hsign)
                         low-cd 10)))))
-          ;; 1b. Melodic/piano/snare mid onset -> delicate capillary Ricker ripple!
+          ;; 1b. Melodic/piano/snare mid onset -> delicate capillary ripple
           (let ((mid-thresh (max 0.026f0 (* f-mid-base 1.15f0))))
             (declare (type single-float mid-thresh))
             (when (and (> gate 0.06f0)
@@ -446,53 +445,39 @@ Ricker impulses + well-damped harmonic breathing so quiet ambient piano stays gl
                      (u-mod (if (>= u-raw 1.0f0) (- u-raw 1.0f0) u-raw))
                      (u (+ 0.14f0 (* u-mod 0.72f0)))
                      (excess (max 0.0f0 (- mid-flux (max 0.020f0 (* f-mid-base 0.90f0)))))
-                     (raw-v (* (+ 0.24f0 (* excess 5.2f0)) (+ 0.35f0 (* 0.80f0 loud)) gate))
-                     (mag (* 1.35f0 (/ raw-v (+ raw-v 1.00f0)))))
+                     (raw-v (* (+ 0.22f0 (* excess 4.8f0)) (+ 0.35f0 (* 0.78f0 loud)) gate))
+                     (mag (* 1.08f0 (/ raw-v (+ raw-v 1.00f0)) hd)))
                 (declare (type single-float hp u-raw u-mod u excess raw-v mag))
-                (inject-liquid-impulse sim u 5.5f0 (* (- hsign) mag))
+                (inject-liquid-impulse sim u 6.0f0 (* (- hsign) mag))
                 (setf mid-cd 8))))
           (setf (liquid-sim-prev-bass-flux sim)
                 (if (> bass-flux 0.0f0)
                     (+ (* 0.50f0 prev-bf) (* 0.50f0 bass-flux))
                     (* 0.85f0 prev-bf)))
-          ;; 1c. Calm loudness-scaled harmonic breathing (steady-state ~0.5..2.5 px, never resonant!)
-          (when (> gate 0.04f0)
-            (let* ((sp (+ (liquid-sim-slosh-phase sim) (+ 0.022f0 (* loud 0.018f0))))
-                   (ap (if v2p
-                           (+ (liquid-sim-v2-ambient-phase sim) (+ 0.014f0 (* loud 0.011f0)))
-                           0.0f0))
-                   (two-pi #.(float (* 2.0d0 pi) 0.0f0)))
-              (declare (type single-float sp ap two-pi))
-              (when (>= sp two-pi) (decf sp two-pi))
-              (when (>= ap two-pi) (decf ap two-pi))
-              (setf (liquid-sim-slosh-phase sim) sp)
-              (when v2p (setf (liquid-sim-v2-ambient-phase sim) ap))
-              (let* ((breath (* gate (+ 0.14f0 (* 0.86f0 loud))))
-                     (d2 (* breath 0.048f0 (sin sp)))
-                     (d4 (* breath 0.020f0 (cos ap))))
-                (declare (type single-float breath d2 d4))
-                (loop for i fixnum from 1 below (1- n) do
-                  (incf (aref v i) (+ (* d2 (aref m2 i)) (* d4 (aref m4 i))))))))
           (when v2p
             (setf (liquid-sim-v2-energy-agc sim) f-low-base
                   (liquid-sim-v2-flux-agc sim) f-mid-base
                   (liquid-sim-v2-low-cd sim) low-cd
                   (liquid-sim-v2-mid-cd sim) mid-cd
                   (liquid-sim-v2-hit-sign sim) hsign))))
-      ;; 2. Integrate 1D shallow-water wave PDE with soft glass walls & exact DC-mode damping
+      ;; 2. Integrate 1D viscous shallow-water ripple PDE with soft glass walls & exact DC conservation
       (setf (aref hn 0) 0.0f0
             (aref v 0) 0.0f0
             (aref hn (1- n)) 0.0f0
             (aref v (1- n)) 0.0f0)
+      (dotimes (i n)
+        (setf (aref vp i) (aref v i)))
       (let ((sum-h 0.0f0)
             (sum-v 0.0f0))
         (declare (type single-float sum-h sum-v))
         (loop for i fixnum from 1 below (1- n) do
           (let* ((hi (aref h i))
-                 (lap (- (+ (aref h (1- i)) (aref h (1+ i))) (* 2.0f0 hi)))
-                 (vi (* (+ (aref v i) (* c2 lap) (- (* k-grav hi))) damp))
-                 (nh (max -16.5f0 (min 16.5f0 (+ hi vi)))))
-            (declare (type single-float hi lap vi nh))
+                 (vpi (aref vp i))
+                 (lap-h (- (+ (aref h (1- i)) (aref h (1+ i))) (* 2.0f0 hi)))
+                 (lap-v (- (+ (aref vp (1- i)) (aref vp (1+ i))) (* 2.0f0 vpi)))
+                 (vi (* (+ vpi (* c2 lap-h) (* visc lap-v) (- (* k-grav hi))) damp))
+                 (nh (max -14.0f0 (min 14.0f0 (+ hi vi)))))
+            (declare (type single-float hi vpi lap-h lap-v vi nh))
             (when (or (< i 8) (> i (- n 9)))
               (setf vi (* vi 0.90f0)
                     nh (* nh 0.94f0)))
@@ -508,7 +493,7 @@ Ricker impulses + well-damped harmonic breathing so quiet ambient piano stays gl
           (declare (type single-float inv-int dc-h dc-v max-e))
           (loop for i fixnum from 1 below (1- n) do
             (let* ((tp (aref taper i))
-                   (nh (max -16.5f0 (min 16.5f0 (- (aref hn i) (* dc-h tp)))))
+                   (nh (max -14.0f0 (min 14.0f0 (- (aref hn i) (* dc-h tp)))))
                    (vi (- (aref v i) (* dc-v tp)))
                    (e (+ (abs nh) (abs vi))))
               (declare (type single-float tp nh vi e))
