@@ -1,0 +1,42 @@
+--- a/src/expressionify.rs
++++ b/src/expressionify.rs
+@@ -20,6 +20,7 @@
+     blockty: wasmparser::BlockType,
+     old_exprs: Vec<Expr>,
+     then: Option<Vec<Expr>>,
++    then_reachable: bool,
+     name: String,
+     targeted: bool,
+     stack: Vec<Expr>,
+@@ -406,6 +407,7 @@
+             blockty,
+             old_exprs: std::mem::take(&mut self.exprs),
+             then: None,
++            then_reachable: false,
+             name: format!("{prefix}-{}", self.pc),
+             targeted: false,
+             stack: std::mem::take(&mut self.stack),
+@@ -536,6 +538,7 @@
+             blockty: try_table.ty,
+             old_exprs: std::mem::take(&mut self.exprs),
+             then: None,
++            then_reachable: false,
+             name,
+             targeted: false,
+             stack: std::mem::take(&mut self.stack),
+@@ -565,6 +568,7 @@
+         if !was_unreachable && !self.stack.is_empty() {
+             bail!("stack not empty at `else`");
+         }
++        self.block_stack[idx].then_reachable = !was_unreachable;
+         self.block_stack[idx].then = Some(std::mem::take(&mut self.exprs));
+         Ok(())
+     }
+@@ -578,6 +582,7 @@
+         // A try that has a handler is reachable at its End even if the current handler
+         // ended in a br/throw: the try body's normal-completion path reaches the End.
+         let becomes_reachable = match entry.kind {
++            BlockKind::If => entry.targeted || entry.then.is_none() || entry.then_reachable,
+             BlockKind::Loop => false,
+             BlockKind::Try => was_unreachable && (entry.targeted || entry.try_body.is_some()),
+             BlockKind::TryTable => was_unreachable && entry.targeted,

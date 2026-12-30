@@ -1,0 +1,295 @@
+--- original/cffi-20260101-git/cffi.asd
++++ deps/cffi-20260101-git/cffi.asd
+@@ -28,7 +28,7 @@
+ 
+ (in-package :asdf)
+ 
+-#-(or openmcl mcl sbcl cmucl scl clisp lispworks ecl allegro cormanlisp abcl mkcl clasp)
++#-(or mezzano openmcl mcl sbcl cmucl scl clisp lispworks ecl allegro cormanlisp abcl mkcl clasp)
+ (error "Sorry, this Lisp is not yet supported.  Patches welcome!")
+ 
+ (defsystem "cffi"
+@@ -39,7 +39,7 @@
+   :defsystem-depends-on (:trivial-features)
+   :depends-on ((:feature :darwin :uiop)
+                :alexandria
+-               :babel)
++               :babel :mezzano-audio-wasm)
+   :in-order-to ((test-op (load-op :cffi-tests)))
+   :perform (test-op (o c) (operate 'asdf:test-op :cffi-tests))
+   :components
+@@ -48,6 +48,7 @@
+     :components
+     ((:file "package")
+      (:file "sys-utils")
++     (:file "cffi-mezzano" :if-feature :mezzano)
+      (:file "cffi-openmcl" :if-feature :openmcl)
+      (:file "cffi-mcl" :if-feature :mcl)
+      (:file "cffi-sbcl" :if-feature :sbcl)
+--- original/cffi-20260101-git/src/types.lisp
++++ deps/cffi-20260101-git/src/types.lisp
+@@ -1067,7 +1067,7 @@
+                 :unsigned-long-long)))
+ 
+ ;;; Pretty safe bets.
+-(defctype :size #+64-bit :uint64 #+32-bit :uint32)
+-(defctype :ssize #+64-bit :int64 #+32-bit :int32)
++(defctype :size :uint32)
++(defctype :ssize :int32)
+ (defctype :ptrdiff :ssize)
+ (defctype :offset #+(or 64-bit bsd) :int64 #-(or 64-bit bsd) :int32)
+--- original/cl-mixed-20260101-git/bip-buffer.lisp
++++ deps/cl-mixed-20260101-git/bip-buffer.lisp
+@@ -128,7 +128,7 @@
+   (declare (optimize speed))
+   (declare (type (unsigned-byte 32) start))
+   (declare (type (simple-array * (*)) data))
+-  (static-vectors:static-vector-pointer data :offset start))
++  (mixed-wasm:static-vector-pointer data :offset start))
+ 
+ (defmacro with-buffer-tx ((data start size buffer &key (direction :input) ((:size initial-size) #xFFFFFFFF)) &body body)
+   (let ((bufferg (gensym "BUFFER"))
+@@ -141,6 +141,7 @@
+            `(multiple-value-bind (,start ,size) (request-read ,bufferg ,initial-size)
+               (declare (ignorable ,start ,size))
+               (declare (type (unsigned-byte 32) ,start ,size))
++              (mixed-wasm:sync-buffer ,data ,start ,size t)
+               (flet ((finish (&optional (,sizeg ,size)) (finish-read ,bufferg ,sizeg))
+                      (data-ptr (&optional (,data ,data) (,start ,start)) (data-ptr ,data ,start)))
+                 (declare (ignorable #'finish #'data-ptr))
+@@ -150,7 +151,7 @@
+            `(multiple-value-bind (,start ,size) (request-write ,bufferg ,initial-size)
+               (declare (ignorable ,start ,size))
+               (declare (type (unsigned-byte 32) ,start ,size))
+-              (flet ((finish (&optional (,sizeg ,size)) (finish-write ,bufferg ,sizeg))
++              (flet ((finish (&optional (,sizeg ,size)) (mixed-wasm:sync-buffer ,data ,start ,sizeg nil) (finish-write ,bufferg ,sizeg))
+                      (data-ptr (&optional (,data ,data) (,start ,start)) (data-ptr ,data ,start)))
+                 (declare (ignorable #'finish #'data-ptr))
+                 (declare (dynamic-extent #'finish #'data-ptr))
+--- original/cl-mixed-20260101-git/buffer.lisp
++++ deps/cl-mixed-20260101-git/buffer.lisp
+@@ -6,11 +6,11 @@
+ (defmethod initialize-instance :after ((buffer buffer) &key size virtual)
+   (if virtual
+       (setf (mixed:buffer-virtual-p (handle buffer)) 1)
+-      (let ((data (static-vectors:make-static-vector size :element-type 'single-float :initial-element 0f0))
++      (let ((data (mixed-wasm:make-static-vector size :element-type 'single-float :initial-element 0f0))
+             (handle (handle buffer)))
+         (setf (slot-value buffer 'data) data)
+         (setf (mixed:buffer-size handle) size)
+-        (setf (mixed:buffer-data handle) (static-vectors:static-vector-pointer data)))))
++        (setf (mixed:buffer-data handle) (mixed-wasm:static-vector-pointer data)))))
+ 
+ (defmethod describe-object :after ((buffer buffer) stream)
+   (format stream "~&
+@@ -30,7 +30,7 @@
+ (defmethod free ((buffer buffer))
+   (unless (mixed:buffer-virtual-p (handle buffer))
+     (when (slot-boundp buffer 'data)
+-      (static-vectors:free-static-vector (data buffer))
++      (mixed-wasm:free-static-vector (data buffer))
+       (slot-makunbound buffer 'data))))
+ 
+ (defmethod clear ((buffer buffer))
+@@ -42,14 +42,14 @@
+ (defmethod (setf size) (size (buffer buffer))
+   (unless (= size (size buffer))
+     (let ((old (data buffer))
+-          (new (static-vectors:make-static-vector size :element-type 'single-float)))
+-      (static-vectors:replace-foreign-memory
+-       (static-vectors:static-vector-pointer new) (static-vectors:static-vector-pointer old)
+-       (* (cffi:foreign-type-size :float) (length old)))
++          (new (mixed-wasm:make-static-vector size :element-type 'single-float)))
++      (mixed-wasm:replace-foreign-memory
++       (mixed-wasm:static-vector-pointer new) (mixed-wasm:static-vector-pointer old)
++       (* (cffi:foreign-type-size :float) (min size (length old))))
+       (setf (slot-value buffer 'data) new)
+-      (setf (mixed:buffer-data (handle buffer)) (static-vectors:static-vector-pointer new))
++      (setf (mixed:buffer-data (handle buffer)) (mixed-wasm:static-vector-pointer new))
+       (setf (mixed:buffer-size (handle buffer)) (length new))
+-      (static-vectors:free-static-vector old)))
++      (mixed-wasm:free-static-vector old)))
+   size)
+ 
+ (defmacro with-buffers (size buffers &body body)
+--- original/cl-mixed-20260101-git/cl-mixed.asd
++++ deps/cl-mixed-20260101-git/cl-mixed.asd
+@@ -10,6 +10,7 @@
+   :serial T
+   :components ((:file "package")
+                (:file "low-level")
++               (:file "wasm-buffers")
+                (:file "toolkit")
+                (:file "c-object")
+                (:file "bip-buffer")
+@@ -53,7 +54,6 @@
+                 :components ((:file "dummy")))
+                (:file "documentation"))
+   :depends-on (:alexandria
+-               :static-vectors
+                :cffi
+                :trivial-features
+                :documentation-utils))
+--- original/cl-mixed-20260101-git/extensions/wav.lisp
++++ deps/cl-mixed-20260101-git/extensions/wav.lisp
+@@ -64,7 +64,7 @@
+         (size (decode-int stream 4)))
+     (prog1 (list* :label label
+                   :start (+ start 4)
+-                  :end (+ start size)
++                  :end (+ start 4 size)
+                   (decode-block-type label stream))
+       (file-position stream (evenify (+ start size 4))))))
+ 
+--- original/cl-mixed-20260101-git/low-level.lisp
++++ deps/cl-mixed-20260101-git/low-level.lisp
+@@ -12,6 +12,7 @@
+     (:windows "libgcc_s_seh-1.dll")))
+ 
+ (define-foreign-library libmixed
++  (:mezzano "libmixed.wasm")
+   (:android
+    (:or "libmixed.so.2" "libmixed2.so" "libmixed.so"
+         #+X86 "libmixed-android-i686.so"
+@@ -44,8 +45,8 @@
+   (:nx "libmixed.nro")
+   (t (:default "mixed")))
+ 
+-(defctype size_t #+64-bit :uint64 #+32-bit :uint32)
+-(defctype ssize_t #+64-bit :int64 #+32-bit :int32)
++(defctype size_t :uint32)
++(defctype ssize_t :int32)
+ (defctype channel_t :uint8)
+ (defctype decibel_t :float)
+ (defctype duration_t :float)
+--- original/cl-mixed-20260101-git/pack.lisp
++++ deps/cl-mixed-20260101-git/pack.lisp
+@@ -6,7 +6,7 @@
+ (defmethod initialize-instance :after ((pack pack) &key frames encoding channels samplerate)
+   (let ((handle (handle pack)))
+     (setf (data pack) (when frames
+-                        (static-vectors:make-static-vector
++                        (mixed-wasm:make-static-vector
+                          (* frames channels (samplesize encoding))
+                          :element-type '(unsigned-byte 8) :initial-element 0)))
+     (setf (mixed:pack-encoding handle) encoding)
+@@ -39,11 +39,11 @@
+ 
+ (defmethod free ((pack pack))
+   (when (slot-boundp pack 'data)
+-    (static-vectors:free-static-vector (data pack))
++    (mixed-wasm:free-static-vector (data pack))
+     (slot-makunbound pack 'data)))
+ 
+ (defmethod (setf data) ((data vector) (pack pack))
+-  (setf (mixed:pack-data (handle pack)) (static-vectors:static-vector-pointer data))
++  (setf (mixed:pack-data (handle pack)) (mixed-wasm:static-vector-pointer data))
+   (setf (mixed:pack-size (handle pack)) (length data))
+   (setf (slot-value pack 'data) data))
+ 
+@@ -68,14 +68,14 @@
+ (defmethod (setf size) :before (size (pack pack))
+   (unless (= size (size pack))
+     (let ((old (data pack))
+-          (new (static-vectors:make-static-vector size :element-type '(unsigned-byte 8))))
+-      (static-vectors:replace-foreign-memory
+-       (static-vectors:static-vector-pointer new) (static-vectors:static-vector-pointer old)
+-       (size pack))
++          (new (mixed-wasm:make-static-vector size :element-type '(unsigned-byte 8))))
++      (mixed-wasm:replace-foreign-memory
++       (mixed-wasm:static-vector-pointer new) (mixed-wasm:static-vector-pointer old)
++       (min size (size pack)))
+       (setf (slot-value pack 'data) new)
+-      (setf (mixed:pack-data (handle pack)) (static-vectors:static-vector-pointer new))
++      (setf (mixed:pack-data (handle pack)) (mixed-wasm:static-vector-pointer new))
+       (setf (mixed:pack-size (handle pack)) (length new))
+-      (static-vectors:free-static-vector old)))
++      (mixed-wasm:free-static-vector old)))
+   size)
+ 
+ (defmethod transfer ((from buffer) (to pack))
+--- original/cl-mixed-20260101-git/segments/convolution.lisp
++++ deps/cl-mixed-20260101-git/segments/convolution.lisp
+@@ -13,7 +13,7 @@
+        (cffi:with-pointer-to-vector-data (ptr fir)
+          (mixed:make-segment-convolution framesize ptr (length fir) samplerate (handle space))))
+       (buffer
+-       (let ((ptr (static-vectors:static-vector-pointer (data fir))))
++       (let ((ptr (mixed-wasm:static-vector-pointer (data fir))))
+          (mixed:make-segment-convolution framesize ptr (size fir) samplerate (handle space))))))
+   (when wet (setf (wet space) wet)))
+ 
+--- original/cl-mixed-20260101-git/toolkit.lisp
++++ deps/cl-mixed-20260101-git/toolkit.lisp
+@@ -46,7 +46,7 @@
+        (handler-case
+            (loop
+              (restart-case
+-                 (handler-bind ((error #'invoke-debugger))
++                 (handler-bind (#-mezzano (error #'invoke-debugger))
+                    (return
+                      (locally
+                          ,@body)))
+--- original/harmony-20260101-git/package.lisp
++++ deps/harmony-20260101-git/package.lisp
+@@ -78,5 +78,7 @@
+     (:shadowing-import-from #:org.shirakumo.fraf.mixed #:chain)))
+ 
+ (let ((symbols ()))
+-  (do-symbols (symb '#:org.shirakumo.fraf.harmony.user) (push symb symbols))
++  (do-symbols (symb '#:org.shirakumo.fraf.harmony.user)
++    (when (eq symb (find-symbol (symbol-name symb) :org.shirakumo.fraf.harmony.user))
++      (pushnew symb symbols)))
+   (export symbols '#:org.shirakumo.fraf.harmony.user))
+--- original/harmony-20260101-git/simple.lisp
++++ deps/harmony-20260101-git/simple.lisp
+@@ -12,7 +12,8 @@
+                                   (find-symbol ,(string function) ,(string package)))
+                              (constantly NIL))
+                          ,@args)))
+-    (or (try :sdl2)
++    (or #+mezzano (try :mezzano)
++        (try :sdl2)
+         (try :out123)
+         (try :jack (c org.shirakumo.fraf.mixed.jack present-p))
+         #+nx (try :nxau)
+@@ -37,6 +38,7 @@
+       (:aaudio (find-segment :org.shirakumo.fraf.mixed.aaudio))
+       (:alsa (find-segment :org.shirakumo.fraf.mixed.alsa))
+       (:coreaudio (find-segment :org.shirakumo.fraf.mixed.coreaudio))
++      (:mezzano (find-segment :org.shirakumo.fraf.mixed.mezzano))
+       (:dummy (find-segment :org.shirakumo.fraf.mixed.dummy))
+       (:jack (find-segment :org.shirakumo.fraf.mixed.jack))
+       (:nxau (find-segment :org.shirakumo.fraf.mixed.nxau))
+@@ -70,7 +72,7 @@
+     (mixed:revalidate unpacker)
+     (let ((convert (mixed:make-channel-convert :in source-channels :out channels)))
+       (connect unpacker T convert T)
+-      (format *error-output* "~&[Harmony] Will use ~s for input (~ax~a @ ~akHz)~%"
++      (format *error-output* "~&[Harmony] Will use ~s for input (~ax~a @ ~a Hz)~%"
+               (class-name (class-of source)) channels (mixed:encoding unpacker) (mixed:samplerate unpacker))
+       (add-to chain source unpacker convert))))
+ 
+@@ -87,7 +89,7 @@
+     (let ((convert (mixed:make-channel-convert :in source-channels :out channels)))
+       (setf (slot-value convert 'name) :upmix)
+       (connect convert T packer T)
+-      (format *error-output* "~&[Harmony] Will use ~s for output (~ax~a @ ~akHz)~%"
++      (format *error-output* "~&[Harmony] Will use ~s for output (~ax~a @ ~a Hz)~%"
+               (class-name (class-of drain)) channels (mixed:encoding packer) (mixed:samplerate packer))
+       (add-to chain convert packer drain))))
+ 
+--- original/harmony-20260101-git/voice.lisp
++++ deps/harmony-20260101-git/voice.lisp
+@@ -115,7 +115,10 @@
+                (if (= 0 (mixed:available-read (mixed:output 0 voice)))
+                    (funcall on-end arg)
+                    (setf (mixed:done-p voice) NIL))))
+-        (mixed:add (apply #'make-source-for source :pack (mixed:pack unpacker) :on-end #'on-end :on-frame-change #'on-frame-change args) voice))
++        (mixed::with-cleanup-on-failure (free-unpacker unpacker *server*)
++          (mixed:add (apply #'make-source-for source :pack (mixed:pack unpacker)
++                             :on-end #'on-end :on-frame-change #'on-frame-change args)
++                     voice)))
+       (mixed:add unpacker voice)
+       (mixed:revalidate unpacker)
+       (dolist (effect effects)
