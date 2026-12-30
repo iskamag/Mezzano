@@ -505,8 +505,8 @@
                   ;; No memory. If there's memory available, then expand the area, otherwise run the GC.
                   ;; Running the GC cannot be done when pseudo-atomic.
                   (cond ((expand-allocation-area :general
-                                                 (* sys.int::+tlab-size+ 8)
-                                                 ;; (* words 8)
+                                                 (max (* sys.int::+tlab-size+ 8)
+                                                      (* words 8))
                                                  '*general-area-expansion-granularity*
                                                  'sys.int::*general-area-young-gen-limit*
                                                  sys.int::+address-tag-general+)
@@ -781,17 +781,18 @@
 
 (defun sys.int::make-function (tag machine-code fixups constants gc-info &optional wired)
   (let* ((mc-size (ceiling (+ (length machine-code) 16) 16))
-         (gc-info-size (ceiling (length gc-info) 8))
+         (gc-info-units (ceiling (+ (length gc-info) 4) 16))
          (pool-size (length constants))
-         (total (+ (* mc-size 2) pool-size gc-info-size)))
+         (total (+ (* mc-size 2) pool-size (* gc-info-units 2))))
     (assert (< mc-size (ash 1 (byte-size sys.int::+function-header-code-size+))))
-    (assert (< pool-size (ash 1 (byte-size sys.int::+function-header-pool-size+))))
-    (assert (< (length gc-info) (ash 1 (byte-size sys.int::+function-header-metadata-size+))))
+    (assert (< pool-size sys.int::+function-header-pool-size-limit+))
+    (assert (< gc-info-units (ash 1 (byte-size sys.int::+function-header-metadata-size+))))
     (let* ((object (%allocate-function
                     tag
                     (logior (dpb mc-size sys.int::+function-header-code-size+ 0)
-                            (dpb pool-size sys.int::+function-header-pool-size+ 0)
-                            (dpb (length gc-info) sys.int::+function-header-metadata-size+ 0))
+                            (dpb (ldb (byte 12 0) pool-size) sys.int::+function-header-pool-size-low+ 0)
+                            (dpb (ldb (byte 4 12) pool-size) sys.int::+function-header-pool-size-high+ 0)
+                            (dpb gc-info-units sys.int::+function-header-metadata-size+ 0))
                     total
                     wired))
            (address (sys.int::object-base-address object)))
@@ -835,10 +836,13 @@
         (dotimes (i (length constants))
           (setf (sys.int::%object-ref-t object (+ constant-pool-base i))
                 (aref constants i))))
-      ;; Initialize GC info.
+      ;; Initialize GC info, followed by an end terminator and padding.
       (let ((gc-info-offset (+ -8 (* mc-size 16) (* pool-size 8))))
         (dotimes (i (length gc-info))
-          (setf (sys.int::%object-ref-unsigned-byte-8 object (+ gc-info-offset i)) (aref gc-info i))))
+          (setf (sys.int::%object-ref-unsigned-byte-8 object (+ gc-info-offset i)) (aref gc-info i)))
+        (loop for i from (length gc-info) below (* gc-info-units 16)
+              do (setf (sys.int::%object-ref-unsigned-byte-8 object (+ gc-info-offset i))
+                       (if (< i (+ (length gc-info) 4)) #xFF 0))))
       object)))
 
 (defun sys.int::%allocate-instance (layout)

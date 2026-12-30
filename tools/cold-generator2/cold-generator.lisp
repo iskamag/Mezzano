@@ -23,6 +23,7 @@
 
 (defparameter *supervisor-source-files*
   '("supervisor/entry.lisp"
+    "supervisor/memory-types.lisp"
     ("supervisor/x86-64/cpu.lisp" :x86-64)
     ("supervisor/arm64/cpu.lisp" :arm64)
     ("supervisor/arm64/cache.lisp" :arm64)
@@ -49,6 +50,7 @@
     "supervisor/pager.lisp"
     ("supervisor/x86-64/pager.lisp" :x86-64)
     ("supervisor/arm64/pager.lisp" :arm64)
+    "supervisor/physical-region.lisp"
     "supervisor/time.lisp"
     ("supervisor/x86-64/time.lisp" :x86-64)
     ("supervisor/arm64/time.lisp" :arm64)
@@ -71,6 +73,8 @@
     "supervisor/profiler.lisp"
     "supervisor/support.lisp"
     "supervisor/acpi.lisp"
+    "supervisor/acpi-aml.lisp"
+    ("supervisor/x86-64/acpi-idle.lisp" :x86-64)
     "supervisor/efi.lisp"
     ("supervisor/x86-64/platform.lisp" :x86-64)
     ("supervisor/arm64/platform.lisp" :arm64)
@@ -89,8 +93,12 @@
     "runtime/symbol.lisp"
     "runtime/function.lisp"
     "runtime/instance.lisp"
+    "supervisor/xhci.lisp"
+    "supervisor/xhci-storage.lisp"
     "supervisor/fdt.lisp"
-    "supervisor/dma-buffer.lisp"))
+    "supervisor/dma-buffer.lisp"
+    "supervisor/nvme.lisp"
+    ("supervisor/sdhci.lisp" :x86-64)))
 
 (defparameter *source-files*
   '("system/cold-start.lisp"
@@ -232,6 +240,7 @@
     "drivers/network-card.lisp"
     "drivers/virtio-net.lisp"
     ("drivers/rtl8168.lisp" :x86-64)
+    ("drivers/e1000.lisp" :x86-64)
     "net/package.lisp"
     "net/network.lisp"
     "net/ethernet.lisp"

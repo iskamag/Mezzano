@@ -8,7 +8,7 @@
 
 (defun function-pool-size (function)
   (%type-check function +object-tag-function+ 'compiled-function)
-  (ldb +function-header-pool-size+ (%object-header-data function)))
+  (function-header-pool-size (%object-header-data function)))
 
 (defun function-code-size (function)
   (%type-check function +object-tag-function+ 'compiled-function)
@@ -16,7 +16,7 @@
 
 (defun function-gc-metadata-size (function)
   (%type-check function +object-tag-function+ 'compiled-function)
-  (ldb +function-header-metadata-size+ (%object-header-data function)))
+  (* (ldb +function-header-metadata-size+ (%object-header-data function)) 16))
 
 (defun function-pool-base (function)
   (%type-check function +object-tag-function+ 'compiled-function)
@@ -51,8 +51,7 @@
   "Return the address of and the number of bytes in FUNCTION's GC info."
   (%type-check function +object-tag-function+ 'compiled-function)
   (let* ((address (logand (lisp-object-address function) -16))
-         (gc-length (ldb +function-header-metadata-size+
-                         (%object-header-data function)))
+         (gc-length (function-gc-metadata-size function))
          (mc-size (function-code-size function))
          (n-constants (function-pool-size function)))
     (values (+ address mc-size (* n-constants 8)) ; Address.
@@ -77,10 +76,10 @@ Arguments to FUNCTION:
   (let* ((fn-address (logand (lisp-object-address function-to-inspect) -16))
          (header-data (%object-header-data function-to-inspect))
          (mc-size (* (ldb +function-header-code-size+ header-data) 16))
-         (n-constants (ldb +function-header-pool-size+ header-data))
+         (n-constants (function-header-pool-size header-data))
          ;; Address of GC metadata & the length.
          (address (+ fn-address mc-size (* n-constants 8)))
-         (length (ldb +function-header-metadata-size+ header-data))
+         (length (* (ldb +function-header-metadata-size+ header-data) 16))
          ;; Position within the metadata.
          (position 0))
     (flet ((consume (&optional (errorp t))
@@ -91,7 +90,16 @@ Arguments to FUNCTION:
              (prog1 (memref-unsigned-byte-8 address position)
                (incf position))))
       (declare (dynamic-extent #'consume))
-      (loop (let ((start-offset-in-function 0)
+      (loop
+         ;; A valid start-offset varint is at most four bytes and cannot end
+         ;; with the continuation bit set, so four 0xFF bytes mark the end.
+         (when (and (<= (+ position 4) length)
+                    (eql (memref-unsigned-byte-8 address position) #xFF)
+                    (eql (memref-unsigned-byte-8 address (+ position 1)) #xFF)
+                    (eql (memref-unsigned-byte-8 address (+ position 2)) #xFF)
+                    (eql (memref-unsigned-byte-8 address (+ position 3)) #xFF))
+           (return-from map-function-gc-metadata))
+         (let ((start-offset-in-function 0)
                   flags-and-pvr
                   mv-and-ia
                   (pv 0)

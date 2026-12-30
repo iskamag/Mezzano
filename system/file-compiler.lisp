@@ -16,6 +16,8 @@
   `(find-class ',(class-name object)))
 
 (defvar *compile-parallel* nil)
+(defvar *compile-file-worker-stack-size* (* 1024 1024)
+  "Control stack size for parallel compile-file worker threads.")
 (defvar *top-level-form-number* nil)
 
 (defvar *fixup-table* nil)
@@ -788,7 +790,7 @@ NOTE: Non-compound forms (after macro-expansion) are ignored."
 (defvar *deferred-functions*)
 
 (defclass deferred-function ()
-  ((%ast :initarg :ast :reader deferred-function-ast)
+  ((%ast :initarg :ast :accessor deferred-function-ast)
    (%tlf-number :initarg :tlf-number :reader deferred-function-tlf-number)
    (%optimize-policy :initarg :optimize-policy :reader deferred-function-optimize-policy)
    (%compiled-function :initarg :compiled-function :accessor deferred-function-function)
@@ -826,10 +828,13 @@ NOTE: Non-compound forms (after macro-expansion) are ignored."
                           (mezzano.supervisor:fifo-push `(:error ,work ,c) return-fifo))))
               (let* ((*current-deferred-function* work)
                      (*top-level-form-number* (deferred-function-tlf-number work))
-                     (mezzano.compiler::*optimize-policy* (deferred-function-optimize-policy work)))
-                (setf (deferred-function-function work)
-                      (mezzano.compiler::compile-ast (deferred-function-ast work)
-                                                     *llf-architecture*)))
+                     (mezzano.compiler::*optimize-policy* (deferred-function-optimize-policy work))
+                     (ast (deferred-function-ast work)))
+                ;; Release the AST as soon as the function is compiled; large
+                ;; generated functions otherwise keep gigabytes live.
+                (setf (deferred-function-ast work) nil
+                      (deferred-function-function work)
+                      (mezzano.compiler::compile-ast ast *llf-architecture*)))
               (mezzano.supervisor:fifo-push work return-fifo))))
     (mezzano.supervisor:fifo-push :exit return-fifo)))
 
@@ -912,6 +917,7 @@ NOTE: Non-compound forms (after macro-expansion) are ignored."
                                                     (*compile-file-truename* ,*compile-file-truename*)
                                                     (*llf-architecture* ,*llf-architecture*)
                                                     ,@(mezzano.compiler::compiler-state-bindings))
+                                :stack-size *compile-file-worker-stack-size*
                                 :priority :low)
                                workers))
                    (loop

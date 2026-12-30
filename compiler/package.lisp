@@ -190,6 +190,8 @@
    #:find-definitions
 
    ;; cl-nibbles-like accessors
+   #:ub8ref/be #:ub8ref/le
+   #:sb8ref/be #:sb8ref/le
    #:ub16ref/be #:ub16ref/le
    #:sb16ref/be #:sb16ref/le
    #:ub32ref/be #:ub32ref/le
@@ -566,6 +568,25 @@
            #:with-symbol-spinlock
            #:map-physical-memory
            #:map-physical-memory-early
+           #:map-physical-range
+           #:map-physical-range-early
+           #:set-physical-range-cache-mode
+           #:physical-address-memory-type
+           #:+memory-types+
+           #:valid-memory-type-p
+           #:check-memory-type
+           #:effective-memory-type
+           #:memattr-table
+           #:write-fence
+           #:write-combining-fence
+           #:physical-region
+           #:physical-region-p
+           #:physical-region-physical-address
+           #:physical-region-virtual-address
+           #:physical-region-length
+           #:physical-region-cache-mode
+           #:map-physical-region
+           #:unmap-physical-region
            #:add-deferred-boot-action
            #:logical-core-count
            #:get-high-precision-timer

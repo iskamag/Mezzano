@@ -159,6 +159,20 @@
   (fe::define-transform make-sse-vector ((value (unsigned-byte 64)))
       ((:optimize (= safety 0) (= speed 3)))
     `(the sse-vector (fe::call %make-sse-vector/ub64 ,value)))
+  ;; FIXNUM alone doesn't prove non-negativity. Keep the public
+  ;; constructor's type error on the cold path and expose the result
+  ;; type to subsequent SIMD transforms. The narrower transform below
+  ;; can omit this check entirely.
+  (fe::define-transform make-sse-vector ((value fixnum))
+      ((:optimize (= safety 0) (= speed 3)))
+    `(the sse-vector
+          (progn
+            (if (fe::call mezzano.runtime::%fixnum-< ,value '0)
+                (progn
+                  (fe::call sys.int::raise-type-error ,value '(unsigned-byte 128))
+                  (fe::call sys.int::%%unreachable))
+                'nil)
+            (fe::call %make-sse-vector/fixnum ,value))))
   (fe::define-transform make-sse-vector ((value (and fixnum (integer 0))))
       ((:optimize (= safety 0) (= speed 3)))
     `(the sse-vector (fe::call %make-sse-vector/fixnum ,value)))
@@ -289,23 +303,29 @@ The total access width must be at least 8 bits and no larger than 128 bits."
                        collect `(def* ,width ,signedp ,n-lanes ,access-width))))
              (def* (width signedp n-lanes access-width)
                (let ((type `(simple-array (,(if signedp 'signed-byte 'unsigned-byte) ,width) (*)))
-                     (access-fn (ecase access-width
-                                  (8 '%%object-ref-sse-vector/8-unscaled)
-                                  (16 '%%object-ref-sse-vector/16-unscaled)
-                                  (32 '%%object-ref-sse-vector/32-unscaled)
-                                  (64 '%%object-ref-sse-vector/64-unscaled)
-                                  (128 '%%object-ref-sse-vector/128-unscaled))))
+                     (access-fn (if (= width 32)
+                                    (ecase access-width
+                                      (32 '%%object-ref-sse-vector/32-ub32)
+                                      (64 '%%object-ref-sse-vector/64-ub32)
+                                      (128 '%%object-ref-sse-vector/128-ub32))
+                                    (ecase access-width
+                                      (8 '%%object-ref-sse-vector/8-unscaled)
+                                      (16 '%%object-ref-sse-vector/16-unscaled)
+                                      (32 '%%object-ref-sse-vector/32-unscaled)
+                                      (64 '%%object-ref-sse-vector/64-unscaled)
+                                      (128 '%%object-ref-sse-vector/128-unscaled))))
+                     (stride (if (= width 32) 1 (/ width 8))))
                  `(progn
                     (fe::define-transform sse-vector-ref ((vector ,type array-type) (n-lanes (eql ,n-lanes)) (index fixnum index-type))
                         ((:optimize (= safety 0) (= speed 3)))
                       `(the sse-vector (progn
                                          ,(fe::insert-bounds-check vector array-type index index-type :adjust (1- ,n-lanes))
-                                         (fe::call ,',access-fn ,vector (fe::call c::%fast-fixnum-* ,index ',',(/ width 8))))))
+                                         (fe::call ,',access-fn ,vector (fe::call c::%fast-fixnum-* ,index ',',stride)))))
                     (fe::define-transform (setf sse-vector-ref) ((sse-vector sse-vector) (vector ,type array-type) (n-lanes (eql ,n-lanes)) (index fixnum index-type))
                         ((:optimize (= safety 0) (= speed 3)))
                       `(the sse-vector (progn
                                          ,(fe::insert-bounds-check vector array-type index index-type :adjust (1- ,n-lanes))
-                                         (fe::call (setf ,',access-fn) ,sse-vector ,vector (fe::call c::%fast-fixnum-* ,index ',',(/ width 8))))))))))
+                                         (fe::call (setf ,',access-fn) ,sse-vector ,vector (fe::call c::%fast-fixnum-* ,index ',',stride)))))))))
     (def 8 nil)
     (def 16 nil)
     (def 32 nil)
@@ -337,10 +357,10 @@ The total access width must be at least 8 bits and no larger than 128 bits."
   (export 'u32.4-aref)
   (fe::define-transform u32.4-aref ((vector (simple-array (unsigned-byte 32) (*)) array-type) (index fixnum index-type))
       ((:optimize (= safety 0) (= speed 3)))
-    `(the sse-vector (fe::call %%object-ref-sse-vector/128-unscaled ,vector (fe::call c::%fast-fixnum-* ,index '4))))
+    `(the sse-vector (fe::call %%object-ref-sse-vector/128-ub32 ,vector ,index)))
   (fe::define-transform (setf u32.4-aref) ((sse-vector sse-vector) (vector (simple-array (unsigned-byte 32) (*)) array-type) (index fixnum index-type))
       ((:optimize (= safety 0) (= speed 3)))
-    `(the sse-vector (fe::call (setf %%object-ref-sse-vector/128-unscaled) ,sse-vector ,vector (fe::call c::%fast-fixnum-* ,index '4)))))
+    `(the sse-vector (fe::call (setf %%object-ref-sse-vector/128-ub32) ,sse-vector ,vector ,index))))
 
 (declaim (inline make-sse-vector-single-float))
 (defun make-sse-vector-single-float (&optional (a 0.0) (b 0.0) (c 0.0) (d 0.0))
@@ -445,12 +465,12 @@ The values in the other lanes of the vector are indeterminate and may not be zer
       ((:optimize (= safety 0) (= speed 3)))
     `(the sse-vector (progn
                        ,(fe::insert-bounds-check vector array-type index index-type)
-                       (fe::call %%object-ref-sse-vector/32-unscaled ,vector (fe::call c::%fast-fixnum-* ,index '4)))))
+                       (fe::call %%object-ref-sse-vector/32-ub32 ,vector ,index))))
   (fe::define-transform (setf sse-vector-single-float-1-ref) ((sse-vector sse-vector) (vector (simple-array single-float (*)) array-type) (index fixnum index-type))
       ((:optimize (= safety 0) (= speed 3)))
     `(the sse-vector (progn
                        ,(fe::insert-bounds-check vector array-type index index-type)
-                       (fe::call (setf %%object-ref-sse-vector/32-unscaled) ,sse-vector ,vector (fe::call c::%fast-fixnum-* ,index '4))))))
+                       (fe::call (setf %%object-ref-sse-vector/32-ub32) ,sse-vector ,vector ,index)))))
 
 (defun sse-vector-single-float-2-ref (vector index)
   "Read 2 single-floats from the simple 1D single-float array VECTOR into lanes 0 and 1 of an sse-vector, with the remaining lanes set to zero."
@@ -471,12 +491,12 @@ The values in the other lanes of the vector are indeterminate and may not be zer
       ((:optimize (= safety 0) (= speed 3)))
     `(the sse-vector (progn
                        ,(fe::insert-bounds-check vector array-type index index-type :adjust 1)
-                       (fe::call %%object-ref-sse-vector/64-unscaled ,vector (fe::call c::%fast-fixnum-* ,index '4)))))
+                       (fe::call %%object-ref-sse-vector/64-ub32 ,vector ,index))))
   (fe::define-transform (setf sse-vector-single-float-2-ref) ((sse-vector sse-vector) (vector (simple-array single-float (*)) array-type) (index fixnum index-type))
       ((:optimize (= safety 0) (= speed 3)))
     `(the sse-vector (progn
                        ,(fe::insert-bounds-check vector array-type index index-type :adjust 1)
-                       (fe::call (setf %%object-ref-sse-vector/64-unscaled) ,sse-vector ,vector (fe::call c::%fast-fixnum-* ,index '4))))))
+                       (fe::call (setf %%object-ref-sse-vector/64-ub32) ,sse-vector ,vector ,index)))))
 
 (defun sse-vector-single-float-4-ref (vector index)
   "Read 4 single-floats from the simple 1D single-float array VECTOR into an sse-vector."
@@ -501,12 +521,12 @@ The values in the other lanes of the vector are indeterminate and may not be zer
       ((:optimize (= safety 0) (= speed 3)))
     `(the sse-vector (progn
                        ,(fe::insert-bounds-check vector array-type index index-type :adjust 3)
-                       (fe::call %%object-ref-sse-vector/128-unscaled ,vector (fe::call c::%fast-fixnum-* ,index '4)))))
+                       (fe::call %%object-ref-sse-vector/128-ub32 ,vector ,index))))
   (fe::define-transform (setf sse-vector-single-float-4-ref) ((sse-vector sse-vector) (vector (simple-array single-float (*)) array-type) (index fixnum index-type))
       ((:optimize (= safety 0) (= speed 3)))
     `(the sse-vector (progn
                        ,(fe::insert-bounds-check vector array-type index index-type :adjust 3)
-                       (fe::call (setf %%object-ref-sse-vector/128-unscaled) ,sse-vector ,vector (fe::call c::%fast-fixnum-* ,index '4))))))
+                       (fe::call (setf %%object-ref-sse-vector/128-ub32) ,sse-vector ,vector ,index)))))
 
 (defun sse-vector-short-float-1-ref (vector index)
   "Read 1 short-float from the simple 1D short-float array VECTOR into lane 0 of an sse-vector, with the remaining lanes set to zero."
@@ -1100,7 +1120,6 @@ The values in the other lanes of the vector are indeterminate and may not be zer
 (define-simd-float-op cmpordpd %cmpordpd/sse)
 
 (define-simd-float-com-op comieqss %comieqss/sse)
-(define-simd-float-com-op comieqss %comieqss/sse)
 (define-simd-float-com-op comigtss %comigtss/sse)
 (define-simd-float-com-op comigess %comigess/sse)
 (define-simd-float-com-op comiless %comiless/sse)
@@ -1163,8 +1182,7 @@ The values in the other lanes of the vector are indeterminate and may not be zer
   (export 'shufpd)
   (fe::define-transform shufpd ((a sse-vector) (b sse-vector) (control (unsigned-byte 8)))
       ((:optimize (= safety 0) (= speed 3)))
-    `(the sse-vector (fe::call %shufpd/sse ,a ,b ,control))
-    (fe::mark-as-constant-foldable 'shufpd))
+    `(the sse-vector (fe::call %shufpd/sse ,a ,b ,control)))
   (fe::mark-as-constant-foldable 'shufpd)
   (fe::mark-as-constant-foldable '%shufpd/sse))
 
@@ -1348,7 +1366,7 @@ The values in the other lanes of the vector are indeterminate and may not be zer
   (fe::define-transform pextrw ((a mmx-vector) (imm (unsigned-byte 8)))
       ((:optimize (= safety 0) (= speed 3)))
     `(the (unsigned-byte 16) (fe::call %pextrw/mmx ,a ,imm)))
-  (fe::define-transform pextrw ((a mmx-vector) (imm (unsigned-byte 8)))
+  (fe::define-transform pextrw ((a sse-vector) (imm (unsigned-byte 8)))
       ((:optimize (= safety 0) (= speed 3)))
     `(the (unsigned-byte 16) (fe::call %pextrw/sse ,a ,imm)))
   (fe::mark-as-constant-foldable 'pextrw)
@@ -1380,7 +1398,7 @@ The values in the other lanes of the vector are indeterminate and may not be zer
   (fe::define-transform pinsrw ((a mmx-vector) (b fixnum) (imm (unsigned-byte 8)))
       ((:optimize (= safety 0) (= speed 3)))
     `(the mmx-vector (fe::call %pinsrw/mmx ,a ,b ,imm)))
-  (fe::define-transform pinsrw ((a mmx-vector) (b fixnum) (imm (unsigned-byte 8)))
+  (fe::define-transform pinsrw ((a sse-vector) (b fixnum) (imm (unsigned-byte 8)))
       ((:optimize (= safety 0) (= speed 3)))
     `(the sse-vector (fe::call %pinsrw/sse ,a ,b ,imm)))
   (fe::mark-as-constant-foldable 'pinsrw)

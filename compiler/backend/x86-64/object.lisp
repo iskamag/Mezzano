@@ -469,6 +469,72 @@
 (define-object-ref-integer-accessor sys.int::%%object-ref-signed-byte-32-unscaled   lap:movsx32 lap:mov32 :eax 1 ir:box-fixnum-instruction ir:unbox-fixnum-instruction)
 (define-object-ref-integer-accessor sys.int::%%object-ref-signed-byte-64-unscaled   lap:mov64   lap:mov64 nil  1 ir:box-signed-byte-64-instruction ir:unbox-signed-byte-64-instruction)
 
+;;; Direct XMM single-float & double-float object/array accessors.
+;;; Avoids bouncing through GPR (:eax/:rax) and eliminates box/unbox pairs
+;;; when feeding unboxed SSE arithmetic loops.
+(defmacro define-object-ref-float-accessor (name op scale box-op unbox-op vreg-kind cas-new-reg)
+  `(progn
+     (define-builtin ,name ((object index) result)
+       (let ((temp (make-instance 'ir:virtual-register :kind ,vreg-kind)))
+         (with-builtin-object-access (ea ea-inputs object index ,scale)
+           (emit (make-instance 'x86-instruction
+                                :opcode ',op
+                                :operands (list temp ea)
+                                :inputs ea-inputs
+                                :outputs (list temp))))
+         (emit (make-instance ',box-op
+                              :source temp
+                              :destination result))))
+     (define-builtin (setf ,name) ((value object index) result)
+       (let ((temp (make-instance 'ir:virtual-register :kind ,vreg-kind)))
+         (emit (make-instance ',unbox-op
+                              :source value
+                              :destination temp))
+         (with-builtin-object-access (ea ea-inputs object index ,scale)
+           (emit (make-instance 'x86-instruction
+                                :opcode ',op
+                                :operands (list ea temp)
+                                :inputs (list* temp ea-inputs)
+                                :outputs (list))))
+         (emit (make-instance 'ir:move-instruction
+                              :source value
+                              :destination result))))
+     (define-builtin (sys.int::cas ,name) ((old new so fo object index) result)
+       (let ((old-unboxed (make-instance 'ir:virtual-register :kind :integer))
+             (new-unboxed (make-instance 'ir:virtual-register :kind :integer))
+             (result-unboxed (make-instance 'ir:virtual-register :kind :integer)))
+         (emit (make-instance ',unbox-op
+                              :source old
+                              :destination old-unboxed))
+         (emit (make-instance ',unbox-op
+                              :source new
+                              :destination new-unboxed))
+         (emit (make-instance 'ir:move-instruction
+                              :source old-unboxed
+                              :destination :rax))
+         (emit (make-instance 'ir:move-instruction
+                              :source new-unboxed
+                              :destination :rdx))
+         (with-builtin-object-access (ea ea-inputs object index ,scale)
+           (emit (make-instance 'x86-instruction
+                                :opcode 'lap:cmpxchg
+                                :prefix '(lap:lock)
+                                :operands (list ea ,cas-new-reg)
+                                :inputs (list* :rax :rdx ea-inputs)
+                                :outputs (list :rax)
+                                :clobbers '(:rax))))
+         (emit (make-instance 'ir:move-instruction
+                              :source :rax
+                              :destination result-unboxed))
+         (emit (make-instance ',box-op
+                              :source result-unboxed
+                              :destination result))))))
+
+(define-object-ref-float-accessor sys.int::%%object-ref-single-float          lap:movd 4 ir:box-single-float-instruction ir:unbox-single-float-instruction :single-float :edx)
+(define-object-ref-float-accessor sys.int::%%object-ref-double-float          lap:movq 8 ir:box-double-float-instruction ir:unbox-double-float-instruction :double-float :rdx)
+(define-object-ref-float-accessor sys.int::%%object-ref-single-float-unscaled lap:movd 1 ir:box-single-float-instruction ir:unbox-single-float-instruction :single-float :edx)
+(define-object-ref-float-accessor sys.int::%%object-ref-double-float-unscaled lap:movq 1 ir:box-double-float-instruction ir:unbox-double-float-instruction :double-float :rdx)
+
 ;;; Atomic operations.
 ;;; These functions index into the object like %OBJECT-REF-T.
 ;;; There are no atomic functions that access memory like MEMREF.

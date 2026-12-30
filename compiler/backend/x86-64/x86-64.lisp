@@ -8,7 +8,7 @@
    (%outputs :initarg :outputs :reader ir:instruction-outputs)
    (%opcode :initarg :opcode :reader x86-instruction-opcode)
    (%operands :initarg :operands :reader x86-instruction-operands)
-   (%clobbers :initarg :clobbers :reader x86-instruction-clobbers)
+   (%clobbers :initarg :clobbers :accessor x86-instruction-clobbers)
    (%early-clobber :initarg :early-clobber :reader x86-instruction-early-clobber)
    (%prefix :initarg :prefix :reader x86-instruction-prefix))
   (:default-initargs :clobbers '() :early-clobber nil :prefix nil))
@@ -63,9 +63,16 @@
 (defmethod ra:tied-input-index ((inst x86-fake-three-operand-instruction))
   0)
 
+(defun register-operand-p (operand)
+  (or (typep operand 'ir:virtual-register)
+      (keywordp operand)))
+
 (defmethod ir:instruction-inputs ((instruction x86-fake-three-operand-instruction))
-  (list (x86-fake-three-operand-lhs instruction)
-        (x86-fake-three-operand-rhs instruction)))
+  (let ((lhs (x86-fake-three-operand-lhs instruction))
+        (rhs (x86-fake-three-operand-rhs instruction)))
+    (if (register-operand-p rhs)
+        (list lhs rhs)
+        (list lhs))))
 
 (defmethod ir:instruction-outputs ((instruction x86-fake-three-operand-instruction))
   (list (x86-fake-three-operand-result instruction)))
@@ -73,7 +80,8 @@
 (defmethod ir:replace-all-registers ((instruction x86-fake-three-operand-instruction) substitution-function)
   (setf (x86-fake-three-operand-result instruction) (funcall substitution-function (x86-fake-three-operand-result instruction)))
   (setf (x86-fake-three-operand-lhs instruction) (funcall substitution-function (x86-fake-three-operand-lhs instruction)))
-  (setf (x86-fake-three-operand-rhs instruction) (funcall substitution-function (x86-fake-three-operand-rhs instruction))))
+  (when (register-operand-p (x86-fake-three-operand-rhs instruction))
+    (setf (x86-fake-three-operand-rhs instruction) (funcall substitution-function (x86-fake-three-operand-rhs instruction)))))
 
 (defmethod ir:print-instruction ((instruction x86-fake-three-operand-instruction))
   (format t "   ~S~%"
@@ -347,7 +355,7 @@
                           :operands (list `(:named-call ,box-function))
                           :inputs (list box-register)
                           :outputs (list :r8)
-                          :clobbers '(:rax :rcx :rdx :rsi :rdi :rbx :r8 :r9 :r10 :r11 :r12 :r13 :r14 :r15
+                          :clobbers '(:rax :rcx :rdx :rsi :rdi :rbx :r8 :r9 :r10 :r11 :r12 :r13 :r14
                                       :mm0 :mm1 :mm2 :mm3 :mm4 :mm5 :mm6 :mm7
                                       :xmm0 :xmm1 :xmm2 :xmm3 :xmm4 :xmm5 :xmm6 :xmm7 :xmm8
                                       :xmm9 :xmm10 :xmm11 :xmm12 :xmm13 :xmm14 :xmm15)))
@@ -364,7 +372,9 @@
         (imm (x86-fake-three-operand-imm inst)))
     (change-class inst 'x86-instruction
                   :operands (if imm (list result rhs imm) (list result rhs))
-                  :inputs (list result rhs)
+                  :inputs (if (register-operand-p rhs)
+                              (list result rhs)
+                              (list result))
                   :outputs (list result)
                   :prefix nil)))
 
@@ -480,6 +490,19 @@
 (defmethod ir:perform-target-lowering (backend-function (target c:x86-64-target))
   (lower-builtins backend-function))
 
+(defun mark-nlx-involved-x86-calls (backend-function)
+  ;; MARK-NLX-INVOLVED-CALLS misses the raw LAP:CALLs emitted for boxing and bignum overflow.
+  (let ((in-nlx-region nil))
+    (ir:do-instructions (inst backend-function)
+      (when (typep inst 'ir:begin-nlx-instruction)
+        (setf in-nlx-region t)
+        (return)))
+    (when in-nlx-region
+      (ir:do-instructions (inst backend-function)
+        (when (and (typep inst 'x86-instruction)
+                   (eql (x86-instruction-opcode inst) 'lap:call))
+          (pushnew :r15 (x86-instruction-clobbers inst)))))))
+
 (defmethod ir:perform-late-target-lowering (backend-function (target c:x86-64-target))
   ;; Avoid building use/def maps for functions with no unboxes.
   (let ((unboxes nil))
@@ -493,4 +516,5 @@
            (setf (x86-atomic-result inst) (make-instance 'ir:virtual-register))))))
     (when unboxes
       (lower-constant-unboxes backend-function)))
-  (lower-complicated-box-instructions backend-function))
+  (lower-complicated-box-instructions backend-function)
+  (mark-nlx-involved-x86-calls backend-function))

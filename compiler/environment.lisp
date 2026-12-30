@@ -100,8 +100,14 @@
                                                                     new-decls
                                                                     :test #'equal
                                                                     :key #'first))))
-    (let ((new-decls '()))
-      (flet ((add-decl (name type)
+    (let ((new-decls '())
+          (by-name (make-hash-table :test 'eq))
+          (by-var (make-hash-table :test 'eq)))
+      (labels ((push-decl (entry)
+               (push entry new-decls)
+               (setf (gethash (name (first entry)) by-name) entry
+                     (gethash (first entry) by-var) t))
+             (add-decl (name type)
                (let* ((new-var (assoc name variables))
                       (actual-var (or (and new-var (second new-var))
                                       (lookup-variable-in-environment name environment)))
@@ -117,7 +123,7 @@
                                     (mezzano.compiler.frontend::merge-the-types
                                      (mezzano.runtime::symbol-type name)
                                      type)))))
-                 (let ((existing (assoc name new-decls :key #'name)))
+                 (let ((existing (gethash name by-name)))
                    (when existing
                      (warn 'sys.int::simple-style-warning
                            :format-control "Multiple type declarations at same scope for ~S."
@@ -126,7 +132,7 @@
                      (unless (mezzano.compiler.frontend::compiler-type-equal-p real-type (second existing))
                        (setf (second existing)
                              (mezzano.compiler.frontend::merge-the-types (second existing) real-type)))))
-                 (push (list actual-var real-type) new-decls))))
+                 (push-decl (list actual-var real-type)))))
         (loop
            for (what type . names) in declarations
            when (eql what 'type)
@@ -138,12 +144,12 @@
         (loop
            for (name var) in variables
            when (and (typep var 'mezzano.compiler.frontend:lexical-variable)
-                     (not (assoc var new-decls)))
-           do (push (list var 't) new-decls))
+                     (not (gethash var by-var)))
+           do (push-decl (list var 't)))
         (loop
            for (var type) in (slot-value environment '%variable-type-decls)
-           when (not (assoc var new-decls))
-           do (push (list var type) new-decls))
+           when (not (gethash var by-var))
+           do (push-decl (list var type)))
         (setf (slot-value sub '%variable-type-decls) new-decls)))
     (let ((optimize-settings (optimize-qualities-in-environment environment)))
       (loop

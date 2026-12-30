@@ -66,7 +66,14 @@
                   while (typep def 'move-instruction)
                   do (setf def (first (gethash (move-source def) defs))))
                (when (or (and (typep def 'box-instruction)
-                              (eql (box-type inst) (box-type def)))
+                              (eql (box-type inst) (box-type def))
+                              ;; Unboxed single floats only live in the low
+                              ;; 32 bits of an XMM register.  Cross-kind moves
+                              ;; copy all 64 bits, so only fold when both sides
+                              ;; are already unboxed single floats.
+                              (or (not (eql (box-type inst) 'single-float))
+                                  (and (eql (virtual-register-kind (box-source def)) :single-float)
+                                       (eql (virtual-register-kind (unbox-destination inst)) :single-float))))
                          ;; Special case boxing various integer pairs.
                          (and (typep inst 'unbox-unsigned-byte-64-instruction)
                               (or (typep def 'box-fixnum-instruction)
@@ -531,38 +538,90 @@ Must be performed after SSA conversion."
       (remove-instruction backend-function inst))))
 
 (defun remove-unused-instructions (backend-function)
-  (loop
-     with total = 0
-     do (multiple-value-bind (uses defs)
-            (build-use/def-maps backend-function)
-          (declare (ignore defs))
-          (let ((n (remove-unused-instructions-1 backend-function uses)))
-            (incf total n)
-            (when (zerop n)
-              (return total))))))
+  (let ((uses (make-hash-table :test 'eq))
+        (total 0)
+        (newly-unused nil))
+    (do-instructions (inst backend-function)
+      (dolist (input (instruction-inputs inst))
+        (when (typep input 'virtual-register)
+          (incf (gethash input uses 0)))))
+    ;; Fast pass before allocating def maps; most calls expose no cascade.
+    (do* ((inst (first-instruction backend-function) next-inst)
+          (next-inst (and inst (next-instruction backend-function inst))
+                     (and inst (next-instruction backend-function inst))))
+         ((null inst))
+      (when (and (instruction-pure-p inst)
+                 (every (lambda (output)
+                          (and (typep output 'virtual-register)
+                               (zerop (gethash output uses 0))))
+                        (instruction-outputs inst)))
+        (remove-instruction backend-function inst)
+        (incf total)
+        (dolist (input (instruction-inputs inst))
+          (when (and (typep input 'virtual-register)
+                     (zerop (decf (gethash input uses))))
+            (setf newly-unused t)))))
+    (unless newly-unused
+      (return-from remove-unused-instructions total))
+    (let ((defs (make-hash-table :test 'eq))
+          (live-outputs (make-hash-table :test 'eq))
+          (worklist '()))
+      (do-instructions (inst backend-function)
+        (when (instruction-pure-p inst)
+          (let ((live 0))
+            (dolist (output (instruction-outputs inst))
+              (cond ((not (typep output 'virtual-register))
+                     ;; Physical register outputs keep the instruction alive.
+                     (incf live))
+                    ((plusp (gethash output uses 0))
+                     (incf live)
+                     (push inst (gethash output defs)))))
+            (setf (gethash inst live-outputs) live)
+            (when (zerop live)
+              (push inst worklist)))))
+      (loop while worklist
+            for inst = (pop worklist)
+            do (remove-instruction backend-function inst)
+               (incf total)
+               (dolist (input (instruction-inputs inst))
+                 (when (and (typep input 'virtual-register)
+                            (zerop (decf (gethash input uses))))
+                   (dolist (def (gethash input defs))
+                     (when (zerop (decf (gethash def live-outputs)))
+                       (push def worklist)))))))
+    total))
 
 (defun localize-constants (backend-function)
   "Copy constants to their point of use."
   (let ((uses (build-use/def-maps backend-function))
-        (constants '()))
+        (constants '())
+        (use-constants (make-hash-table :test 'eq)))
     (do-instructions (inst backend-function)
       (when (and (typep inst 'constant-instruction)
                  (not (typep (constant-value inst) 'backend-function)))
         (push inst constants)))
     (dolist (inst constants)
-      (let ((old-constant (constant-destination inst)))
+      (let ((old-constant (constant-destination inst))
+            (value (constant-value inst)))
         (dolist (use (gethash old-constant uses))
-          (let ((new-constant (make-instance 'virtual-register)))
-            (insert-before backend-function
-                           use
-                           (make-instance 'constant-instruction
-                                          :value (constant-value inst)
-                                          :destination new-constant))
-            (replace-all-registers use
-                                   (lambda (reg)
-                                     (cond ((eql reg old-constant)
-                                            new-constant)
-                                           (t reg)))))))
+          (push (cons old-constant value) (gethash use use-constants)))))
+    ;; Rewrite each user instruction once; jump instructions have one value
+    ;; per phi, so scanning them separately per constant is quadratic.
+    (maphash (lambda (use entries)
+               (let ((replacements (make-hash-table :test 'eq)))
+                 (dolist (entry (nreverse entries))
+                   (let ((new-constant (make-instance 'virtual-register)))
+                     (insert-before backend-function
+                                    use
+                                    (make-instance 'constant-instruction
+                                                   :value (cdr entry)
+                                                   :destination new-constant))
+                     (setf (gethash (car entry) replacements) new-constant)))
+                 (replace-all-registers use
+                                        (lambda (reg)
+                                          (gethash reg replacements reg)))))
+             use-constants)
+    (dolist (inst constants)
       (remove-instruction backend-function inst))))
 
 (defparameter *enable-dominance-type-flow* t)

@@ -374,146 +374,38 @@
                          :source result-unboxed
                          :destination result))))
 
-(define-builtin simd::%%object-ref-sse-vector/32-unscaled ((object index) result)
-  (let ((result-unboxed (make-instance 'ir:virtual-register :kind :sse))
-        (index-unboxed (make-instance 'ir:virtual-register :kind :integer)))
-    (cond ((constant-value-p index '(signed-byte 32))
-           (emit (make-instance 'x86-instruction
-                                :opcode 'lap:movd
-                                :operands (list result-unboxed `(:object-unscaled ,object ,(fetch-constant-value index)))
-                                :inputs (list object)
-                                :outputs (list result-unboxed))))
-          (t
-           (emit (make-instance 'ir:unbox-fixnum-instruction
-                                :destination index-unboxed
-                                :source index))
-           (emit (make-instance 'x86-instruction
-                                :opcode 'lap:movd
-                                :operands (list result-unboxed `(:object ,object 0 ,index-unboxed 1))
-                                :inputs (list object index-unboxed)
-                                :outputs (list result-unboxed)))))
-    (emit (make-instance 'box-sse-vector-instruction
-                         :source result-unboxed
-                         :destination result))))
-
-(define-builtin (setf simd::%%object-ref-sse-vector/32-unscaled) ((value object index) result)
-  (let ((value-unboxed (make-instance 'ir:virtual-register :kind :sse))
-        (index-unboxed (make-instance 'ir:virtual-register :kind :integer)))
-    (emit (make-instance 'unbox-sse-vector-instruction
-                         :source value
-                         :destination value-unboxed))
-    (cond ((constant-value-p index '(signed-byte 32))
-           (emit (make-instance 'x86-instruction
-                                :opcode 'lap:movd
-                                :operands (list `(:object-unscaled ,object ,(fetch-constant-value index)) value-unboxed)
-                                :inputs (list object value-unboxed)
-                                :outputs (list))))
-          (t
-           (emit (make-instance 'ir:unbox-fixnum-instruction
-                                :destination index-unboxed
-                                :source index))
-           (emit (make-instance 'x86-instruction
-                                :opcode 'lap:movd
-                                :operands (list `(:object ,object 0 ,index-unboxed 1) value-unboxed)
-                                :inputs (list object index-unboxed value-unboxed)
-                                :outputs (list)))))
-    (emit (make-instance 'ir:move-instruction
-                         :source value
-                         :destination result))))
-
-(define-builtin simd::%%object-ref-sse-vector/64-unscaled ((object index) result)
-  (let ((result-unboxed (make-instance 'ir:virtual-register :kind :sse))
-        (index-unboxed (make-instance 'ir:virtual-register :kind :integer)))
-    (cond ((constant-value-p index '(signed-byte 32))
-           (emit (make-instance 'x86-instruction
-                                :opcode 'lap:movq
-                                :operands (list result-unboxed `(:object-unscaled ,object ,(fetch-constant-value index)))
-                                :inputs (list object)
-                                :outputs (list result-unboxed))))
-          (t
-           (emit (make-instance 'ir:unbox-fixnum-instruction
-                                :destination index-unboxed
-                                :source index))
-           (emit (make-instance 'x86-instruction
-                                :opcode 'lap:movq
-                                :operands (list result-unboxed `(:object ,object 0 ,index-unboxed 1))
-                                :inputs (list object index-unboxed)
-                                :outputs (list result-unboxed)))))
-    (emit (make-instance 'box-sse-vector-instruction
-                         :source result-unboxed
-                         :destination result))))
-
-(define-builtin (setf simd::%%object-ref-sse-vector/64-unscaled) ((value object index) result)
-  (let ((value-unboxed (make-instance 'ir:virtual-register :kind :sse))
-        (index-unboxed (make-instance 'ir:virtual-register :kind :integer)))
-    (emit (make-instance 'unbox-sse-vector-instruction
-                         :source value
-                         :destination value-unboxed))
-    (cond ((constant-value-p index '(signed-byte 32))
-           (emit (make-instance 'x86-instruction
-                                :opcode 'lap:movq
-                                :operands (list `(:object-unscaled ,object ,(fetch-constant-value index)) value-unboxed)
-                                :inputs (list object value-unboxed)
-                                :outputs (list))))
-          (t
-           (emit (make-instance 'ir:unbox-fixnum-instruction
-                                :destination index-unboxed
-                                :source index))
-           (emit (make-instance 'x86-instruction
-                                :opcode 'lap:movq
-                                :operands (list `(:object ,object 0 ,index-unboxed 1) value-unboxed)
-                                :inputs (list object index-unboxed value-unboxed)
-                                :outputs (list)))))
-    (emit (make-instance 'ir:move-instruction
-                         :source value
-                         :destination result))))
-
-(define-builtin simd::%%object-ref-sse-vector/128-unscaled ((object index) result)
-  (let ((result-unboxed (make-instance 'ir:virtual-register :kind :sse))
-        (index-unboxed (make-instance 'ir:virtual-register :kind :integer)))
-    (cond ((constant-value-p index '(signed-byte 32))
-           (emit (make-instance 'x86-instruction
-                                :opcode 'lap:movdqu
-                                :operands (list result-unboxed `(:object-unscaled ,object ,(fetch-constant-value index)))
-                                :inputs (list object)
-                                :outputs (list result-unboxed))))
-          (t
-           (emit (make-instance 'ir:unbox-fixnum-instruction
-                                :destination index-unboxed
-                                :source index))
-           (emit (make-instance 'x86-instruction
-                                :opcode 'lap:movdqu
-                                :operands (list result-unboxed `(:object ,object 0 ,index-unboxed 1))
-                                :inputs (list object index-unboxed)
-                                :outputs (list result-unboxed)))))
-    (emit (make-instance 'box-sse-vector-instruction
-                         :source result-unboxed
-                         :destination result))))
-
-(define-builtin (setf simd::%%object-ref-sse-vector/128-unscaled) ((value object index) result)
-  (let ((value-unboxed (make-instance 'ir:virtual-register :kind :sse))
-        (index-unboxed (make-instance 'ir:virtual-register :kind :integer)))
-    (emit (make-instance 'unbox-sse-vector-instruction
-                         :source value
-                         :destination value-unboxed))
-    (cond ((constant-value-p index '(signed-byte 32))
-           (emit (make-instance 'x86-instruction
-                                :opcode 'lap:movdqu
-                                :operands (list `(:object-unscaled ,object ,(fetch-constant-value index)) value-unboxed)
-                                :inputs (list object value-unboxed)
-                                :outputs (list))))
-          (t
-           (emit (make-instance 'ir:unbox-fixnum-instruction
-                                :destination index-unboxed
-                                :source index))
-           (emit (make-instance 'x86-instruction
-                                :opcode 'lap:movdqu
-                                :operands (list `(:object ,object 0 ,index-unboxed 1) value-unboxed)
-                                :inputs (list object index-unboxed value-unboxed)
-                                :outputs (list)))))
-    (emit (make-instance 'ir:move-instruction
-                         :source value
-                         :destination result))))
+;; Use the same tagged-index addressing as scalar array accesses. The
+;; transfer size (MOVD/MOVQ/MOVDQU) is independent of the element stride.
+(macrolet ((define-access (name opcode stride)
+             `(progn
+                (define-builtin ,name ((object index) result)
+                  (let ((temp (make-instance 'ir:virtual-register :kind :sse)))
+                    (with-builtin-object-access (ea inputs object index ,stride)
+                      (emit (make-instance 'x86-instruction
+                                           :opcode ',opcode
+                                           :operands (list temp ea)
+                                           :inputs inputs
+                                           :outputs (list temp))))
+                    (emit (make-instance 'box-sse-vector-instruction
+                                         :source temp :destination result))))
+                (define-builtin (setf ,name) ((value object index) result)
+                  (let ((temp (make-instance 'ir:virtual-register :kind :sse)))
+                    (emit (make-instance 'unbox-sse-vector-instruction
+                                         :source value :destination temp))
+                    (with-builtin-object-access (ea inputs object index ,stride)
+                      (emit (make-instance 'x86-instruction
+                                           :opcode ',opcode
+                                           :operands (list ea temp)
+                                           :inputs (cons temp inputs)
+                                           :outputs nil)))
+                    (emit (make-instance 'ir:move-instruction
+                                         :source value :destination result)))))))
+  (define-access simd::%%object-ref-sse-vector/32-unscaled lap:movd 1)
+  (define-access simd::%%object-ref-sse-vector/64-unscaled lap:movq 1)
+  (define-access simd::%%object-ref-sse-vector/128-unscaled lap:movdqu 1)
+  (define-access simd::%%object-ref-sse-vector/32-ub32 lap:movd 4)
+  (define-access simd::%%object-ref-sse-vector/64-ub32 lap:movq 4)
+  (define-access simd::%%object-ref-sse-vector/128-ub32 lap:movdqu 4))
 
 (macrolet ((def1 (fn inst)
              `(define-builtin ,fn ((value) result)
@@ -913,14 +805,14 @@
                          :source result-unboxed
                          :destination result))))
 
-(define-builtin simd::%pmovmskps/sse ((value) result)
+(define-builtin simd::%movmskps/sse ((value) result)
   (let ((value-unboxed (make-instance 'ir:virtual-register :kind :sse))
         (result-unboxed (make-instance 'ir:virtual-register :kind :integer)))
     (emit (make-instance 'unbox-sse-vector-instruction
                          :source value
                          :destination value-unboxed))
     (emit (make-instance 'x86-instruction
-                         :opcode 'lap:pmovmskb
+                         :opcode 'lap:movmskps
                          :operands (list result-unboxed value-unboxed)
                          :inputs (list value-unboxed)
                          :outputs (list result-unboxed)))
@@ -928,14 +820,14 @@
                          :source result-unboxed
                          :destination result))))
 
-(define-builtin simd::%pmovmskpd/sse ((value) result)
+(define-builtin simd::%movmskpd/sse ((value) result)
   (let ((value-unboxed (make-instance 'ir:virtual-register :kind :sse))
         (result-unboxed (make-instance 'ir:virtual-register :kind :integer)))
     (emit (make-instance 'unbox-sse-vector-instruction
                          :source value
                          :destination value-unboxed))
     (emit (make-instance 'x86-instruction
-                         :opcode 'lap:pmovmskb
+                         :opcode 'lap:movmskpd
                          :operands (list result-unboxed value-unboxed)
                          :inputs (list value-unboxed)
                          :outputs (list result-unboxed)))

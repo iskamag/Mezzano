@@ -73,6 +73,7 @@
 (defun compile-lambda-2 (form &optional target-architecture)
   ;; Don't optimize at (compiliation-speed 3).
   (let ((run-optimizations (not (eql (optimize-quality form 'compilation-speed) 3)))
+        (final-simplify (member 'simplify *optimization-passes*))
         (target (c::canonicalize-target target-architecture)))
     (when c::*the-checks-types*
       (setf form (insert-type-checks form target)))
@@ -84,14 +85,14 @@
     (setf form (lower-arguments form))
     ;; Lower closed-over variables.
     (setf form (lower-environment form))
-    (when run-optimizations
+    (when (and run-optimizations final-simplify)
       ;; Run a final simplify pass to kill off any useless bindings.
       (let ((*prohibit-tagbody-fusion* t))
         (declare (special *prohibit-tagbody-fusion*))
         (setf form (simplify form target))))
     ;; Make the dynamic environment explicit.
     (setf form (lower-special-bindings form))
-    (when run-optimizations
+    (when (and run-optimizations final-simplify)
       (let ((*prohibit-tagbody-fusion* t))
         (declare (special *prohibit-tagbody-fusion*))
         (setf form (simplify form target))))

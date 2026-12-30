@@ -346,22 +346,22 @@
             `(let ,(mapcar #'list vars params)
                (funcall (symbol-function ',fn) xp ,(get-arg) ,colon ,atsign ,@ vars)))))))
 
-;; TODO: Process mincol,colinc,minpad,padchar.
 (defun impl-A/S (start end escape-value readably-is-nil)
   (declare (ignore end))
   (multiple-value-bind (colon atsign params)
       (parse-params start '(0 1 0 #\Space))
-    (declare (ignore atsign))
-    `(let ((*print-escape* ,escape-value)
-           ,@(when readably-is-nil
-               `((*print-readably* nil))))
-       ,@params
-       ,(if colon
-            `(let ((arg ,(get-arg)))
-               (if arg
-                   (write+ arg XP)
-                   (write-string++ "()" XP 0 2)))
-            `(write+ ,(get-arg) XP)))))
+    `(let* ((mincol ,(first params))
+            (colinc ,(second params))
+            (minpad ,(third params))
+            (padchar ,(fourth params))
+            (arg ,(get-arg))
+            (*print-escape* ,escape-value)
+            ,@(when readably-is-nil `((*print-readably* nil))))
+       (if (and (eql mincol 0) (eql minpad 0) (eql colinc 1) (eql padchar #\Space))
+           ,(if colon
+                `(if arg (write+ arg XP) (write-string++ "()" XP 0 2))
+                `(write+ arg XP))
+           (mezzano.format::format-padded-object XP arg mincol colinc minpad padchar ',atsign ',colon)))))
 
 (def-format-handler #\A (start end)
   (impl-A/S start end nil t))
@@ -485,19 +485,7 @@
        (format-general-float XP ,(get-arg) the-params ',atsign ',colon))))
 
 (defun format-monetary (stream object params atsign colon)
-  (declare (ignore atsign colon))
-  (let ((d (or (first params) 2))
-        (e (or (second params) 1))
-        (w (or (third params) 0))
-        (padchar (or (fourth params) #\Space)))
-    ;; TODO.
-    (declare (ignore d e padchar))
-    (let ((*print-escape* nil)
-          (*print-readably* nil))
-      (if (realp object)
-          (mezzano.internals::write-float (float object) stream)
-          ;; Format as if by ~wD
-          (mezzano.format::format-integer stream object 10 (list w) nil nil)))))
+  (mezzano.format::format-monetary stream object params atsign colon))
 
 (def-format-handler #\$ (start end)
   (declare (ignore end))
@@ -833,6 +821,68 @@
         (if (null white) (return (nreverse result)))))))
 
  ) ;end of eval when for all (formatter "...") stuff.
+
+(defun print-format-circle-list (stream list)
+  ;; Use XP's cycle-aware list traversal without inserting pretty newlines.
+  (pprint-logical-block (stream list :prefix "(" :suffix ")")
+    (pprint-exit-if-list-exhausted)
+    (loop (write+ (pprint-pop) stream)
+          (pprint-exit-if-list-exhausted)
+          (write-char++ #\Space stream))))
+
+(defun print-format-circle-array (stream array)
+  ;; Non-pretty circle-aware array printing without inserting pretty newlines.
+  (cond ((vectorp array)
+         (pprint-logical-block (stream nil :prefix "#(" :suffix ")")
+           (let ((end (length array)) (i 0))
+             (when (plusp end)
+               (loop (pprint-pop)
+                     (write+ (aref array i) stream)
+                     (if (= (incf i) end) (return nil))
+                     (write-char++ #\Space stream))))))
+        ((zerop (array-rank array))
+         (write-string++ "#0A " stream 0 4)
+         (write+ (aref array) stream))
+        (t
+         (let* ((bottom (1- (array-rank array)))
+                (indices (make-list (1+ bottom) :initial-element 0))
+                (dims (array-dimensions array)))
+           (labels ((print-slice (slice prefix)
+                      (pprint-logical-block (stream nil :prefix prefix :suffix ")")
+                        (let ((end (nth slice dims))
+                              (spot (nthcdr slice indices))
+                              (i 0))
+                          (when (plusp end)
+                            (loop (pprint-pop)
+                                  (setf (car spot) i)
+                                  (if (= slice bottom)
+                                      (write+ (apply #'aref array indices) stream)
+                                      (print-slice (1+ slice) "("))
+                                  (if (= (incf i) end) (return nil))
+                                  (write-char++ #\Space stream)))))))
+             (print-slice 0 (format nil "#~DA(" (1+ bottom))))))))
+
+(defun print-format-padded-pass1 (stream object)
+  ;; During XP's circularity-location pass, walk OBJECT directly on the outer
+  ;; XP stream instead of buffering into a nested string stream.
+  (when (and (xp-structure-p stream) (locating-circularities stream))
+    (let ((*format-circle-printing* t))
+      (write+ object stream))
+    t))
+
+(defun print-format-padded-object (object stream &optional outer-stream)
+  ;; The regular non-pretty printer does not detect circular lists/arrays.
+  ;; Keep the caller's *PRINT-PRETTY* and *CURRENT-LEVEL* bindings while XP
+  ;; tracks circularities, reusing any active outer circularity table.
+  (let ((*format-circle-printing* t)
+        (*format-padded-initial-level* *current-level*))
+    (cond ((and outer-stream (xp-structure-p outer-stream) (not (xp-structure-p stream)))
+           (do-xp-printing (lambda (xp value) (write+ value xp)) stream (list object) nil))
+          (t
+           (maybe-initiate-xp-printing (lambda (xp value) (write+ value xp)) stream object)))))
+
+(setf mezzano.format::*format-padded-object-pass1-printer* #'print-format-padded-pass1)
+(setf mezzano.format::*format-padded-object-printer* #'print-format-padded-object)
 
 
 ;Any format string that is converted to a function is always printed

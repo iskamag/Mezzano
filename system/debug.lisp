@@ -74,9 +74,25 @@ Returns NIL if the function captures no variables."
   #+arm64
   (elt *debug-arm64-register-encodings* reg))
 
+(defun unwrap-compiled-function (function)
+  "Unwrap closures and funcallable instances to their underlying compiled function."
+  (loop
+    (unless (functionp function)
+      (return nil))
+    (ecase (%object-tag function)
+      (#.+object-tag-function+
+       (return function))
+      (#.+object-tag-closure+
+       (setf function (%closure-function function)))
+      (#.+object-tag-funcallable-instance+
+       (setf function (funcallable-instance-function function))))))
+
 (defun decode-precise-debug-info (function encoded-info)
-  (let ((result '())
-        (index 0))
+  (let ((function (unwrap-compiled-function function)))
+    (when (or (null function) (null encoded-info))
+      (return-from decode-precise-debug-info '()))
+    (let ((result '())
+          (index 0))
     (labels ((consume ()
                (prog1
                    (let ((value (aref encoded-info index)))
@@ -141,7 +157,7 @@ Returns NIL if the function captures no variables."
                          (read-location)
                        (push `(:update ,var ,location ,repr) compressed-layout)))))))
            (push `(,offset :compressed-layout ,(reverse compressed-layout)) result)))
-      (reverse result))))
+      (reverse result)))))
 
 (defun decompress-debug-layout (prev-layout ops)
   (let ((current (copy-list prev-layout)))
@@ -300,6 +316,8 @@ Returns NIL if the function captures no variables."
           (return-from frame-locals '()))
         (setf fn real-fn
               offset 0)))
+    (unless (functionp fn)
+      (return-from frame-locals '()))
     (let* ((info (function-debug-info fn))
            (var-id -1)
            (result '())
@@ -540,8 +558,8 @@ Returns NIL if the function captures no variables."
 (defun platform-callee-save-regs ()
   #+arm64
   (list (cons :x13 nil) (cons :x14 nil))
-  #-arm64
-  nil)
+  #+x86-64
+  (list (cons :r15 nil)))
 
 (defun update-callee-save-regs (regs fp)
   (let ((new-fp (memref-unsigned-byte-64 fp 0))
