@@ -18,7 +18,7 @@
   (let ((major (nibbles:ub16ref/le header 32))
         (minor (nibbles:ub16ref/le header 34)))
     (when (not (and (eql major 0)
-                    (eql minor 26)))
+                    (eql minor 27)))
       (error "Image has unsupported protocol version ~D.~D.~%" major minor))
     (let* ((uuid (subseq header 16 32))
            (entry-fref (nibbles:ub64ref/le header 40))

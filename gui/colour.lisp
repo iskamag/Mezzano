@@ -161,11 +161,13 @@ otherwise they will be treated as straight alpha and converted to premultiplied 
 (declaim (inline simd-floats-to-colour))
 (defun simd-floats-to-colour (vec)
   "Pack 4 floats to 4 bytes in a UB32."
-  (declare (type mezzano.simd.x86-64:sse-vector vec))
-  (let* ((unpacked (mezzano.simd.x86-64:cvtps2dq vec))
-         (half-pack (mezzano.simd.x86-64:packssdw unpacked unpacked))
-         (result (mezzano.simd.x86-64:packuswb half-pack half-pack)))
-    (ldb (byte 32 0) (mezzano.simd.x86-64:sse-vector-value result))))
+  (declare (type sse:sse-vector vec)
+           (optimize (speed 3) (safety 0) (debug 0)))
+  ;; Zero the unused lanes at each pack. Duplicating the pixel makes
+  ;; SSE-VECTOR-VALUE build a 128-bit bignum just to discard 96 bits.
+  (let* ((zero (sse:make-sse-vector 0))
+         (words (sse:packssdw (sse:cvtps2dq vec) zero)))
+    (the fixnum (sse:sse-vector-value (sse:packuswb words zero)))))
 
 (declaim (inline simd-unpack-colour))
 (defun simd-unpack-colour (colour)

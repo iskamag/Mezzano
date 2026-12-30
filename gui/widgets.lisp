@@ -2,7 +2,8 @@
 
 (defpackage :mezzano.gui.widgets
   (:use :cl :mezzano.gui.font)
-  (:local-nicknames (:theme :mezzano.gui.theme))
+  (:local-nicknames (:theme :mezzano.gui.theme)
+                    (:mat :mezzano.gui.material))
   (:import-from :mezzano.gui.compositor
                 #:width #:height
                 #:mouse-x-position #:mouse-y-position
@@ -13,9 +14,12 @@
            #:frame-title
            #:close-button-p
            #:close-button-hover
+           #:minimize-button-p
+           #:minimize-button-hover
            #:activep
            #:frame-mouse-event
            #:close-button-clicked
+           #:minimize-button-clicked
            #:draw-frame
            #:frame-size
            #:resize-frame
@@ -51,31 +55,39 @@
     (mezzano.gui.compositor:set-window-data window :cursor cursor)))
 
 (define-condition close-button-clicked () ())
+(define-condition minimize-button-clicked () ())
 
 (defclass frame ()
   ((%framebuffer :initarg :framebuffer :initform NIL :reader framebuffer)
    (%damage-function :initarg :damage-function :reader damage-function)
    (%set-cursor-function :initarg :set-cursor-function :reader set-cursor-function)
    (%title :initarg :title :reader frame-title)
+   (%title-font :initform nil :accessor title-font)
    (%title-width           :accessor title-width)
    (%title-origin          :accessor title-origin)
    (%title-vert            :accessor title-vert)
-   (%close-button-p :initarg :close-button-p :accessor close-button-p)
-   (%close-button-hover :initarg :close-button-hover :accessor close-button-hover)
-   (%close-vert            :accessor close-vert)
-   (%activep :initarg :activep :accessor activep)
-   (%resizablep :initarg :resizablep :accessor resizablep)
-   (%left   :initarg :left   :initform  1 :accessor left-border)
-   (%right  :initarg :right  :initform  1 :accessor right-border)
-   (%top    :initarg :top    :initform 19 :accessor top-border)
-   (%bottom :initarg :bottom :initform  1 :accessor bottom-border)
-   (%draw-corners-p                       :accessor draw-corners-p)
-   (%draw-close-button-p                  :accessor draw-close-button-p)
-   (%draw-title-p                         :accessor draw-title-p))
+   (%close-button-p :initarg :close-button-p :initform nil :accessor close-button-p)
+   (%close-button-hover :initarg :close-button-hover :initform nil :accessor close-button-hover)
+   (%minimize-button-p :initarg :minimize-button-p :initform :auto :accessor minimize-button-p)
+   (%minimize-button-hover :initarg :minimize-button-hover :initform nil :accessor minimize-button-hover)
+   (%close-vert            :initform 0 :accessor close-vert)
+   (%activep :initarg :activep :initform nil :accessor activep)
+   (%resizablep :initarg :resizablep :initform nil :accessor resizablep)
+   (%left   :initarg :left   :initform  (mezzano.gui.scale:scale-px 3) :accessor left-border)
+   (%right  :initarg :right  :initform  (mezzano.gui.scale:scale-px 3) :accessor right-border)
+   (%top    :initarg :top    :initform (mezzano.gui.scale:scale-px 19) :accessor top-border)
+   (%bottom :initarg :bottom :initform  (mezzano.gui.scale:scale-px 3) :accessor bottom-border)
+   (%draw-corners-p                       :initform t :accessor draw-corners-p)
+   (%draw-close-button-p                  :initform nil :accessor draw-close-button-p)
+   (%draw-minimize-button-p               :initform nil :accessor draw-minimize-button-p)
+   (%draw-title-p                         :initform nil :accessor draw-title-p)
+   (%last-cursor                          :initform nil :accessor last-cursor))
   (:default-initargs
     :title ""
     :close-button-p nil
     :close-button-hover nil
+    :minimize-button-p :auto
+    :minimize-button-hover nil
     :activep nil
     :resizablep nil))
 
@@ -86,116 +98,210 @@
   (set-frame-draw-enables frame)
   value)
 
-(defvar *frame-title-font* (open-font *default-font* *default-font-size*))
+(defun frame-title-font ()
+  (open-font "DejaVuSerif-Bold" *default-font-size*))
 
-(defvar *corner-mask*
-  #2A((0.0  0.0  0.25 0.7 0.9)
-      (0.0  0.47 1.0  1.0 1.0)
-      (0.25 1.0  1.0  1.0 1.0)
-      (0.75 1.0  1.0  1.0 1.0)
-      (0.94 1.0  1.0  1.0 1.0))
-  "Alpha values for the rounded window corners.")
+(defparameter *close-button-size* 14)
+(defparameter *close-button-x* 5)
+(defparameter *titlebar-button-gap* 5)
+(defparameter *frame-corner-radius* 6)
 
-;; TODO: Load these from a file, maybe.
-(defvar *close-button*
-  (mezzano.gui:make-surface-from-array
-   (mezzano.gui.compositor::2d-array
-    '((#x00000000 #x00000000 #x00000000 #x00000202 #x472B0C0E #x93650E13 #xB58F141B #xB48E1219 #x8F650A0F #x412B0709 #x00000101 #x00000000 #x00000000 #x00000000)
-      (#x00000000 #x00000000 #x24130A0A #xBC84161D #xFFCD353E #xFFE5737A #xFFEA949A #xFFE9949A #xFFE5727A #xFFCC313B #xB2830A11 #x1A130404 #x00000000 #x00000000)
-      (#x00000000 #x2213090A #xE1A51D25 #xFFE76F76 #xFFF9DFE1 #xFFFDF6F6 #xFFFDF5F5 #xFFFDF5F5 #xFFFDF6F6 #xFFF9E0E2 #xFFE66F77 #xD7A40E16 #x17140202 #x00000000)
-      (#x02000201 #xBD861A20 #xFFE25059 #xFFF5D1D3 #xFFF3C9CB #xFFF2C4C7 #xFFF2C4C7 #xFFF2C4C7 #xFFF2C4C7 #xFFF3C9CB #xFFF5D1D3 #xFFE15059 #xAD880A10 #x00000000)
-      (#x432B0E10 #xFFCE1F29 #xFFE3787F #xFFEBA5A9 #xFFEA9DA2 #xFFEA9EA2 #xFFEA9EA2 #xFFEA9EA2 #xFFEA9EA2 #xFFEA9DA2 #xFFEBA5A9 #xFFE37980 #xFFD01C26 #x355F393B)
-      (#x906D1C20 #xFFDB242E #xFFDD565E #xFFE47D82 #xFFE3787E #xFFE3787E #xFFE3787E #xFFE3787E #xFFE3787E #xFFE3787E #xFFE47D82 #xFFDD565E #xFFCE1621 #x85CA7377)
-      (#xB29A252B #xFFDB2B35 #xFFD8313A #xFFDE5259 #xFFDF585F #xFFDF575E #xFFDF575E #xFFDF575E #xFFDF575E #xFFDF585F #xFFDE5259 #xFFD8313A #xFFD3212B #xA5CE6268)
-      (#xB09A2228 #xFFE0323B #xFFDA3039 #xFFDB323B #xFFDC3B44 #xFFDD3E46 #xFFDD3E46 #xFFDD3E46 #xFFDD3E46 #xFFDC3B44 #xFFDB323B #xFFDA3039 #xFFD82832 #xA6CC6368)
-      (#x897A2125 #xFFE5343C #xFFDE363F #xFFDE353E #xFFDD343D #xFFDE353E #xFFDE353E #xFFDE353E #xFFDE353E #xFFDD343D #xFFDE353E #xFFDE363F #xFFD7262F #x8AD28588)
-      (#x37AF8B8C #xFFCB2129 #xFFE33C44 #xFFE03A42 #xFFE03A42 #xFFE03A42 #xFFE03A42 #xFFE03A42 #xFFE03A42 #xFFE03A42 #xFFE03A42 #xFFE33A43 #xFFCC2830 #x41E6CBCC)
-      (#x00F5F6F5 #xACC44E53 #xFFDF2E37 #xFFE33D45 #xFFE23C44 #xFFE23C44 #xFFE23C44 #xFFE23C44 #xFFE23C44 #xFFE23C44 #xFFE43D45 #xFFDC2C34 #xBBC8676B #x02FDFEFE)
-      (#x00FFFFFF #x16F5E3E3 #xD5CC4248 #xFFDC2C35 #xFFE43C45 #xFFE33D45 #xFFE23C44 #xFFE23C44 #xFFE33D45 #xFFE43C44 #xFFDD2C34 #xDFC2474C #x20F0E7E8 #x00FFFFFF)
-      (#x00FFFFFF #x00FFFFFF #x19F2E5E5 #xAFCE6368 #xFFCF2B32 #xFFDB2C34 #xFFE0323B #xFFE0323B #xFFDB2C34 #xFFCC2B32 #xB9C6666A #x22EFE7E8 #x00FFFFFF #x00FFFFFF)
-      (#x00FFFFFF #x00FFFFFF #x00FFFFFF #x00FDFFFF #x3EE6C8C9 #x88D3878A #xA7CB676C #xA8CA686B #x8CD0888B #x45E2C9CA #x00FDFFFF #x00FFFFFF #x00FFFFFF #x00FFFFFF))
-    '(unsigned-byte 32))))
+(defvar *close-button-cache* (make-hash-table :test 'equal))
+(defvar *minimize-button-cache* (make-hash-table :test 'equal))
 
-(defvar *close-button-hover*
-  (mezzano.gui:make-surface-from-array
-   (mezzano.gui.compositor::2d-array
-    '((#x00000000 #x00000000 #x00000000 #x00000202 #x472B0C0E #x93650E13 #xB58F141B #xB48E1219 #x8F650A0F #x412B0709 #x00000101 #x00000000 #x00000000 #x00000000)
-      (#x00000000 #x00000000 #x24130A0A #xBC84161D #xFFCD353F #xFFE5737A #xFFE9949A #xFFE9949A #xFFE5727A #xFFCD313B #xB2830A11 #x1A130404 #x00000000 #x00000000)
-      (#x00000000 #x2213090A #xE1A51D25 #xFFE76E76 #xFFF6DFE1 #xFFFDF6F6 #xFFFEF5F6 #xFFFEF5F6 #xFFFEF6F7 #xFFF6E0E2 #xFFE56F77 #xD7A40E16 #x17140202 #x00000000)
-      (#x02000201 #xBD861A20 #xFFE25059 #xFFF7D1D3 #xFFD2C4C5 #xFFC0BDBD #xFFEFC4C7 #xFFF6C5C8 #xFFCCBFC0 #xFFC5C2C3 #xFFF4D1D3 #xFFE15159 #xAD880A10 #x00000000)
-      (#x432B0E10 #xFFCE1F29 #xFFE3787F #xFFEEA5A9 #xFFDD9C9F #xFF8B8E8E #xFFBB9698 #xFFD59A9E #xFF868D8D #xFFC9989B #xFFEFA6AA #xFFE37980 #xFFD01C26 #x355F393B)
-      (#x906D1C20 #xFFDB242E #xFFDD565E #xFFE47D82 #xFFEB7980 #xFFA06C6E #xFF5F605F #xFF6A6262 #xFF7D6566 #xFFE6787F #xFFE57D83 #xFFDD565E #xFFCE1621 #x85CA7377)
-      (#xB29A252B #xFFDB2B35 #xFFD8313A #xFFDE5259 #xFFE15860 #xFFDB565E #xFF4A3939 #xFF2D3332 #xFFBE5056 #xFFE65961 #xFFDE5259 #xFFD8313A #xFFD3212B #xA5CE6268)
-      (#xB09A2228 #xFFE0323B #xFFDA3039 #xFFDB323B #xFFE13C45 #xFFD03B43 #xFF211413 #xFF050D0C #xFFA73237 #xFFE73D47 #xFFDA323B #xFFDA3039 #xFFD82832 #xA6CC6368)
-      (#x897A2125 #xFFE5343C #xFFDE363F #xFFDD353E #xFFEB3841 #xFF5B1619 #xFF0A0202 #xFF220809 #xFF250809 #xFFDF353E #xFFE0363F #xFFDE363F #xFFD7262F #x8AD28588)
-      (#x37AF8B8C #xFFCB2129 #xFFE33C44 #xFFE83C45 #xFFB62F35 #xFF000000 #xFF7C2024 #xFFB93036 #xFF000000 #xFF7E2125 #xFFED3D46 #xFFE33A43 #xFFCC2830 #x41E6CBCC)
-      (#x00F5F6F5 #xACC44E53 #xFFDF2F37 #xFFEA4047 #xFF491416 #xFF260A0C #xFFDD3B43 #xFFF04048 #xFF55171A #xFF1D0809 #xFFD63A41 #xFFE02D35 #xBBC8676B #x02FDFEFE)
-      (#x00FFFFFF #x16F5E3E3 #xD5CD4248 #xFFDB2C34 #xFFCF373E #xFFDA3B42 #xFFE63D45 #xFFE43D45 #xFFE13C44 #xFFD1373E #xFFD62A32 #xDFC3474C #x20F0E7E8 #x00FFFFFF)
-      (#x00FFFFFF #x00FFFFFF #x19F2E5E5 #xAFCE6368 #xFFD32B33 #xFFDD2D35 #xFFE0323A #xFFE0323A #xFFDC2C34 #xFFD02C33 #xB9C7666A #x22EEE7E8 #x00FFFFFF #x00FFFFFF)
-      (#x00FFFFFF #x00FFFFFF #x00FFFFFF #x00FDFFFF #x3EE6C8C9 #x88D3878A #xA7CB676C #xA8CA686B #x8CD0888B #x45E2C9CA #x00FDFFFF #x00FFFFFF #x00FFFFFF #x00FFFFFF))
-    '(unsigned-byte 32))))
+(defun clamp01 (value)
+  (max 0.0 (min 1.0 value)))
 
-(defvar *close-button-x* 5)
+(defun make-close-button-surface (size activep hoverp)
+  "Render an anti-aliased Material circular close button of physical SIZE."
+  (let* ((surface (mezzano.gui:make-surface size size))
+         (radius (* 0.5 (- size 1)))
+         (cx (* 0.5 size))
+         (cy (* 0.5 size))
+         (face (cond (hoverp mat:*error-hover*)
+                     (activep mat:*error*)
+                     (t (mat:lerp-colour mat:*error* mat:*inactive-frame* 0.35))))
+         (fr (ldb (byte 8 16) face))
+         (fg (ldb (byte 8 8) face))
+         (fb (ldb (byte 8 0) face))
+         (cream mat:*frame-title*)
+         (cr (ldb (byte 8 16) cream))
+         (cg (ldb (byte 8 8) cream))
+         (cb (ldb (byte 8 0) cream))
+         (arm (+ radius 0.5))
+         (arm-len (* size 0.23))
+         (arm-half (* size 0.075)))
+    (declare (ignore arm))
+    (dotimes (y size)
+      (dotimes (x size)
+        (let* ((px (+ x 0.5))
+               (py (+ y 0.5))
+               (dx (- px cx))
+               (dy (- py cy))
+               (dist (sqrt (+ (* dx dx) (* dy dy))))
+               (circ (clamp01 (- (+ radius 0.5) dist)))
+               (u (/ (+ dx dy) (sqrt 2.0)))
+               (v (/ (- dx dy) (sqrt 2.0)))
+               (c1 (* (clamp01 (+ arm-half 0.5 (- (abs u)))) 0.35
+                      (clamp01 (+ arm-len 0.5 (- (abs v))))))
+               (c2 (* (clamp01 (+ arm-half 0.5 (- (abs v)))) 0.35
+                      (clamp01 (+ arm-len 0.5 (- (abs u))))))
+               (cross (clamp01 (/ (max c1 c2) 0.35)))
+               (ring (if hoverp
+                         (* (clamp01 (- 0.9 (* 2.0 (abs (- dist (- radius 1.0))))))
+                            circ)
+                         0.0))
+               (r0 (+ (* fr (- 1 cross)) (* 255 cross)))
+               (g0 (+ (* fg (- 1 cross)) (* 255 cross)))
+               (b0 (+ (* fb (- 1 cross)) (* 255 cross)))
+               (r1 (+ (* r0 (- 1 ring)) (* cr ring)))
+               (g1 (+ (* g0 (- 1 ring)) (* cg ring)))
+               (b1 (+ (* b0 (- 1 ring)) (* cb ring))))
+          (setf (mezzano.gui:surface-pixel surface x y)
+                (logior (ash (round (* 255 circ)) 24)
+                        (ash (round (* r1 circ)) 16)
+                        (ash (round (* g1 circ)) 8)
+                        (round (* b1 circ)))))))
+    surface))
 
-(defun lerp (v0 v1 a)
-  (+ v0 (* (- v1 v0) a)))
+(defun close-button-pixel-size ()
+  (max 8 (mezzano.gui.scale:scale-px *close-button-size*)))
 
-(defun lerp-colour (c1 c2 a)
-  (logior (ash (truncate (lerp (ldb (byte 8 24) c1)
-                               (ldb (byte 8 24) c2)
-                               a))
-               24)
-          (ash (truncate (lerp (ldb (byte 8 16) c1)
-                               (ldb (byte 8 16) c2)
-                               a))
-               16)
-          (ash (truncate (lerp (ldb (byte 8 8) c1)
-                               (ldb (byte 8 8) c2)
-                               a))
-               8)
-          (truncate (lerp (ldb (byte 8 0) c1)
-                          (ldb (byte 8 0) c2)
-                          a))))
+(defun button-cache-key (size activep hoverp)
+  ;; Both states are booleans. Keep cache hits allocation-free.
+  (logior (ash size 2) (if activep 2 0) (if hoverp 1 0)))
 
-(defun vertical-gradient (width height colour1 colour2 to-array to-x to-y)
-  (dotimes (i height)
-    (mezzano.gui:bitset :set
-                        width 1
-                        (lerp-colour colour1 colour2 (/ i (1- height)))
-                        to-array to-x (+ to-y i))))
+(defun close-button-surface (activep hoverp)
+  (let* ((size (close-button-pixel-size))
+         (key (button-cache-key size activep hoverp)))
+    (or (gethash key *close-button-cache*)
+        (setf (gethash key *close-button-cache*)
+              (make-close-button-surface size activep hoverp)))))
+
+(defun close-button-position (frame)
+  (let ((size (close-button-pixel-size)))
+    (values (- (mezzano.gui:surface-width (framebuffer frame))
+               size
+               (mezzano.gui.scale:scale-px *close-button-x*))
+            (close-vert frame))))
+
+(defun make-minimize-button-surface (size activep hoverp)
+  "Render an anti-aliased Material circular minimize button of physical SIZE."
+  (let* ((surface (mezzano.gui:make-surface size size))
+         (radius (* 0.5 (- size 1)))
+         (cx (* 0.5 size))
+         (cy (* 0.5 size))
+         (face (cond (hoverp (mat:lerp-colour mat:*secondary* #xFFFFFFFF 0.25))
+                     (activep mat:*secondary*)
+                     (t (mat:lerp-colour mat:*secondary* mat:*inactive-frame* 0.5))))
+         (fr (ldb (byte 8 16) face))
+         (fg (ldb (byte 8 8) face))
+         (fb (ldb (byte 8 0) face))
+         (cream mat:*frame-title*)
+         (cr (ldb (byte 8 16) cream))
+         (cg (ldb (byte 8 8) cream))
+         (cb (ldb (byte 8 0) cream))
+         (ink (if activep #x1B1408 #x2A2318))
+         (ir (ldb (byte 8 16) ink))
+         (ig (ldb (byte 8 8) ink))
+         (ib (ldb (byte 8 0) ink))
+         (bar-len (* size 0.24))
+         (bar-half (* size 0.08)))
+    (dotimes (y size)
+      (dotimes (x size)
+        (let* ((px (+ x 0.5))
+               (py (+ y 0.5))
+               (dx (- px cx))
+               (dy (- py cy))
+               (dist (sqrt (+ (* dx dx) (* dy dy))))
+               (circ (clamp01 (- (+ radius 0.5) dist)))
+               (bar (* (clamp01 (+ bar-half 0.5 (- (abs dy))))
+                       (clamp01 (+ bar-len 0.5 (- (abs dx))))))
+               (ring (if hoverp
+                         (* (clamp01 (- 0.9 (* 2.0 (abs (- dist (- radius 1.0))))))
+                            circ)
+                         0.0))
+               (r0 (+ (* fr (- 1 bar)) (* ir bar)))
+               (g0 (+ (* fg (- 1 bar)) (* ig bar)))
+               (b0 (+ (* fb (- 1 bar)) (* ib bar)))
+               (r1 (+ (* r0 (- 1 ring)) (* cr ring)))
+               (g1 (+ (* g0 (- 1 ring)) (* cg ring)))
+               (b1 (+ (* b0 (- 1 ring)) (* cb ring))))
+          (setf (mezzano.gui:surface-pixel surface x y)
+                (logior (ash (round (* 255 circ)) 24)
+                        (ash (round (* r1 circ)) 16)
+                        (ash (round (* g1 circ)) 8)
+                        (round (* b1 circ)))))))
+    surface))
+
+(defun minimize-button-surface (activep hoverp)
+  (let* ((size (close-button-pixel-size))
+         (key (button-cache-key size activep hoverp)))
+    (or (gethash key *minimize-button-cache*)
+        (setf (gethash key *minimize-button-cache*)
+              (make-minimize-button-surface size activep hoverp)))))
+
+(defun minimize-button-position (frame)
+  (let ((size (close-button-pixel-size))
+        (gap (mezzano.gui.scale:scale-px *titlebar-button-gap*)))
+    (values (- (mezzano.gui:surface-width (framebuffer frame))
+               (* 2 size)
+               gap
+               (mezzano.gui.scale:scale-px *close-button-x*))
+            (close-vert frame))))
+
+(defun frame-wants-minimize-button-p (frame)
+  (let ((setting (minimize-button-p frame)))
+    (if (eql setting :auto)
+        (not (null (close-button-p frame)))
+        (not (null setting)))))
 
 (defun set-frame-draw-enables (frame)
-  (let ((top-border (top-border frame))
-        (win-width (mezzano.gui:surface-width (framebuffer frame)))
-        (title (frame-title frame)))
-    (setf (draw-corners-p frame)
-          (and (>= top-border (array-dimension *corner-mask* 0))
-               (>= win-width (array-dimension *corner-mask* 1)))
+  (let* ((top-border (top-border frame))
+         (win-width (mezzano.gui:surface-width (framebuffer frame)))
+         (title (frame-title frame))
+         (font (and title (frame-title-font)))
+         (button-size (close-button-pixel-size))
+         (button-gap (mezzano.gui.scale:scale-px *titlebar-button-gap*)))
+    (setf (draw-corners-p frame) t
           (draw-close-button-p frame)
           (and (close-button-p frame)
-               (>= top-border (+ (mezzano.gui:surface-height *close-button*) 4))
-               (>= win-width (+ (mezzano.gui:surface-width *close-button*)
-                                *close-button-x*)))
+               (>= top-border (+ button-size (mezzano.gui.scale:scale-px 4)))
+               (>= win-width (+ button-size
+                                (mezzano.gui.scale:scale-px (* 2 *close-button-x*)))))
+          (draw-minimize-button-p frame)
+          (and (frame-wants-minimize-button-p frame)
+               (>= top-border (+ button-size (mezzano.gui.scale:scale-px 4)))
+               (>= win-width (+ (* 2 button-size)
+                                button-gap
+                                (mezzano.gui.scale:scale-px (* 2 *close-button-x*)))))
           (close-vert frame)
-          (truncate (/ (- top-border (mezzano.gui:surface-height *close-button*))
-                       2))
+          (truncate (/ (- top-border button-size) 2)))
+    ;; Keep the font used to measure the title until the next layout.
+    (setf (title-font frame) font
           (draw-title-p frame)
-          (and title (>= top-border (+ 4 (line-height *frame-title-font*)))))
+          (and title (>= top-border (+ (mezzano.gui.scale:scale-px 4)
+                                       (line-height font)))))
     (when (draw-title-p frame)
       (let ((width 0))
         ;; Compute title width and height
         (dotimes (i (length title))
-          (incf width (glyph-advance (character-to-glyph *frame-title-font* (char title i)))))
-        ;; Clamp it, corner elements and buttons.
-        (setf width (mezzano.gui:clamp width 0 (- win-width (+ 16 (* (array-dimension *corner-mask* 1) 2)))))
+          (incf width (glyph-advance (character-to-glyph font (char title i)))))
+        ;; Clamp it, leaving room for the minimize + close buttons on the right.
+        (setf width (mezzano.gui:clamp width 0
+                                       (max 0 (- win-width (mezzano.gui.scale:scale-px 68)))))
         ;; Find leftmost position.
         (setf (title-width frame) width
               (title-origin frame) (- (truncate win-width 2) (truncate width 2))
-              (title-vert frame) (truncate (/ (- top-border (line-height *frame-title-font*)) 2)))))))
+              (title-vert frame) (truncate (/ (- top-border (line-height font)) 2)))))))
 
 (defmethod initialize-instance :after ((frame frame) &key)
   (when (framebuffer frame)
     (set-frame-draw-enables frame)))
+
+(defun fill-rect (framebuffer x y width height colour &optional (mode :set))
+  (when (and (plusp width) (plusp height))
+    (mezzano.gui:bitset mode width height colour framebuffer x y)))
 
 (defmethod draw-frame ((frame frame))
   (let* ((framebuffer (framebuffer frame))
@@ -205,69 +311,86 @@
          (right (right-border frame))
          (top (top-border frame))
          (bottom (bottom-border frame))
-         (colour (if (activep frame) theme:*active-frame* theme:*inactive-frame*))
-         (top-colour (if (activep frame) theme:*active-frame-top* theme:*inactive-frame-top*)))
-    ;; Top.
-    (vertical-gradient win-width top
-                       top-colour colour
-                       framebuffer 0 0)
-    ;; Bottom.
-    (mezzano.gui:bitset :set
-                        win-width bottom
-                        colour
-                        framebuffer 0 (- win-height bottom))
-    ;; Left.
-    (mezzano.gui:bitset :set
-                        left win-height
-                        colour
-                        framebuffer 0 top)
-    ;; Right.
-    (mezzano.gui:bitset :set
-                        right win-height
-                        colour
-                        framebuffer (- win-width right) top)
-    (when (draw-corners-p frame)
-      ;; Round off the corners
-      (dotimes (y (array-dimension *corner-mask* 0))
-        (let ((line-colour (lerp-colour top-colour colour (/ y 19))))
-          (dotimes (x (array-dimension *corner-mask* 1))
-            (let* ((alpha (aref *corner-mask* y x))
-                   (real-colour (mezzano.gui:make-colour
-                                 (* (mezzano.gui:colour-red line-colour)   alpha)
-                                 (* (mezzano.gui:colour-green line-colour) alpha)
-                                 (* (mezzano.gui:colour-blue line-colour)  alpha)
-                                 (* (mezzano.gui:colour-alpha line-colour) alpha)
-                                 t)))
-              (setf (mezzano.gui:surface-pixel framebuffer x y) real-colour
-                    (mezzano.gui:surface-pixel framebuffer (- win-width x 1) y) real-colour))))))
+         (activep (activep frame))
+         (top-colour (if activep theme:*active-frame-top* theme:*inactive-frame-top*))
+         (face (if activep theme:*active-frame* theme:*inactive-frame*))
+         (title-colour theme:*frame-title*)
+         (trim (if activep mat:*secondary* mat:*outline-variant*))
+         (outline mat:*outline*))
+    ;; Titlebar vertical gradient.
+    (mezzano.gui:vertical-gradient win-width top top-colour face framebuffer 0 0)
+    ;; Frame face: sides and bottom.
+    (fill-rect framebuffer 0 top left (- win-height top bottom) face)
+    (fill-rect framebuffer (- win-width right) top right (- win-height top bottom) face)
+    (fill-rect framebuffer 0 (- win-height bottom) win-width bottom face)
+    ;; Subtle inner highlight below the top edge.
+    (when (and (> win-width 2) (> top 2))
+      (fill-rect framebuffer 1 1 (- win-width 2) 1
+                 (mat:lerp-colour top-colour mat:*on-primary* 0.20)))
+    ;; Brass hairline separating the titlebar from the content area.
+    (when (> top 2)
+      (fill-rect framebuffer left (- top 1) (- win-width left right) 1 trim))
+    ;; Dark outer outline.
+    (fill-rect framebuffer 0 0 win-width 1 outline)
+    (fill-rect framebuffer 0 (1- win-height) win-width 1 outline)
+    (fill-rect framebuffer 0 0 1 win-height outline)
+    (fill-rect framebuffer (1- win-width) 0 1 win-height outline)
+    ;; Soft inner shadow on the right/bottom frame edges.
+    (when (and (> bottom 1) (> (- win-width 2) 0))
+      (fill-rect framebuffer 1 (- win-height 2) (- win-width 2) 1
+                 (mat:colour-with-alpha outline 0.35) :blend))
+    (when (and (> right 1) (> (- win-height top 1) 0))
+      (fill-rect framebuffer (- win-width 2) top 1 (- win-height top 1)
+                 (mat:colour-with-alpha outline 0.35) :blend))
+    ;; Minimize button.
+    (when (draw-minimize-button-p frame)
+      (multiple-value-bind (bx by) (minimize-button-position frame)
+        (let* ((surface (minimize-button-surface activep (minimize-button-hover frame)))
+               (sw (mezzano.gui:surface-width surface))
+               (sh (mezzano.gui:surface-height surface)))
+          (mezzano.gui:bitblt :blend sw sh surface 0 0 framebuffer bx by))))
+    ;; Close button.
     (when (draw-close-button-p frame)
-      ;; Close button.
-      (mezzano.gui:bitblt :blend
-                          (mezzano.gui:surface-width *close-button*) (mezzano.gui:surface-height *close-button*)
-                          (if (close-button-hover frame) *close-button-hover* *close-button*)
-                          0 0
-                          framebuffer *close-button-x* (close-vert frame)))
+      (multiple-value-bind (bx by) (close-button-position frame)
+        (let* ((surface (close-button-surface activep (close-button-hover frame)))
+               (sw (mezzano.gui:surface-width surface))
+               (sh (mezzano.gui:surface-height surface)))
+          (mezzano.gui:bitblt :blend sw sh surface 0 0 framebuffer bx by))))
+    ;; Title: serif bold, centered, with a subtle dark drop shadow.
     (when (draw-title-p frame)
-      ;; Title.
       (let ((title (frame-title frame))
             (origin (title-origin frame))
             (width (title-width frame))
             (vert (title-vert frame))
+            (font (or (title-font frame) (frame-title-font)))
+            (shadow (mat:colour-with-alpha outline 0.55))
             (pen 0))
-          ;; Write characters.
         (dotimes (i (length title))
-            (let* ((glyph (character-to-glyph *frame-title-font* (char title i)))
-                   (mask (glyph-mask glyph)))
-              (when (> pen width)
-                (return))
+          (let* ((glyph (character-to-glyph font (char title i)))
+                 (mask (glyph-mask glyph)))
+            (when (> pen width)
+              (return))
+            (let ((glyph-x (+ origin pen (glyph-xoff glyph)))
+                  (glyph-y (- (+ vert (ascender font)) (glyph-yoff glyph))))
               (mezzano.gui:bitset :blend
                                   (mezzano.gui:surface-width mask) (mezzano.gui:surface-height mask)
-                                  theme:*frame-title*
+                                  shadow
                                   framebuffer
-                                  (+ origin pen (glyph-xoff glyph))
-                                  (- (+ vert (ascender *frame-title-font*)) (glyph-yoff glyph))
+                                  glyph-x (1+ glyph-y)
                                   mask 0 0)
-              (incf pen (glyph-advance glyph))))))
+              (mezzano.gui:bitset :blend
+                                  (mezzano.gui:surface-width mask) (mezzano.gui:surface-height mask)
+                                  title-colour
+                                  framebuffer
+                                  glyph-x glyph-y
+                                  mask 0 0))
+            (incf pen (glyph-advance glyph))))))
+    ;; Round off all four corners without darkening interior content pixels on redraw.
+    (let* ((top-r (min (mezzano.gui.scale:scale-px *frame-corner-radius*)
+                       (top-border frame)))
+           (bot-r (min (mezzano.gui.scale:scale-px *frame-corner-radius*)
+                       (left-border frame) (right-border frame) (bottom-border frame))))
+      (mat:round-surface-corners framebuffer top-r :bottom-radius bot-r))
     ;; Damage the whole window.
     (funcall (damage-function frame) 0 0 win-width win-height)))
 
@@ -282,18 +405,24 @@
     (values %left %right %top %bottom)))
 
 (defun in-frame-close-button (frame x y)
-  (let ((close-button-y (close-vert frame)))
-    (and (close-button-p frame)
-         (>= x *close-button-x*)
-         (< x (+ *close-button-x* (mezzano.gui:surface-width *close-button*)))
-         (>= y close-button-y)
-         (< y (+ close-button-y (mezzano.gui:surface-height *close-button*)))
-         ;; Alpha test.
-         (> (mezzano.gui:colour-alpha
-             (mezzano.gui:surface-pixel *close-button*
-                                        (- x *close-button-x*)
-                                        (- y close-button-y)))
-            0.5))))
+  (when (draw-close-button-p frame)
+    (let ((size (close-button-pixel-size)))
+      (multiple-value-bind (bx by) (close-button-position frame)
+        (let* ((cx (+ bx (* 0.5 size)))
+               (cy (+ by (* 0.5 size)))
+               (dx (- (+ x 0.5) cx))
+               (dy (- (+ y 0.5) cy)))
+          (<= (+ (* dx dx) (* dy dy)) (* 0.5 size 0.5 size)))))))
+
+(defun in-frame-minimize-button (frame x y)
+  (when (draw-minimize-button-p frame)
+    (let ((size (close-button-pixel-size)))
+      (multiple-value-bind (bx by) (minimize-button-position frame)
+        (let* ((cx (+ bx (* 0.5 size)))
+               (cy (+ by (* 0.5 size)))
+               (dx (- (+ x 0.5) cx))
+               (dy (- (+ y 0.5) cy)))
+          (<= (+ (* dx dx) (* dy dy)) (* 0.5 size 0.5 size)))))))
 
 (defun in-frame-header-p (frame x y)
   (declare (ignore x))
@@ -305,7 +434,9 @@
 (defun in-frame-border-p (frame x y)
   (let* ((framebuffer (framebuffer frame))
          (win-width (mezzano.gui:surface-width framebuffer))
-         (win-height (mezzano.gui:surface-height framebuffer)))
+         (win-height (mezzano.gui:surface-height framebuffer))
+         (thickness (mezzano.gui.scale:scale-px *border-thickness*))
+         (corner-size (mezzano.gui.scale:scale-px *border-corner-size*)))
     (labels ((near (coord size dist)
                (declare (ignore size))
                (< coord dist))
@@ -313,10 +444,10 @@
                (>= coord (- size dist)))
              (corner (x y width-fn height-fn)
                (or
-                (and (funcall width-fn x win-width *border-thickness*)
-                     (funcall height-fn y win-height *border-corner-size*))
-                (and (funcall height-fn y win-height *border-thickness*)
-                     (funcall width-fn x win-width *border-corner-size*)))))
+                (and (funcall width-fn x win-width thickness)
+                     (funcall height-fn y win-height corner-size))
+                (and (funcall height-fn y win-height thickness)
+                     (funcall width-fn x win-width corner-size)))))
       (cond
         ;; Corners first.
         ((corner x y #'near #'near)
@@ -327,13 +458,13 @@
          :bottom-right)
         ((corner x y #'near #'far)
          :bottom-left)
-        ((near x win-width *border-thickness*)
+        ((near x win-width thickness)
          :left)
-        ((far x win-width *border-thickness*)
+        ((far x win-width thickness)
          :right)
-        ((near y win-height *border-thickness*)
+        ((near y win-height thickness)
          :top)
-        ((far y win-height *border-thickness*)
+        ((far y win-height thickness)
          :bottom)))))
 
 (defun border-to-cursor (border)
@@ -348,55 +479,78 @@
     (:bottom       :arrow-down)
     (t             :default)))
 
+(defun update-frame-cursor (frame cursor)
+  (when (and (resizablep frame)
+             (not (eql cursor (last-cursor frame))))
+    (setf (last-cursor frame) cursor)
+    (funcall (set-cursor-function frame) cursor)))
+
 (defmethod frame-mouse-event ((frame frame) event)
-  (cond ((in-frame-close-button frame
-                                (mouse-x-position event)
-                                (mouse-y-position event))
-         (when (resizablep frame)
-           (funcall (set-cursor-function frame) :default))
-         (when (not (close-button-hover frame))
-           (setf (close-button-hover frame) t)
-           (draw-frame frame)
-           (funcall (damage-function frame)
-                    0 0
-                    (mezzano.gui:surface-width (framebuffer frame)) 19))
-         ;; Check for close button click.
-         (when (and (logbitp 0 (mouse-button-change event))
-                    ;; Mouse1 up
-                    (not (logbitp 0 (mouse-button-state event))))
-           (signal 'close-button-clicked)))
-        (t
-         (when (close-button-hover frame)
-           (setf (close-button-hover frame) nil)
-           (draw-frame frame)
-           (funcall (damage-function frame)
-                    0 0
-                    (mezzano.gui:surface-width (framebuffer frame)) 19))
-         ;; Check for drag start.
-         (let ((border (in-frame-border-p frame
-                                          (mouse-x-position event)
-                                          (mouse-y-position event)))
-               (win (mezzano.gui.compositor:window event)))
-           (when (resizablep frame)
-             (funcall (set-cursor-function frame)
-                      (if border
-                          (border-to-cursor border)
-                          :default)))
-           (cond ((not win))
-                 ((not (and (logbitp 0 (mouse-button-change event))
-                            ;; Mouse1 down
-                            (logbitp 0 (mouse-button-state event)))))
-                 ((and (resizablep frame)
-                       border)
-                  (mezzano.gui.compositor:begin-window-drag
-                   win
-                   :mode border))
-                 ((in-frame-header-p frame
-                                     (mouse-x-position event)
-                                     (mouse-y-position event))
-                  (mezzano.gui.compositor:begin-window-drag
-                   win
-                   :mode :move)))))))
+  (let* ((mx (mouse-x-position event))
+         (my (mouse-y-position event))
+         (in-close (in-frame-close-button frame mx my))
+         (in-min (and (not in-close) (in-frame-minimize-button frame mx my)))
+         (need-redraw nil))
+    (cond (in-close
+           (update-frame-cursor frame :default)
+           (when (minimize-button-hover frame)
+             (setf (minimize-button-hover frame) nil
+                   need-redraw t))
+           (when (not (close-button-hover frame))
+             (setf (close-button-hover frame) t
+                   need-redraw t))
+           (when need-redraw
+             (draw-frame frame))
+           ;; Check for close button click.
+           (when (and (logbitp 0 (mouse-button-change event))
+                      ;; Mouse1 up
+                      (not (logbitp 0 (mouse-button-state event))))
+             (signal 'close-button-clicked)))
+          (in-min
+           (update-frame-cursor frame :default)
+           (when (close-button-hover frame)
+             (setf (close-button-hover frame) nil
+                   need-redraw t))
+           (when (not (minimize-button-hover frame))
+             (setf (minimize-button-hover frame) t
+                   need-redraw t))
+           (when need-redraw
+             (draw-frame frame))
+           ;; Check for minimize button click.
+           (when (and (logbitp 0 (mouse-button-change event))
+                      ;; Mouse1 up
+                      (not (logbitp 0 (mouse-button-state event))))
+             (setf (minimize-button-hover frame) nil)
+             (draw-frame frame)
+             (signal 'minimize-button-clicked)
+             (let ((win (mezzano.gui.compositor:window event)))
+               (when win
+                 (mezzano.gui.compositor:minimize-window win)))))
+          (t
+           (when (or (close-button-hover frame) (minimize-button-hover frame))
+             (setf (close-button-hover frame) nil
+                   (minimize-button-hover frame) nil)
+             (draw-frame frame))
+           ;; Check for drag start.
+           (let ((border (in-frame-border-p frame mx my))
+                 (win (mezzano.gui.compositor:window event)))
+             (update-frame-cursor frame
+                                  (if border
+                                      (border-to-cursor border)
+                                      :default))
+             (cond ((not win))
+                   ((not (and (logbitp 0 (mouse-button-change event))
+                              ;; Mouse1 down
+                              (logbitp 0 (mouse-button-state event)))))
+                   ((and (resizablep frame)
+                         border)
+                    (mezzano.gui.compositor:begin-window-drag
+                     win
+                     :mode border))
+                   ((in-frame-header-p frame mx my)
+                    (mezzano.gui.compositor:begin-window-drag
+                     win
+                     :mode :move))))))))
 
 (defclass widget ()
   ((%framebuffer :initarg :framebuffer :reader framebuffer)
@@ -437,14 +591,15 @@
            (let ((line-height (line-height (font stream)))
                  (x (+ (x-position stream) (cursor-x stream)))
                  (y (+ (y-position stream) (cursor-y stream))))
-             (mezzano.gui:bitset :xor
-                                 1 line-height
-                                 #x00FFFFFF
-                                 (framebuffer stream)
-                                 x y)
-             (funcall (damage-function stream)
-                      x y
-                      1 line-height))))
+             (let ((cursor-width (mezzano.gui.scale:scale-px 1)))
+               (mezzano.gui:bitset :xor
+                                   cursor-width line-height
+                                   #x00FFFFFF
+                                   (framebuffer stream)
+                                   x y)
+               (funcall (damage-function stream)
+                        x y
+                        cursor-width line-height)))))
     (cond ((cursor-visible stream)
            (when (not value)
              ;; Cursor was visible, now invisible.
@@ -726,16 +881,27 @@
   ((%font :initarg :font :reader font)
    (%buttons :initarg :buttons :reader buttons)))
 
+(defun button-box-line-gap ()
+  (mezzano.gui.scale:scale-px 1))
+
+(defun button-box-line-stride (font)
+  (+ (mezzano.gui.font:line-height font)
+     (button-box-line-gap)))
+
 (defun compute-button-box-geometry (button-box &key minimum-width)
-  (values (max (or minimum-width 10)
-             (loop
-                for button in (buttons button-box)
-                maximize (mezzano.gui.font:string-display-width
-                          (button-text button)
-                          (font button-box))))
-          (max 0
-               (1- (* (length (buttons button-box))
-                      (1+ (mezzano.gui.font:line-height (font button-box))))))))
+  (let* ((font (font button-box))
+         (stride (button-box-line-stride font))
+         (gap (button-box-line-gap))
+         (count (length (buttons button-box))))
+    (values (max (mezzano.gui.scale:scale-px (or minimum-width 10))
+                 (loop
+                    for button in (buttons button-box)
+                    maximize (mezzano.gui.font:string-display-width
+                              (button-text button)
+                              font)))
+            (if (zerop count)
+                0
+                (- (* count stride) gap)))))
 
 (defgeneric redraw-widget (widget))
 
@@ -749,6 +915,8 @@
      with font = (font widget)
      with line-height = (mezzano.gui.font:line-height font)
      with ascender = (mezzano.gui.font:ascender font)
+     with stride = (button-box-line-stride font)
+     with gap = (button-box-line-gap)
      for i from 0
      for button in (buttons widget)
      do
@@ -758,20 +926,20 @@
                (values theme:*foreground* theme:*background*))
          (when (not (eql i (1- (length (buttons widget)))))
            (mezzano.gui:bitset :set
-                               width 1
+                               width gap
                                theme:*foreground*
-                               fb xoff (+ yoff (* (1+ i) (1+ line-height)) -1)))
+                               fb xoff (+ yoff (* (1+ i) stride) (- gap))))
          (let* ((text (button-text button))
                 (text-width (mezzano.gui.font:string-display-width text font)))
            (mezzano.gui:bitset :set
                                width line-height
                                bg-colour
-                               fb xoff (+ yoff (* i (1+ line-height))))
+                               fb xoff (+ yoff (* i stride)))
            (mezzano.gui.font:draw-string
             text font
             fb
             (+ xoff half-width (- (truncate text-width 2)))
-            (+ yoff (* i (1+ line-height)) ascender)
+            (+ yoff (* i stride) ascender)
             fg-colour))))
   (funcall (damage-function widget)
            (x-position widget)
@@ -794,14 +962,17 @@
        with xoff = (x-position widget)
        with yoff = (y-position widget)
        with width = (width widget)
-       with line-height = (mezzano.gui.font:line-height (font widget))
+       with font = (font widget)
+       with line-height = (mezzano.gui.font:line-height font)
+       with stride = (button-box-line-stride font)
+       with gap = (button-box-line-gap)
        for i from 0
        for button in (buttons widget)
        do
          (when (and (<= xoff mx (+ xoff width -1))
-                    (<= (+ yoff (* i (1+ line-height)))
+                    (<= (+ yoff (* i stride))
                         my
-                        (+ yoff (1- (* (1+ i) (1+ line-height))))))
+                        (+ yoff (* i stride) line-height gap -1)))
            (funcall (button-on-click button) button)
            (return t))
        finally

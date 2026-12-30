@@ -114,6 +114,9 @@
     (assert (simple-ub32-vector-p to))
     (when (> ncols 0)
       (dotimes (y nrows)
+        #+x86-64
+        (%bitblt-set-line to to-offset ncols from from-offset)
+        #-x86-64
         (%bitblt-line #'%%set-one-argb8888-argb8888
                       to to-offset
                       ncols
@@ -147,6 +150,9 @@
     (assert (simple-ub32-vector-p to))
     (when (> ncols 0)
       (dotimes (y nrows)
+        #+x86-64
+        (%bitblt-xor-line to to-offset ncols from from-offset)
+        #-x86-64
         (%bitblt-line #'%%xor-one-argb8888-argb8888
                       to to-offset
                       ncols
@@ -197,6 +203,9 @@
     (assert (simple-ub32-vector-p to))
     (when (> ncols 0)
       (dotimes (y nrows)
+        #+x86-64
+        (%bitset-set-line to to-offset ncols colour)
+        #-x86-64
         (%bitset-line #'%%set-one-argb8888-argb8888
                       to to-offset
                       ncols
@@ -213,6 +222,9 @@
     (when (and (not (eql (ldb (byte 8 24) colour) 0))
                (> ncols 0))
       (dotimes (y nrows)
+        #+x86-64
+        (%bitset-blend-line to to-offset ncols colour)
+        #-x86-64
         (%bitset-line #'%%alpha-blend-one-argb8888-argb8888
                       to to-offset
                       ncols
@@ -226,6 +238,9 @@
     (assert (simple-ub32-vector-p to))
     (when (> ncols 0)
       (dotimes (y nrows)
+        #+x86-64
+        (%bitset-xor-line to to-offset ncols colour)
+        #-x86-64
         (%bitset-line #'%%xor-one-argb8888-argb8888
                       to to-offset
                       ncols
@@ -285,6 +300,9 @@
     (assert (simple-ub32-vector-p to))
     (when (> ncols 0)
       (dotimes (y nrows)
+        #+x86-64
+        (%bitset-set-mask-8-line to to-offset ncols mask mask-offset colour)
+        #-x86-64
         (%bitset-mask-8-line #'%%set-one-argb8888-argb8888
                              to to-offset
                              ncols
@@ -301,6 +319,9 @@
     (when (and (not (eql (ldb (byte 8 24) colour) 0))
                (> ncols 0))
       (dotimes (y nrows)
+        #+x86-64
+        (%bitset-blend-mask-8-line to to-offset ncols mask mask-offset colour)
+        #-x86-64
         (%bitset-mask-8-line #'%%alpha-blend-one-argb8888-argb8888
                              to to-offset
                              ncols
@@ -316,6 +337,9 @@
     (assert (simple-ub32-vector-p to))
     (when (> ncols 0)
       (dotimes (y nrows)
+        #+x86-64
+        (%bitset-xor-mask-8-line to to-offset ncols mask mask-offset colour)
+        #-x86-64
         (%bitset-mask-8-line #'%%xor-one-argb8888-argb8888
                              to to-offset
                              ncols
@@ -324,7 +348,7 @@
         (incf mask-offset mask-stride)
         (incf to-offset to-stride)))))
 
-;; TODO: Be more smart with alignment here.
+#+arm64
 (defun %bitblt-blend-line (to to-offset ncols from from-offset)
   (declare (type (simple-array (unsigned-byte 32) (*)) to from)
            (type fixnum ncols to-offset from-offset)
@@ -349,3 +373,125 @@
      for to-ofs fixnum from to-offset
      for from-ofs fixnum from from-offset
      do (%%alpha-blend-one-argb8888-argb8888 (aref from from-ofs) to to-ofs)))
+
+;;; Surface operations which clip and resolve storage once per rectangle.
+
+#-x86-64
+(defun %gradient-colour (top bottom fraction)
+  (flet ((channel (shift)
+           (let ((a (ldb (byte 8 shift) top))
+                 (b (ldb (byte 8 shift) bottom)))
+             (ash (round (+ a (* (- b a) fraction))) shift))))
+    (logior (channel 24) (channel 16) (channel 8) (channel 0))))
+
+(defun vertical-gradient (width height top bottom dest x y)
+  "Fill a rectangle with a vertical gradient between premultiplied colours.
+The first row is TOP, the last BOTTOM. A single row uses TOP.
+Clipping does not change the interpolation interval."
+  (check-type top colour)
+  (check-type bottom colour)
+  (multiple-value-bind (rows cols to offset stride)
+      (compute-blit-info-dest height width (surface-pixels dest) y x)
+    (assert (simple-ub32-vector-p to))
+    (when (and (plusp rows) (plusp cols))
+      (let ((first (max 0 (- y)))
+            (span (float (max 1 (1- height)) 1.0f0)))
+        (dotimes (row rows)
+          (let ((colour (%gradient-colour top bottom (/ (+ first row) span))))
+            #+x86-64
+            (%bitset-set-line to offset cols colour)
+            #-x86-64
+            (%bitset-line #'%%set-one-argb8888-argb8888 to offset cols colour))
+          (incf offset stride))))))
+
+#-x86-64
+(defun %crossfade-line (to to-offset ncols from from-offset alpha)
+  (dotimes (i ncols)
+    (let ((s (aref from (+ from-offset i)))
+          (d (aref to (+ to-offset i))))
+      (flet ((mix (shift)
+               (ash (round (+ (* alpha (ldb (byte 8 shift) s))
+                              (* (- 255 alpha) (ldb (byte 8 shift) d)))
+                           255)
+                    shift)))
+        (setf (aref to (+ to-offset i)) (logior (mix 24) (mix 16) (mix 8) (mix 0)))))))
+
+(defun crossfade (alpha width height source source-x source-y dest dest-x dest-y)
+  "Interpolate all four premultiplied channels in a clipped ARGB32 rectangle.
+ALPHA is the source weight from 0 (unchanged) to 255 (copy). Like BITBLT,
+source and destination rectangles should not partially overlap."
+  (check-type alpha (unsigned-byte 8))
+  (case alpha
+    (0 nil)
+    (255 (bitblt :set width height source source-x source-y dest dest-x dest-y))
+    (otherwise
+     (multiple-value-bind (rows cols from from-offset from-stride to to-offset to-stride)
+         (compute-blit-info-dest-src height width
+                                     (surface-pixels source) source-y source-x
+                                     (surface-pixels dest) dest-y dest-x)
+       (assert (and (simple-ub32-vector-p from) (simple-ub32-vector-p to)))
+       (when (plusp cols)
+         (dotimes (row rows)
+           (%crossfade-line to to-offset cols from from-offset alpha)
+           (incf from-offset from-stride)
+           (incf to-offset to-stride)))))))
+
+;;; Cover scaling uses the desktop's 16.16 sampling grid and eight
+;;; fractional bits per axis. Clip in destination space before sampling.
+
+(defun %bilinear-line-scalar (to offset count from upper lower width x step fy alpha bits)
+  (dotimes (i count)
+    (let* ((sx (ash x -16))
+           (next (min (1+ sx) (1- width)))
+           (fx (ldb (byte 8 8) x))
+           (p00 (aref from (+ upper sx)))
+           (p01 (aref from (+ upper next)))
+           (p10 (aref from (+ lower sx)))
+           (p11 (aref from (+ lower next)))
+           (dst (aref to offset)))
+      (flet ((channel (shift)
+               (let* ((field (byte 8 shift))
+                      (a (+ (* (- 256 fx) (ldb field p00)) (* fx (ldb field p01))))
+                      (b (+ (* (- 256 fx) (ldb field p10)) (* fx (ldb field p11))))
+                      (s (logior (ldb field bits) (ash (+ (* (- 256 fy) a) (* fy b)) -16))))
+                 (ash (round (+ (* alpha s) (* (- 255 alpha) (ldb field dst))) 255) shift))))
+        (setf (aref to offset) (logior (channel 24) (channel 16) (channel 8) (channel 0)))))
+    (incf offset)
+    (incf x step)))
+
+(defun blit-cover-bilinear (source dest &key (x 0) (y 0)
+                                          (width (surface-width dest))
+                                          (height (surface-height dest))
+                                          (alpha 255) opaque)
+  "Center-crop SOURCE to cover the rectangle in DEST, preserving aspect.
+Interpolate premultiplied ARGB32, then crossfade with DEST at ALPHA (0..255).
+OPAQUE forces the sampled alpha to 255 for wallpapers. The surfaces must
+have independent storage. Clipping to DEST does not change the sampling grid."
+  (check-type alpha (unsigned-byte 8))
+  (check-type x integer)
+  (check-type y integer)
+  (check-type width integer)
+  (check-type height integer)
+  (let ((sw (surface-width source)) (sh (surface-height source)))
+    (when (and (plusp alpha) (plusp sw) (plusp sh) (plusp width) (plusp height))
+      (multiple-value-bind (rows cols to offset stride)
+          (compute-blit-info-dest height width (surface-pixels dest) y x)
+        (multiple-value-bind (h w from base pitch)
+            (compute-blit-info-dest sh sw (surface-pixels source) 0 0)
+          (declare (ignore h w))
+          (assert (and (simple-ub32-vector-p from) (simple-ub32-vector-p to)))
+          (when (and (plusp rows) (plusp cols))
+            (let* ((step (min (truncate (ash sw 16) width) (truncate (ash sh 16) height)))
+                   (sx (+ (ash (- (ash sw 16) (* width step)) -1) (* (max 0 (- x)) step)))
+                   (sy (+ (ash (- (ash sh 16) (* height step)) -1) (* (max 0 (- y)) step)))
+                   (bits (if opaque #xff000000 0))
+                   (line #+x86-64 (if (> sw 1) #'%bilinear-line #'%bilinear-line-scalar)
+                         #-x86-64 #'%bilinear-line-scalar))
+              (dotimes (row rows)
+                (let* ((iy (ash sy -16))
+                       (upper (+ base (* iy pitch)))
+                       (lower (if (= iy (1- sh)) upper (+ upper pitch))))
+                  (funcall line to offset cols from upper lower sw sx step (ldb (byte 8 8) sy)
+                           alpha bits))
+                (incf offset stride)
+                (incf sy step)))))))))

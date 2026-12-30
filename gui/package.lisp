@@ -2,6 +2,7 @@
 
 (defpackage :mezzano.gui
   (:use :cl)
+  #+x86-64 (:local-nicknames (:sse :mezzano.simd.x86-64))
   (:export #:clamp
            #:rectangle
            #:make-rectangle
@@ -11,6 +12,9 @@
            #:rectangle-height
            #:bitblt
            #:bitset
+           #:vertical-gradient
+           #:crossfade
+           #:blit-cover-bilinear
            #:colour
            #:+colour-alpha-bits+
            #:+colour-red-bits+
@@ -48,6 +52,15 @@
            #:colour-matrix-matrix-multiply
            #:colour-matrix-multiply))
 
+(defpackage :mezzano.gui.scale
+  (:use :cl)
+  (:export #:*display-scale*
+           #:set-display-scale
+           #:scale-px
+           #:unscale-px
+           #:scale-surface
+           #:scale-surface-into))
+
 (defpackage :mezzano.gui.compositor
   (:use :cl :mezzano.gui)
   (:export #:name
@@ -82,7 +95,20 @@
            #:close-window
            #:window-activation-event
            #:state
+           #:overlay-window-p
+           #:active-window-update
+           #:active-window-update-activep
+           #:active-window-update-x
+           #:active-window-update-y
+           #:active-window-update-width
+           #:active-window-update-height
+           #:active-window-update-kind
+           #:active-window-update-grabp
+           #:screen-dimensions
            #:damage-window
+           #:with-exclusive-mode
+           #:acquire-exclusive-mode
+           #:release-exclusive-mode
            #:begin-window-drag
            #:resize-request-event
            #:resize-event
@@ -92,6 +118,7 @@
            #:move-window
            #:set-window-data
            #:grab-cursor
+           #:warp-cursor
            #:make-mouse-cursor
            #:register-mouse-cursor
            #:quit-event
@@ -103,10 +130,27 @@
            #:force-redisplay
            #:window-x
            #:window-y
+           #:window-minimized-p
+           #:minimize-window
+           #:unminimize-window
+           #:toggle-minimize-window
            #:*screensaver-spawn-function*
            #:*screensaver-time*
            #:postprocess-matrix
-           #:*enable-live-resize*))
+           #:*enable-live-resize*
+           #:activate-window
+           #:raise-window
+           #:work-area
+           #:work-area-update
+           #:set-window-strut
+           #:window-strut
+           #:window-list-update
+           #:listed-windows
+           #:window-info
+           #:window-info-window
+           #:window-info-kind
+           #:window-info-activep
+           #:window-info-minimizedp))
 
 (defpackage :mezzano.gui.theme
   (:use :cl)
@@ -165,6 +209,7 @@
            #:glyph-yoff
            #:glyph-xoff
            #:glyph-advance
+           #:glyph-kerning
            #:character-to-glyph
            #:*default-font*
            #:*default-font-size*
@@ -181,6 +226,7 @@
 (defpackage :mezzano.gui.image
   (:use :cl)
   (:export #:load-image
+           #:load-image-from-octets
            #:flush-image-cache
            #:transcode-cl-jpeg-buffer))
 

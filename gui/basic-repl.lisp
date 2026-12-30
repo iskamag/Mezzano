@@ -184,7 +184,7 @@
 
 (defun repl-main (&key width height)
   (let* ((fifo (mezzano.supervisor:make-fifo 50))
-         (window (mezzano.gui.compositor:make-window fifo (or width 640) (or height 480)))
+         (window (mezzano.gui.compositor:make-window fifo (or width 640) (or height 480) :kind :basic-repl))
          (framebuffer (mezzano.gui::surface-pixels (mezzano.gui.compositor:window-buffer window)))
          (term (make-instance 'basic-repl
                               :fifo fifo
