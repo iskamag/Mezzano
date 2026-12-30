@@ -164,6 +164,7 @@ Make sure there is a virtio-net NIC attached.~%")
 (sys.int::cal "sys:source;gui;package.lisp")
 (sys.int::cal "sys:source;gui;colour.lisp")
 (sys.int::cal "sys:source;gui;surface.lisp")
+(sys.int::cal "sys:source;gui;scale.lisp")
 (sys.int::cal "sys:source;gui;blit.lisp")
 #+x86-64
 (sys.int::cal "sys:source;gui;blit-x86-64-simd.lisp")
@@ -173,6 +174,7 @@ Make sure there is a virtio-net NIC attached.~%")
 (sys.int::cal "sys:source;gui;blit-arm64-simd.lisp")
 (sys.int::cal "sys:source;gui;keymaps.lisp")
 (sys.int::cal "sys:source;gui;theme.lisp")
+(sys.int::cal "sys:source;gui;material.lisp")
 (sys.int::cal "sys:source;gui;compositor.lisp")
 #+x86-64
 (sys.int::cal "sys:source;gui;input-drivers.lisp")
@@ -238,18 +240,36 @@ Make sure there is a virtio-net NIC attached.~%")
 (sys.int::cal "sys:source;applications;spy.lisp")
 (sys.int::cal "sys:source;applications;settings.lisp")
 (sys.int::cal "sys:source;applications;fancy-repl.lisp")
+(sys.int::cal "sys:source;gui;apps.lisp")
 (sys.int::cal "sys:source;gui;desktop.lisp")
+(sys.int::cal "sys:source;gui;dock.lisp")
+(sys.int::cal "sys:source;gui;clock.lisp")
 (sys.int::cal "sys:source;gui;image-viewer.lisp")
 (sys.int::cal "sys:source;applications;filer.lisp")
 (sys.int::cal "sys:source;applications;memory-monitor.lisp")
+(sys.int::cal "sys:source;applications;cpu-monitor.lisp")
 (sys.int::cal "sys:source;gui;starfield.lisp")
 ;;(eval (read-from-string "(setf mezzano.gui.compositor:*screensaver-spawn-function* 'mezzano.gui.starfield:spawn)"))
+(sys.int::cal "sys:source;gui;snowfall.lisp")
+(sys.int::cal "sys:source;gui;festive.lisp")
+(sys.int::copy-file "sys:source;gui;festive-readme.md" "LOCAL:>HOLIDAYS.md" 'character)
+(eval (read-from-string "(mezzano.gui.festive:install)"))
+
+;; Neko desktop pet.
+(ensure-directories-exist "LOCAL:>Neko>")
+(dolist (f (directory "sys:source;gui;neko;*.*"))
+  (sys.int::copy-file f
+                      (merge-pathnames "LOCAL:>Neko>" f)
+                      '(unsigned-byte 8)))
+(sys.int::cal "sys:source;gui;neko-logic.lisp")
+(sys.int::cal "sys:source;gui;neko.lisp")
 
 ;; USB Driver
 #-arm64 ; Missing PCI functions.
 (progn
   (require :mezzano-usb)
   (require :mezzano-usb/class-drivers)
+  (require :mezzano-usb/xhci)
   (require :mezzano-usb/ohci)
   (require :mezzano-usb/ehci))
 
@@ -265,10 +285,12 @@ Make sure there is a virtio-net NIC attached.~%")
 (sys.int::cal "sys:source;system;lldb.lisp")
 
 ;; Load the desktop image and start the desktop.
-(sys.int::copy-file (merge-pathnames "common-raven-in-snow--canadian-rockies.jpg" (user-homedir-pathname))
-                    "LOCAL:>Desktop.jpeg"
+(sys.int::copy-file "sys:source;gui;festive-wallpaper.png"
+                    "LOCAL:>Desktop.png"
                     '(unsigned-byte 8))
-(defvar sys.int::*desktop* (eval (read-from-string "(mezzano.gui.desktop:spawn :image \"LOCAL:>Desktop.jpeg\")")))
+(defvar sys.int::*desktop* (eval (read-from-string "(mezzano.gui.desktop:spawn :colour #xFF0B132B :image \"LOCAL:>Desktop.png\")")))
+(defvar sys.int::*dock* (eval (read-from-string "(mezzano.gui.dock:spawn)")))
+(defvar sys.int::*clock* (eval (read-from-string "(mezzano.gui.clock:spawn)")))
 
 (defvar sys.int::*init-file-path* "SYS:HOME;INIT.LISP")
 
@@ -282,6 +304,12 @@ Make sure there is a virtio-net NIC attached.~%")
                 sys.int::*init-file-path*
                 c)))))
 
+(mezzano.supervisor:add-boot-hook
+ #'(lambda ()
+     (unless (mezzano.supervisor:boot-option
+              mezzano.supervisor:+boot-option-video-console+)
+       ;; Start a REPL on the debug serial port.
+       (sys.int::debug-serial-repl-start))))
 (mezzano.supervisor:add-boot-hook 'sys.int::load-init-file :late)
 (sys.int::load-init-file)
 
