@@ -433,12 +433,9 @@ double-alpha seam artifacts!"
           (loop for py fixnum from y0 below y1
                 for my fixnum = (- py dy0)
                 for u single-float = (max 0.0f0 (min 1.0f0 (* (- my ink-top) inv-span)))
-                ;; The city code retains 53% of crown opacity at mid-height and
-                ;; 10% at the feet. Its smoothstep reaches zero past the baseline.
-                for fade single-float = (if city-code-p
-                                            (let ((v (* u (- 1.12f0 (* 0.32f0 u)))))
-                                              (- 1.0f0 (* v v (- 3.0f0 (* 2.0f0 v)))))
-                                            (* (- 1.0f0 u) (sqrt (- 1.0f0 u))))
+                ;; Very subtle smoothstep vertical falloff (1.00 crown -> 0.80 mid -> 0.60 feet)
+                for s single-float = (* u u (- 3.0f0 (* 2.0f0 u)))
+                for fade single-float = (- 1.0f0 (* 0.40f0 s))
                 for row-a16 fixnum = (the fixnum (round (* ca-f fade 16.0f0)))
                 when (plusp row-a16)
                   do (let ((mrow (the fixnum (* my mw)))
